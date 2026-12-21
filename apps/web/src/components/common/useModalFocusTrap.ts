@@ -1,19 +1,34 @@
 import { useEffect, useRef, type RefObject } from "react";
 
 const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled]):not([tabindex="-1"])',
-  'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"])',
-  'select:not([disabled]):not([tabindex="-1"])',
-  'textarea:not([disabled]):not([tabindex="-1"])',
-  '[tabindex]:not([tabindex="-1"])',
+  "a[href]",
+  "button",
+  'input:not([type="hidden"])',
+  "select",
+  "textarea",
+  "[tabindex]",
   '[contenteditable="true"]',
 ].join(", ");
 
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-hidden") !== "true",
+function isTabStop(el: HTMLElement): boolean {
+  return (
+    (!el.hasAttribute("tabindex") || el.tabIndex >= 0) &&
+    !el.matches(':disabled, [disabled], [aria-hidden="true"]') &&
+    !el.closest("[inert]") &&
+    el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility === "visible"
   );
+}
+
+function getFocusBounds(container: HTMLElement) {
+  const candidates = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+  // Only the ends of the tab sequence need visibility checks.
+  let first = 0;
+  let last = candidates.length - 1;
+  while (first <= last && !isTabStop(candidates[first])) first++;
+  if (first > last) return null;
+  while (last > first && !isTabStop(candidates[last])) last--;
+  return { first: candidates[first], last: candidates[last] };
 }
 
 export interface UseModalFocusTrapOptions {
@@ -58,7 +73,7 @@ export function useModalFocusTrap(
       }
       const target =
         initialFocusRef?.current ??
-        getFocusableElements(container)[0] ??
+        getFocusBounds(container)?.first ??
         container;
       if (target && typeof target.focus === "function") {
         target.focus({ preventScroll: true });
@@ -78,27 +93,21 @@ export function useModalFocusTrap(
 
       if (e.key !== "Tab") return;
 
-      const focusables = getFocusableElements(container);
-      if (focusables.length === 0) {
+      const bounds = getFocusBounds(container);
+      if (!bounds) {
         e.preventDefault();
         container.focus();
         return;
       }
 
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement as HTMLElement | null;
+      const { first, last } = bounds;
+      const active = document.activeElement;
+      const boundary = e.shiftKey ? first : last;
 
-      if (e.shiftKey) {
-        if (!active || active === first || !container.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else {
-        if (!active || active === last || !container.contains(active)) {
-          e.preventDefault();
-          first.focus();
-        }
+      // Clicking the heading can focus the dialog itself, outside its tab sequence.
+      if (active === container || active === boundary || !container.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
       }
     };
 
