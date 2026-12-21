@@ -5,7 +5,7 @@ import {
   type IndexedCodingFeature,
 } from "../alignment/variant-classifier";
 import { gcContent, iupacMatches, reverseComplement } from "../sequence/iupac";
-import { getFeatureCodonStartFrame, getGeneticCode, translateDna } from "../sequence/translation";
+import { getGeneticCode, translateDna } from "../sequence/translation";
 import { computeSelfComplementarityScore } from "./designer";
 import type {
   BaseEditBystander,
@@ -16,7 +16,17 @@ import type {
   BaseEditingDesignOptions,
   BaseEditingDesignResult,
   Construct,
+  Feature,
 } from "../types/index";
+
+function getFeatureCodonStartFrame(feature: Pick<Feature, "qualifiers">): 0 | 1 | 2 {
+  const raw = feature.qualifiers?.codon_start?.[0];
+  if (!raw) return 0;
+  const parsed = parseInt(String(raw).trim(), 10);
+  if (parsed === 2) return 1;
+  if (parsed === 3) return 2;
+  return 0;
+}
 
 export const BASE_EDITOR_PRESETS: Record<
   Exclude<BaseEditorPresetId, "auto">,

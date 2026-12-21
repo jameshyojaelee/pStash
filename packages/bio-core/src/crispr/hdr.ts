@@ -948,7 +948,10 @@ function verifySilentBlockingSubstitution(
 
   for (const cf of editedCodingFeatures) {
     // Reject mutations hitting canonical GT-AG intronic splice donor/acceptor dinucleotides
-    if (cf.spliceSites?.has(editedPos)) {
+    const spliceSites = (
+      cf as IndexedCodingFeature & { spliceSites?: ReadonlySet<number> }
+    ).spliceSites;
+    if (spliceSites?.has(editedPos)) {
       return {
         allowed: false,
         isNonCoding: false,
