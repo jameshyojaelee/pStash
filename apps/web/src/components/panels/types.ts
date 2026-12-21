@@ -5,6 +5,7 @@ import type {
   CustomFeatureEntry,
   PolymeraseId,
   Primer,
+  PrimerHybridizationParams,
   VerificationReport,
 } from "@pstash/bio-core";
 
@@ -19,6 +20,11 @@ export type InspectorTab =
   | "protein"
   | "history";
 
+export type InspectorFocusRequest =
+  | { kind: "feature"; id: string; mode: "view" | "edit"; seq: number }
+  | { kind: "primer"; id: string; mode: "view" | "edit"; seq: number }
+  | { kind: "enzyme"; name: string; position?: number; seq: number };
+
 export interface InspectorPanelProps {
   construct: Construct;
   allConstructs?: Construct[];
@@ -29,6 +35,10 @@ export interface InspectorPanelProps {
   customFeatures?: CustomFeatureEntry[];
   customEnzymeSets?: CustomEnzymeSet[];
   defaultPolymerase?: PolymeraseId;
+  primerHybridization?: PrimerHybridizationParams;
+  onPrimerHybridizationChange?: (next: PrimerHybridizationParams) => void;
+  inspectorFocus?: InspectorFocusRequest | null;
+  onClearInspectorFocus?: () => void;
   colorBlindSafe?: boolean;
   storedVerificationReport?: VerificationReport | null;
   storedTraces?: Ab1TraceData[];

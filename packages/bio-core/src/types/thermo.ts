@@ -142,3 +142,50 @@ export interface PrimerPairResult {
   score: number;
   warnings: string[];
 }
+
+export interface PrimerHybridizationParams {
+  /** Minimum matching bases required at the 3' end of the primer (default: 10). */
+  min3PrimeMatch: number;
+  /** Allow a single isolated internal mismatch within the annealing region (default: true). */
+  allowSingleIsolatedMismatch: boolean;
+  /** Minimum melting temperature (°C) required for a valid binding site (default: 40). */
+  minTmC: number;
+  /** Show additional binding sites that do not match at the 3' end but match at least `min5PrimeMatch` bases at the 5' end (default: true). */
+  show5PrimeBindingSites: boolean;
+  /** Minimum matching bases at the 5' end for secondary non-3'-matched binding sites (default: 15). */
+  min5PrimeMatch: number;
+}
+
+export type PrimerBindingKind = "3prime" | "5prime_only";
+
+export interface PrimerBindingSite {
+  /** Full cleaned 5' -> 3' primer sequence. */
+  sequence: string;
+  /** Template-annealing portion of the primer (5' -> 3'). */
+  annealingSequence: string;
+  /** Strand on the construct (+1 top, -1 bottom). */
+  strand: 1 | -1;
+  /** 0-indexed annealing start on forward construct strand. */
+  start: number;
+  /** 0-indexed exclusive annealing end on forward construct strand (`end <= start` when `wrapsOrigin`). */
+  end: number;
+  wrapsOrigin: boolean;
+  /** Number of non-annealing 5' overhang bases (0 for 5'-only sites). */
+  tailLength: number;
+  /** Number of non-annealing 3' overhang bases (0 for 3'-anchored sites; >0 for 5'-only sites). */
+  threePrimeTailLength: number;
+  /** Number of mismatches within the annealed region. */
+  mismatches: number;
+  /** 0-indexed positions within `annealingSequence` that mismatch the template. */
+  mismatchOffsets: number[];
+  /** 0-indexed construct bp coordinates that mismatch the template. */
+  mismatchConstructBps: number[];
+  /** Effective annealing melting temperature (°C), mismatch-adjusted. */
+  annealingTm: number;
+  /** Full-oligo melting temperature (°C). */
+  fullTm: number;
+  /** GC content (%) of the annealed region. */
+  gcPercent: number;
+  /** Whether this is a productive 3'-anchored site or a secondary 5'-end-only binding site. */
+  bindingKind: PrimerBindingKind;
+}

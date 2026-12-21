@@ -24,14 +24,19 @@ import React, {
   useRef,
   useState,
 } from "react";
-import type {
-  AlignmentRecord,
-  AlignmentResult,
-  AlignmentVariant,
-  Construct,
-  CutSite,
-  Feature,
-  Primer,
+import {
+  type AlignmentRecord,
+  type AlignmentResult,
+  type AlignmentVariant,
+  type Construct,
+  type CutSite,
+  type Feature,
+  type Primer,
+  type PrimerBindingKind,
+  type PrimerHybridizationParams,
+  complement,
+  findPrimerBindingSites,
+  iupacMatchesBase,
 } from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
@@ -40,6 +45,7 @@ import {
   getCanvasTheme,
   getContrastTextColor,
   getFeatureColor,
+  getRelativeLuminance,
   setupRetinaCanvas,
   snapHairline,
   traceRoundedRect,
@@ -143,13 +149,17 @@ export interface SequenceCanvasProps {
   colorBlindSafe?: boolean;
   tracks?: Partial<SequenceTrackVisibility>;
   basesPerRow?: number;
+  primerHybridization?: PrimerHybridizationParams;
   className?: string;
   onSelectionChange?: (selection: SequenceSelection | null) => void;
   onCursorChange?: (bp: number | null) => void;
   onDirectEditKey?: (action: DirectEditKeyAction) => void;
   onFeatureClick?: (feature: Feature) => void;
+  onFeatureDoubleClick?: (feature: Feature) => void;
   onCutSiteClick?: (site: CutSite) => void;
+  onCutSiteDoubleClick?: (site: CutSite) => void;
   onPrimerClick?: (primer: Primer) => void;
+  onPrimerDoubleClick?: (primer: Primer) => void;
   onHoverPositionChange?: (bp: number | null) => void;
   onContextMenuCanvas?: (
     e: React.MouseEvent<HTMLCanvasElement>,
@@ -215,6 +225,7 @@ interface HoverInfo {
   feature?: Feature;
   site?: CutSite;
   primer?: Primer;
+  primerItem?: PrecomputedPrimer;
   variant?: AlignmentVariant;
 }
 
@@ -444,13 +455,38 @@ interface IndexedCutSite {
 }
 
 interface PrecomputedPrimer {
+  id: string;
+  bindingId: string;
   primer: Primer;
   start: number;
   end: number;
   lane: number;
+  strand: 1 | -1;
   isStartSegment: boolean;
   isEndSegment: boolean;
-  mismatchBps: number[];
+  /** Annealed primer nucleotide letters oriented left-to-right across [start, end). */
+  displayAnnealBases: string;
+  /** 0-indexed construct bp coordinates within [start, end) that mismatch the template. */
+  mismatchBps: Set<number>;
+  /** Total mismatches across all segments of this binding site. */
+  totalMismatches: number;
+  /** Total annealed length in bp across all segments of this binding site. */
+  annealingLength: number;
+  /** Non-annealing 5' overhang length in nt. */
+  tailLength: number;
+  /** 5' overhang letters oriented left-to-right for rendering at the 5' end. */
+  overhangBases: string;
+  /** Non-annealing 3' overhang length in nt (for 5'-only secondary binding sites). */
+  threePrimeTailLength: number;
+  /** 3' overhang letters oriented left-to-right for rendering at the 3' end. */
+  threePrimeOverhangBases?: string;
+  bindingKind: PrimerBindingKind;
+  isSecondarySite?: boolean;
+  /** Full binding site coordinates (may wrap origin when bindingStart > bindingEnd). */
+  bindingStart: number;
+  bindingEnd: number;
+  /** Effective annealing melting temperature (°C) if available. */
+  tm?: number;
 }
 
 /** Binary searches first index in sorted `sites` where `maxPos >= rowStartBp`. */
@@ -487,13 +523,17 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       colorBlindSafe = false,
       tracks: tracksProp,
       basesPerRow: basesPerRowProp,
+      primerHybridization,
       className = "",
       onSelectionChange,
       onCursorChange,
       onDirectEditKey,
       onFeatureClick,
+      onFeatureDoubleClick,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onHoverPositionChange,
       onContextMenuCanvas,
     },
@@ -551,7 +591,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
     const featureHitsRef = useRef<RectHitTarget<Feature>[]>([]);
     const enzymeHitsRef = useRef<RectHitTarget<CutSite>[]>([]);
-    const primerHitsRef = useRef<RectHitTarget<Primer>[]>([]);
+    const primerHitsRef = useRef<RectHitTarget<PrecomputedPrimer>[]>([]);
     const scrollbarThumbRef = useRef<{
       x: number;
       y: number;
@@ -623,52 +663,281 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       });
     }, [construct.features, seqLength]);
 
-    // Precompute lane-packed primers AND mismatch bp indices (splits origin-wrapping primers cleanly!)
+    // Precompute lane-packed primers, aligned base strings, IUPAC-aware mismatches, overhangs,
+    // and optional secondary binding sites (splits origin-wrapping primers cleanly!)
     const precomputedPrimers = useMemo<{ items: PrecomputedPrimer[]; laneCount: number }>(() => {
-      if (!tracks.primers || construct.primers.length === 0) {
+      if (!tracks.primers || construct.primers.length === 0 || seqLength <= 0) {
         return { items: [], laneCount: 0 };
       }
+
+      const upperSeq = seq.toUpperCase();
+      const reverseStr = (s: string) => s.split("").reverse().join("");
+
+      interface PrimerSpanData {
+        bindingId: string;
+        primer: Primer;
+        strand: 1 | -1;
+        isStartSegment: boolean;
+        isEndSegment: boolean;
+        displayAnnealBases: string;
+        mismatchBps: Set<number>;
+        totalMismatches: number;
+        annealingLength: number;
+        tailLength: number;
+        overhangBases: string;
+        threePrimeTailLength: number;
+        threePrimeOverhangBases?: string;
+        bindingKind: PrimerBindingKind;
+        isSecondarySite?: boolean;
+        bindingStart: number;
+        bindingEnd: number;
+        tm?: number;
+      }
+
       const primerSpans: Array<{
         id: string;
         start: number;
         end: number;
         priority: number;
-        data: {
-          primer: Primer;
+        data: PrimerSpanData;
+      }> = [];
+
+      const pushBindingInstance = (opts: {
+        bindingId: string;
+        primer: Primer;
+        strand: 1 | -1;
+        bindingStart: number;
+        bindingEnd: number;
+        rawAnneal5To3: string;
+        raw5Overhang5To3: string;
+        raw3Overhang5To3: string;
+        bindingKind: PrimerBindingKind;
+        isSecondarySite: boolean;
+        priority: number;
+        tm?: number;
+      }) => {
+        const {
+          bindingId,
+          primer: pr,
+          strand,
+          bindingStart,
+          bindingEnd,
+          rawAnneal5To3,
+          raw5Overhang5To3,
+          raw3Overhang5To3,
+          bindingKind,
+          isSecondarySite,
+          priority,
+          tm,
+        } = opts;
+
+        const wraps =
+          construct.topology === "circular" && bindingStart > bindingEnd && seqLength > 0;
+        const segments: Array<{
+          segId: string;
+          start: number;
+          end: number;
           annealOffset: number;
           isStartSegment: boolean;
           isEndSegment: boolean;
-        };
-      }> = [];
+        }> = [];
 
-      for (const pr of construct.primers) {
-        if (construct.topology === "circular" && pr.start > pr.end && seqLength > 0) {
-          const tailLen = seqLength - pr.start;
-          primerSpans.push({
-            id: `${pr.id}:0`,
-            start: pr.start,
-            end: seqLength,
-            priority: 1,
-            data: { primer: pr, annealOffset: 0, isStartSegment: true, isEndSegment: false },
-          });
-          if (pr.end > 0) {
-            primerSpans.push({
-              id: `${pr.id}:1`,
+        if (wraps) {
+          const tailSegLen = seqLength - bindingStart;
+          const hasHeadSeg = bindingEnd > 0;
+          if (tailSegLen > 0) {
+            segments.push({
+              segId: `${bindingId}:0`,
+              start: bindingStart,
+              end: seqLength,
+              annealOffset: 0,
+              isStartSegment: true,
+              isEndSegment: !hasHeadSeg,
+            });
+          }
+          if (hasHeadSeg) {
+            segments.push({
+              segId: `${bindingId}:1`,
               start: 0,
-              end: pr.end,
-              priority: 1,
-              data: { primer: pr, annealOffset: tailLen, isStartSegment: false, isEndSegment: true },
+              end: Math.min(seqLength, bindingEnd),
+              annealOffset: tailSegLen,
+              isStartSegment: false,
+              isEndSegment: true,
             });
           }
         } else {
-          const s = Math.min(pr.start, pr.end);
-          const e = Math.max(pr.start, pr.end);
+          const s = Math.max(0, Math.min(seqLength, Math.min(bindingStart, bindingEnd)));
+          const e = Math.max(0, Math.min(seqLength, Math.max(bindingStart, bindingEnd)));
+          if (e > s) {
+            segments.push({
+              segId: bindingId,
+              start: s,
+              end: e,
+              annealOffset: 0,
+              isStartSegment: true,
+              isEndSegment: true,
+            });
+          }
+        }
+
+        if (segments.length === 0) return;
+
+        // Orient sequences left-to-right along the forward construct strand:
+        // +1: 5'->3' left-to-right (matches top strand)
+        // -1: 3'<-5' left-to-right = reversed 5'->3' sequence (matches bottom complement strand)
+        const fullDisplayAnneal =
+          strand === 1 ? rawAnneal5To3.toUpperCase() : reverseStr(rawAnneal5To3.toUpperCase());
+        const overhangBases =
+          strand === 1
+            ? raw5Overhang5To3.toUpperCase()
+            : reverseStr(raw5Overhang5To3.toUpperCase());
+        const threePrimeOverhangBases =
+          raw3Overhang5To3.length > 0
+            ? strand === 1
+              ? raw3Overhang5To3.toUpperCase()
+              : reverseStr(raw3Overhang5To3.toUpperCase())
+            : undefined;
+
+        const segmentResults = segments.map((seg) => {
+          const segLen = seg.end - seg.start;
+          const displayAnnealBases = fullDisplayAnneal.slice(
+            seg.annealOffset,
+            seg.annealOffset + segLen
+          );
+          const mismatchBps = new Set<number>();
+          for (let offset = 0; offset < displayAnnealBases.length; offset++) {
+            const bp = seg.start + offset;
+            if (bp < 0 || bp >= seqLength) continue;
+            const primerBase = displayAnnealBases[offset];
+            const topBase = upperSeq[bp];
+            const expectedBase = strand === 1 ? topBase : complement(topBase);
+            if (!iupacMatchesBase(primerBase, expectedBase)) {
+              mismatchBps.add(bp);
+            }
+          }
+          return { seg, displayAnnealBases, mismatchBps };
+        });
+
+        const totalMismatches = segmentResults.reduce((acc, r) => acc + r.mismatchBps.size, 0);
+        const annealingLength = segments.reduce((acc, seg) => acc + (seg.end - seg.start), 0);
+
+        for (const { seg, displayAnnealBases, mismatchBps } of segmentResults) {
           primerSpans.push({
-            id: pr.id,
-            start: s,
-            end: e,
-            priority: 1,
-            data: { primer: pr, annealOffset: 0, isStartSegment: true, isEndSegment: true },
+            id: seg.segId,
+            start: seg.start,
+            end: seg.end,
+            priority,
+            data: {
+              bindingId,
+              primer: pr,
+              strand,
+              isStartSegment: seg.isStartSegment,
+              isEndSegment: seg.isEndSegment,
+              displayAnnealBases,
+              mismatchBps,
+              totalMismatches,
+              annealingLength,
+              tailLength: raw5Overhang5To3.length,
+              overhangBases,
+              threePrimeTailLength: raw3Overhang5To3.length,
+              threePrimeOverhangBases,
+              bindingKind,
+              isSecondarySite,
+              bindingStart,
+              bindingEnd,
+              tm,
+            },
+          });
+        }
+      };
+
+      // 1. Primary attached primers
+      for (const pr of construct.primers) {
+        const cleanSeq = pr.sequence.trim().toUpperCase();
+        const tail = Math.max(0, Math.min(cleanSeq.length, pr.tailLength ?? 0));
+        pushBindingInstance({
+          bindingId: pr.id,
+          primer: pr,
+          strand: pr.strand,
+          bindingStart: pr.start,
+          bindingEnd: pr.end,
+          rawAnneal5To3: cleanSeq.slice(tail),
+          raw5Overhang5To3: cleanSeq.slice(0, tail),
+          raw3Overhang5To3: "",
+          bindingKind: "3prime",
+          isSecondarySite: false,
+          priority: 1,
+          tm: pr.tm,
+        });
+      }
+
+      // 2. Optional secondary binding sites (5'-only or alternate 3' sites)
+      if (
+        primerHybridization &&
+        construct.primers.length > 0 &&
+        construct.primers.length <= 40
+      ) {
+        const MAX_SECONDARY_SITES = 6;
+        const secondaryCandidates: Array<{
+          primer: Primer;
+          site: ReturnType<typeof findPrimerBindingSites>[number];
+          key: string;
+        }> = [];
+        const seenKeys = new Set<string>();
+
+        for (const pr of construct.primers) {
+          const cleanSeq = pr.sequence.trim();
+          if (cleanSeq.length < 8) continue;
+          const sites = findPrimerBindingSites(construct, cleanSeq, primerHybridization);
+          for (const site of sites) {
+            if (site.bindingKind === "5prime_only" && !primerHybridization.show5PrimeBindingSites) {
+              continue;
+            }
+            // Skip sites already represented by the attached primary primer coordinates
+            if (site.strand === pr.strand) {
+              const exactSame = site.start === pr.start && site.end === pr.end;
+              const same3Anchor =
+                site.bindingKind === "3prime" &&
+                ((pr.strand === 1 && site.end === pr.end) ||
+                  (pr.strand === -1 && site.start === pr.start));
+              const same5Anchor =
+                site.bindingKind === "5prime_only" &&
+                ((pr.strand === 1 && site.start === pr.start) ||
+                  (pr.strand === -1 && site.end === pr.end));
+              if (exactSame || same3Anchor || same5Anchor) continue;
+            }
+            const key = `${pr.id}:${site.strand}:${site.start}:${site.end}:${site.bindingKind}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            secondaryCandidates.push({ primer: pr, site, key });
+          }
+        }
+
+        // Prioritize alternate 3' binding sites before 5'-only sites, then higher annealing Tm
+        secondaryCandidates.sort((a, b) => {
+          if (a.site.bindingKind !== b.site.bindingKind) {
+            return a.site.bindingKind === "3prime" ? -1 : 1;
+          }
+          return b.site.annealingTm - a.site.annealingTm;
+        });
+
+        for (const { primer: pr, site, key } of secondaryCandidates.slice(0, MAX_SECONDARY_SITES)) {
+          const fullSeq = site.sequence.toUpperCase();
+          const tail5 = Math.max(0, Math.min(fullSeq.length, site.tailLength));
+          const tail3 = Math.max(0, Math.min(fullSeq.length - tail5, site.threePrimeTailLength));
+          pushBindingInstance({
+            bindingId: `sec:${key}`,
+            primer: pr,
+            strand: site.strand,
+            bindingStart: site.start,
+            bindingEnd: site.end,
+            rawAnneal5To3: site.annealingSequence.toUpperCase(),
+            raw5Overhang5To3: tail5 > 0 ? fullSeq.slice(0, tail5) : "",
+            raw3Overhang5To3: tail3 > 0 ? fullSeq.slice(fullSeq.length - tail3) : "",
+            bindingKind: site.bindingKind,
+            isSecondarySite: true,
+            priority: 0,
+            tm: site.annealingTm,
           });
         }
       }
@@ -676,37 +945,19 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       const packed = packIntervalsIntoLanes(primerSpans, Math.max(1, seqLength), {
         circular: false,
         minGapBp: 2,
-        maxLanes: 3,
+        maxLanes: 5,
       });
 
-      const upperSeq = seq.toUpperCase();
-      const items: PrecomputedPrimer[] = packed.items.map((item) => {
-        const { primer: pr, annealOffset, isStartSegment, isEndSegment } = item.data;
-        const tail = pr.tailLength ?? 0;
-        const annealSeq =
-          pr.strand === 1
-            ? pr.sequence.slice(tail).toUpperCase()
-            : reverseComplement(pr.sequence.slice(tail)).toUpperCase();
-        const mismatchBps: number[] = [];
-        for (let bp = item.start; bp < Math.min(item.end, seqLength); bp++) {
-          const idx = annealOffset + (bp - item.start);
-          if (idx >= 0 && idx < annealSeq.length && annealSeq[idx] !== upperSeq[bp]) {
-            mismatchBps.push(bp);
-          }
-        }
-        return {
-          primer: pr,
-          start: item.start,
-          end: item.end,
-          lane: item.lane,
-          isStartSegment,
-          isEndSegment,
-          mismatchBps,
-        };
-      });
+      const items: PrecomputedPrimer[] = packed.items.map((item) => ({
+        id: item.id,
+        ...item.data,
+        start: item.start,
+        end: item.end,
+        lane: item.lane,
+      }));
 
       return { items, laneCount: packed.laneCount };
-    }, [construct.primers, construct.topology, seq, seqLength, tracks.primers]);
+    }, [construct, seq, seqLength, tracks.primers, primerHybridization]);
 
     // Precompute sorted visible cut sites indexed for binary search per row (splits origin-wrapping recognition motifs!)
     const indexedCutSites = useMemo<IndexedCutSite[]>(() => {
@@ -822,7 +1073,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
       const primerY = cursorY + 3;
       const primerLaneCount = precomputedPrimers.laneCount;
-      const primerLaneH = 18;
+      const primerLaneH = 34;
       if (primerLaneCount > 0) {
         cursorY += 3 + primerLaneCount * primerLaneH;
       }
@@ -908,12 +1159,16 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       activeSearchIndex,
       directEditMode,
       cursorBp,
+      primerHybridization,
       onSelectionChange,
       onCursorChange,
       onDirectEditKey,
       onFeatureClick,
+      onFeatureDoubleClick,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onHoverPositionChange,
       onContextMenuCanvas,
     });
@@ -936,12 +1191,16 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       activeSearchIndex,
       directEditMode,
       cursorBp,
+      primerHybridization,
       onSelectionChange,
       onCursorChange,
       onDirectEditKey,
       onFeatureClick,
+      onFeatureDoubleClick,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onHoverPositionChange,
       onContextMenuCanvas,
     };
@@ -1271,7 +1530,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const hover = hoverRef.current;
         const featureHits: RectHitTarget<Feature>[] = [];
         const enzymeHits: RectHitTarget<CutSite>[] = [];
-        const primerHits: RectHitTarget<Primer>[] = [];
+        const primerHits: RectHitTarget<PrecomputedPrimer>[] = [];
 
         const bpToRowX = (col: number) =>
           colToPixelX(col, m.gutterWidth, m.charWidth, m.groupSize, m.groupGapPx);
@@ -1871,8 +2130,144 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
             }
           }
 
-          // 8. Lane-Packed Primer Binding Arrows (with precomputed mismatches + hover highlight!)
+          // 8. Lane-Packed Base-Aligned Primers (elevated mismatches, 5'/3' overhang tails, secondary sites)
           if (m.primerLaneCount > 0) {
+            const leftBound = m.gutterWidth + 2;
+            const rightBound = width - 16;
+
+            const drawOverhangTail = (
+              bases: string,
+              anchorX: number,
+              dir: -1 | 1,
+              lineY: number,
+              baseY: number,
+              overhangColor: string,
+              dashedConnector: boolean
+            ): { minX: number; maxX: number; clippedAll: boolean } => {
+              if (!bases) return { minX: anchorX, maxX: anchorX, clippedAll: false };
+              const overhangBaseY = baseY - 5;
+              const overhangLineY = overhangBaseY + 6;
+              const riseDx = 5;
+              const startX = anchorX + dir * riseDx;
+              const availW = dir === -1 ? startX - leftBound : rightBound - startX;
+
+              ctx.save();
+              if (availW < 10) {
+                const stubX =
+                  dir === -1
+                    ? Math.max(m.gutterWidth - 2, anchorX - 3)
+                    : Math.min(rightBound, anchorX + 3);
+                ctx.strokeStyle = overhangColor;
+                ctx.lineWidth = 1.25;
+                if (dashedConnector) ctx.setLineDash([2, 2]);
+                ctx.beginPath();
+                ctx.moveTo(anchorX, lineY);
+                ctx.lineTo(stubX, overhangLineY);
+                ctx.stroke();
+                ctx.restore();
+                return { minX: Math.min(anchorX, stubX), maxX: Math.max(anchorX, stubX), clippedAll: true };
+              }
+
+              const baseFont = `italic 500 10.5px ${t.fontMono}`;
+              const badgeFont = `italic 500 9.5px ${t.fontMono}`;
+              const fullW = bases.length * m.charWidth;
+
+              let fitCount = bases.length;
+              let hiddenCount = 0;
+              let badge = "";
+              let badgeW = 0;
+
+              if (fullW > availW) {
+                ctx.font = badgeFont;
+                fitCount = Math.max(0, Math.floor(availW / m.charWidth));
+                hiddenCount = bases.length - fitCount;
+                badge = `…+${hiddenCount}`;
+                badgeW = ctx.measureText(badge).width + 3;
+                while (fitCount > 0 && fitCount * m.charWidth + badgeW > availW) {
+                  fitCount--;
+                  hiddenCount = bases.length - fitCount;
+                  badge = `…+${hiddenCount}`;
+                  badgeW = ctx.measureText(badge).width + 3;
+                }
+                if (fitCount === 0 && badgeW > availW) {
+                  const stubX =
+                    dir === -1
+                      ? Math.max(m.gutterWidth - 2, anchorX - 3)
+                      : Math.min(rightBound, anchorX + 3);
+                  ctx.strokeStyle = overhangColor;
+                  ctx.lineWidth = 1.25;
+                  if (dashedConnector) ctx.setLineDash([2, 2]);
+                  ctx.beginPath();
+                  ctx.moveTo(anchorX, lineY);
+                  ctx.lineTo(stubX, overhangLineY);
+                  ctx.stroke();
+                  ctx.restore();
+                  return { minX: Math.min(anchorX, stubX), maxX: Math.max(anchorX, stubX), clippedAll: true };
+                }
+              }
+
+              const totalSpanW = fitCount * m.charWidth + badgeW;
+              const endX =
+                dir === -1
+                  ? Math.max(leftBound, startX - totalSpanW)
+                  : Math.min(rightBound, startX + totalSpanW);
+
+              // Angled connector rising from the binding bar end to the elevated overhang baseline
+              ctx.strokeStyle = overhangColor;
+              ctx.lineWidth = 1.25;
+              ctx.setLineDash(dashedConnector ? [2, 2] : []);
+              ctx.beginPath();
+              ctx.moveTo(anchorX, lineY);
+              ctx.lineTo(startX, overhangLineY);
+              ctx.stroke();
+
+              // Subtle dashed underline beneath the unpaired overhang bases
+              ctx.strokeStyle = withAlpha(overhangColor, 0.72);
+              ctx.lineWidth = 1;
+              ctx.setLineDash([2, 2]);
+              ctx.beginPath();
+              ctx.moveTo(startX, snapHairline(overhangLineY, dpr));
+              ctx.lineTo(endX, snapHairline(overhangLineY, dpr));
+              ctx.stroke();
+              ctx.setLineDash([]);
+
+              // Draw unpaired overhang letters elevated by 5 px
+              ctx.font = baseFont;
+              ctx.fillStyle = overhangColor;
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              if (dir === -1) {
+                for (let i = 0; i < fitCount; i++) {
+                  const ch = bases[bases.length - 1 - i];
+                  const bx = startX - (i + 0.5) * m.charWidth;
+                  ctx.fillText(ch, bx, overhangBaseY);
+                }
+                if (hiddenCount > 0) {
+                  ctx.font = badgeFont;
+                  ctx.textAlign = "right";
+                  ctx.fillText(badge, startX - fitCount * m.charWidth - 1.5, overhangBaseY);
+                }
+              } else {
+                for (let i = 0; i < fitCount; i++) {
+                  const ch = bases[i];
+                  const bx = startX + (i + 0.5) * m.charWidth;
+                  ctx.fillText(ch, bx, overhangBaseY);
+                }
+                if (hiddenCount > 0) {
+                  ctx.font = badgeFont;
+                  ctx.textAlign = "left";
+                  ctx.fillText(badge, startX + fitCount * m.charWidth + 1.5, overhangBaseY);
+                }
+              }
+
+              ctx.restore();
+              return {
+                minX: Math.min(anchorX, endX),
+                maxX: Math.max(anchorX, endX),
+                clippedAll: false,
+              };
+            };
+
             for (const item of p.precomputedPrimers.items) {
               if (item.end <= rowStartBp || item.start >= rowEndBp) continue;
               const pr = item.primer;
@@ -1880,77 +2275,225 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               const eCol = Math.min(rowLen, item.end - rowStartBp);
               const x1 = bpToRowX(sCol);
               const x2 = bpToRowX(Math.max(sCol, eCol - 1)) + m.charWidth;
-              const y = rowTop + m.primerY + item.lane * m.primerLaneH + 9;
-              const color = pr.color || t.primerDefault;
-              const isHovered = hover?.primer?.id === pr.id;
+              const laneTop = rowTop + m.primerY + item.lane * m.primerLaneH;
+              const labelY = laneTop + 5.5;
+              const baseY = laneTop + 21;
+              const lineY = laneTop + 29;
+
+              const rawColor = pr.color || t.primerDefault;
+              const isSecondary = Boolean(item.isSecondarySite);
+              const isFivePrimeOnly = item.bindingKind === "5prime_only";
+              const isHovered = hover?.primerItem
+                ? hover.primerItem.bindingId === item.bindingId
+                : hover?.primer?.id === pr.id;
+
+              const strokeColor = isSecondary
+                ? withAlpha(rawColor, isHovered ? 0.96 : 0.78)
+                : rawColor;
+              const rawLum = getRelativeLuminance(rawColor);
+              const legibleBaseColor =
+                (t.mode === "dark" && rawLum < 0.12) || (t.mode === "light" && rawLum > 0.65)
+                  ? t.textPrimary
+                  : rawColor;
+              const matchedBaseColor = isSecondary
+                ? withAlpha(legibleBaseColor, isHovered ? 0.96 : 0.8)
+                : legibleBaseColor;
+
+              let hitX1 = x1;
+              let hitX2 = x2;
 
               ctx.save();
-              ctx.strokeStyle = color;
-              ctx.fillStyle = color;
-              ctx.lineWidth = isHovered ? 2.8 : 2;
-              ctx.beginPath();
-              ctx.moveTo(x1, y);
-              ctx.lineTo(x2, y);
-              ctx.stroke();
 
-              if (pr.strand === 1 && item.isEndSegment && item.end <= rowEndBp) {
+              // 8a. Directional arrow backbone line (solid for 3prime, dashed for 5prime_only)
+              ctx.strokeStyle = strokeColor;
+              ctx.fillStyle = strokeColor;
+              ctx.lineWidth = isHovered ? 2.2 : 1.5;
+              ctx.setLineDash(isFivePrimeOnly ? [4, 3] : []);
+              ctx.beginPath();
+              ctx.moveTo(x1, lineY);
+              ctx.lineTo(x2, lineY);
+              ctx.stroke();
+              ctx.setLineDash([]);
+
+              // Crisp 3' arrowhead
+              if (item.strand === 1 && item.isEndSegment && item.end <= rowEndBp) {
                 ctx.beginPath();
-                ctx.moveTo(x2, y);
-                ctx.lineTo(x2 - 6, y - 4);
-                ctx.lineTo(x2 - 6, y + 4);
+                ctx.moveTo(x2, lineY);
+                ctx.lineTo(x2 - 6, lineY - 3.5);
+                ctx.lineTo(x2 - 6, lineY + 3.5);
                 ctx.closePath();
                 ctx.fill();
-              } else if (pr.strand === -1 && item.isStartSegment && item.start >= rowStartBp) {
+              } else if (item.strand === -1 && item.isStartSegment && item.start >= rowStartBp) {
                 ctx.beginPath();
-                ctx.moveTo(x1, y);
-                ctx.lineTo(x1 + 6, y - 4);
-                ctx.lineTo(x1 + 6, y + 4);
+                ctx.moveTo(x1, lineY);
+                ctx.lineTo(x1 + 6, lineY - 3.5);
+                ctx.lineTo(x1 + 6, lineY + 3.5);
                 ctx.closePath();
                 ctx.fill();
               }
 
-              if (pr.tailLength && pr.tailLength > 0) {
-                const fiveAtStart = pr.strand === 1 && item.isStartSegment && item.start >= rowStartBp;
-                const fiveAtEnd = pr.strand === -1 && item.isEndSegment && item.end <= rowEndBp;
-                if (fiveAtStart || fiveAtEnd) {
-                  const fx = fiveAtStart ? x1 : x2;
-                  const dir = fiveAtStart ? -1 : 1;
-                  ctx.beginPath();
-                  ctx.moveTo(fx, y);
-                  ctx.lineTo(fx + dir * 7, y + 5);
-                  ctx.strokeStyle = t.primerFlap;
-                  ctx.lineWidth = 1.5;
-                  ctx.setLineDash([2, 2]);
-                  ctx.stroke();
-                  ctx.setLineDash([]);
+              // 8b. Elevated 5' overhang tail bases (when segment contains the 5' end)
+              let overhangClippedHint = "";
+              if (item.tailLength > 0 && item.overhangBases.length > 0) {
+                const fiveAtStart =
+                  item.strand === 1 && item.isStartSegment && item.start >= rowStartBp;
+                const fiveAtEnd =
+                  item.strand === -1 && item.isEndSegment && item.end <= rowEndBp;
+                if (fiveAtStart) {
+                  const res = drawOverhangTail(
+                    item.overhangBases,
+                    x1,
+                    -1,
+                    lineY,
+                    baseY,
+                    t.primerFlap,
+                    false
+                  );
+                  hitX1 = Math.min(hitX1, res.minX);
+                  if (res.clippedAll) overhangClippedHint = ` (+${item.tailLength}nt 5')`;
+                } else if (fiveAtEnd) {
+                  const res = drawOverhangTail(
+                    item.overhangBases,
+                    x2,
+                    1,
+                    lineY,
+                    baseY,
+                    t.primerFlap,
+                    false
+                  );
+                  hitX2 = Math.max(hitX2, res.maxX);
+                  if (res.clippedAll) overhangClippedHint = ` (+${item.tailLength}nt 5')`;
                 }
               }
 
-              // Precomputed mismatch markers (zero per-frame reverseComplement!)
-              for (const bp of item.mismatchBps) {
-                if (bp < rowStartBp || bp >= rowEndBp) continue;
-                const mx = bpToRowX(bp - rowStartBp) + m.charWidth / 2;
-                ctx.beginPath();
-                ctx.arc(mx, y, 3, 0, Math.PI * 2);
-                ctx.fillStyle = t.verificationErr;
-                ctx.fill();
+              // 8c. Elevated 3' overhang tail bases for 5'-only secondary binding sites
+              if (
+                isFivePrimeOnly &&
+                item.threePrimeTailLength > 0 &&
+                item.threePrimeOverhangBases &&
+                item.threePrimeOverhangBases.length > 0
+              ) {
+                const threeAtEnd =
+                  item.strand === 1 && item.isEndSegment && item.end <= rowEndBp;
+                const threeAtStart =
+                  item.strand === -1 && item.isStartSegment && item.start >= rowStartBp;
+                const threePrimeColor = withAlpha(t.primerFlap, 0.82);
+                if (threeAtEnd) {
+                  const res = drawOverhangTail(
+                    item.threePrimeOverhangBases,
+                    x2,
+                    1,
+                    lineY,
+                    baseY,
+                    threePrimeColor,
+                    true
+                  );
+                  hitX2 = Math.max(hitX2, res.maxX);
+                  if (res.clippedAll && !overhangClippedHint) {
+                    overhangClippedHint = ` (+${item.threePrimeTailLength}nt 3')`;
+                  }
+                } else if (threeAtStart) {
+                  const res = drawOverhangTail(
+                    item.threePrimeOverhangBases,
+                    x1,
+                    -1,
+                    lineY,
+                    baseY,
+                    threePrimeColor,
+                    true
+                  );
+                  hitX1 = Math.min(hitX1, res.minX);
+                  if (res.clippedAll && !overhangClippedHint) {
+                    overhangClippedHint = ` (+${item.threePrimeTailLength}nt 3')`;
+                  }
+                }
               }
 
-              ctx.font = `${isHovered ? 600 : 500} 10.5px ${t.fontMono}`;
-              ctx.fillStyle = color;
+              // 8d. Every annealed primer base letter aligned to its DNA column
+              const overlapStart = Math.max(item.start, rowStartBp);
+              const overlapEnd = Math.min(item.end, rowEndBp);
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+
+              // Pass 1: matched bases on annealed baseline
+              ctx.font = `500 10.5px ${t.fontMono}`;
+              ctx.fillStyle = matchedBaseColor;
+              for (let bp = overlapStart; bp < overlapEnd; bp++) {
+                if (item.mismatchBps.has(bp)) continue;
+                const ch = item.displayAnnealBases[bp - item.start];
+                if (!ch) continue;
+                const cx = bpToRowX(bp - rowStartBp) + m.charWidth / 2;
+                ctx.fillText(ch, cx, baseY);
+              }
+
+              // Pass 2: mismatched bases elevated by 4.5 px with translucent pill & vertical tick
+              if (item.mismatchBps.size > 0) {
+                const mismatchY = baseY - 4.5;
+                const pillFill = withAlpha(t.verificationErr, t.mode === "dark" ? 0.24 : 0.16);
+                const tickStroke = withAlpha(t.verificationErr, 0.72);
+                for (let bp = overlapStart; bp < overlapEnd; bp++) {
+                  if (!item.mismatchBps.has(bp)) continue;
+                  const ch = item.displayAnnealBases[bp - item.start];
+                  if (!ch) continue;
+                  const cx = bpToRowX(bp - rowStartBp) + m.charWidth / 2;
+
+                  traceRoundedRect(
+                    ctx,
+                    cx - m.charWidth / 2 + 0.5,
+                    mismatchY - 5.5,
+                    m.charWidth - 1,
+                    11,
+                    2.5
+                  );
+                  ctx.fillStyle = pillFill;
+                  ctx.fill();
+
+                  ctx.strokeStyle = tickStroke;
+                  ctx.lineWidth = 1;
+                  ctx.beginPath();
+                  ctx.moveTo(snapHairline(cx, dpr), mismatchY + 5.5);
+                  ctx.lineTo(snapHairline(cx, dpr), lineY - 0.5);
+                  ctx.stroke();
+
+                  ctx.font = `600 10.5px ${t.fontMono}`;
+                  ctx.fillStyle = t.verificationErr;
+                  ctx.fillText(ch, cx, mismatchY);
+                }
+              }
+
+              // 8e. Subtle upper-strip primer name + direction + optional 5'-only / Tm tag
+              ctx.font = `${isHovered ? 600 : 500} 10px ${t.fontMono}`;
+              ctx.fillStyle = isSecondary
+                ? withAlpha(legibleBaseColor, isHovered ? 0.96 : 0.8)
+                : legibleBaseColor;
               ctx.textAlign = "left";
-              ctx.textBaseline = "bottom";
-              const nameBudget = Math.max(16, x2 - x1 - 8);
-              ctx.fillText(truncateTextWithEllipsis(ctx, pr.name, nameBudget), x1 + 4, y - 2);
+              ctx.textBaseline = "middle";
+              const nameBudget = Math.max(16, x2 - x1 - 6);
+              const dirGlyph = item.strand === 1 ? "→" : "←";
+              const kindTag = isFivePrimeOnly ? " 5'-only" : "";
+              const tmTag = item.tm !== undefined ? ` · ${item.tm.toFixed(1)}°C` : "";
+              const baseLabel = `${dirGlyph} ${pr.name}${kindTag}`;
+              const fullLabel = `${baseLabel}${overhangClippedHint}${tmTag}`;
+              const medLabel = `${baseLabel}${overhangClippedHint}`;
+              let labelText: string;
+              if (ctx.measureText(fullLabel).width <= nameBudget) {
+                labelText = fullLabel;
+              } else if (ctx.measureText(medLabel).width <= nameBudget) {
+                labelText = medLabel;
+              } else {
+                labelText = truncateTextWithEllipsis(ctx, baseLabel, nameBudget);
+              }
+              ctx.fillText(labelText, x1 + 3, labelY);
+
               ctx.restore();
 
               primerHits.push({
-                id: pr.id,
-                x: x1,
-                y: y - 8,
-                width: Math.max(12, x2 - x1),
-                height: 16,
-                data: pr,
+                id: item.id,
+                x: hitX1,
+                y: laneTop,
+                width: Math.max(12, hitX2 - hitX1),
+                height: m.primerLaneH,
+                data: item,
               });
             }
           }
@@ -2121,6 +2664,39 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
             );
           } else if (hover.primer) {
             const pr = hover.primer;
+            const pi = hover.primerItem;
+            const strand = pi?.strand ?? pr.strand;
+            const bStart = pi?.bindingStart ?? pr.start;
+            const bEnd = pi?.bindingEnd ?? pr.end;
+            const annealLen =
+              pi?.annealingLength ??
+              (bEnd >= bStart ? bEnd - bStart : p.seqLength - bStart + bEnd);
+            const tailLen = pi?.tailLength ?? pr.tailLength ?? 0;
+            const threePrimeTailLen = pi?.threePrimeTailLength ?? 0;
+            const mismatches = pi?.totalMismatches ?? 0;
+            const tm = pi?.tm ?? pr.tm;
+            const title =
+              pi?.bindingKind === "5prime_only"
+                ? `${pr.name} (5'-only site)`
+                : pi?.isSecondarySite
+                  ? `${pr.name} (secondary site)`
+                  : pr.name;
+            const lines: string[] = [
+              `${strand === 1 ? "Fwd (+)" : "Rev (−)"} · ${(bStart + 1).toLocaleString()}..${bEnd.toLocaleString()} · ${annealLen} bp annealed`,
+            ];
+            const detailParts: string[] = [];
+            if (tailLen > 0) detailParts.push(`5' overhang: ${tailLen} nt`);
+            if (threePrimeTailLen > 0) detailParts.push(`3' overhang: ${threePrimeTailLen} nt`);
+            if (mismatches > 0) detailParts.push(`mismatches: ${mismatches}`);
+            if (detailParts.length > 0) {
+              lines.push(detailParts.join(" · "));
+            }
+            lines.push(
+              tm !== undefined
+                ? `Tm ${tm.toFixed(1)}°C · ${pr.sequence.length} nt`
+                : `${pr.sequence.length} nt`
+            );
+            lines.push("Double-click to edit in Primers panel");
             drawCanvasTooltip(
               ctx,
               t,
@@ -2128,11 +2704,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               height,
               hover.x,
               hover.y,
-              pr.name,
-              [
-                `${pr.strand === 1 ? "Fwd (+)" : "Rev (−)"} · ${pr.start + 1}..${pr.end}`,
-                pr.tm ? `Tm ${pr.tm.toFixed(1)}°C · ${pr.sequence.length} nt` : `${pr.sequence.length} nt`,
-              ],
+              title,
+              lines,
               pr.color || t.primerDefault
             );
           } else if (hover.variant) {
@@ -2294,6 +2867,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       colorBlindSafe,
       tracks,
       basesPerRowProp,
+      primerHybridization,
       rowMetrics.rowHeight,
       syncAnchoredScroll,
       scheduleRender,
@@ -2657,7 +3231,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           y,
           site: enz?.data,
           feature: feat?.data,
-          primer: pr?.data,
+          primer: pr?.data.primer,
+          primerItem: pr?.data,
           variant,
         };
 
@@ -2717,7 +3292,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               }
             }
           } else if (pr) {
-            propsRef.current.onPrimerClick?.(pr.data);
+            propsRef.current.onPrimerClick?.(pr.data.primer);
           } else {
             if (activeSelectionRef.current) {
               activeSelectionRef.current = null;
@@ -2816,11 +3391,38 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           bp,
           site: enz?.data,
           feature: feat?.data,
-          primer: pr?.data,
+          primer: pr?.data.primer,
         });
       },
       [pointToBp]
     );
+
+    const handleDoubleClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (x < propsRef.current.rowMetrics.gutterWidth - 4) return;
+
+      const enz = hitTestRects(x, y, enzymeHitsRef.current, 1);
+      if (enz) {
+        e.stopPropagation();
+        propsRef.current.onCutSiteDoubleClick?.(enz.data);
+        return;
+      }
+      const feat = hitTestRects(x, y, featureHitsRef.current, 1);
+      if (feat) {
+        e.stopPropagation();
+        propsRef.current.onFeatureDoubleClick?.(feat.data);
+        return;
+      }
+      const pr = hitTestRects(x, y, primerHitsRef.current, 2);
+      if (pr) {
+        e.stopPropagation();
+        propsRef.current.onPrimerDoubleClick?.(pr.data.primer);
+      }
+    }, []);
 
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLCanvasElement>) => {
@@ -3029,6 +3631,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           onPointerCancel={cancelActiveDrag}
           onLostPointerCapture={cancelActiveDrag}
           onPointerLeave={handlePointerLeave}
+          onDoubleClick={handleDoubleClick}
           onContextMenu={handleContextMenu}
           onKeyDown={handleKeyDown}
           onFocus={() => {

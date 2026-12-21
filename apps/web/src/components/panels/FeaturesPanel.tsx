@@ -138,6 +138,8 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
   selection,
   theme,
   customFeatures,
+  inspectorFocus,
+  onClearInspectorFocus,
   onSelectRange,
   onUpdateConstruct,
   onRotateOrigin,
@@ -152,7 +154,12 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
   const [showAddForm, setShowAddForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const featureItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const lastHandledFocusSeqRef = useRef<number | null>(null);
   const [form, setForm] = useState<FeatureFormState>(() =>
     makeDefaultForm(selection, seqLen, isProtein)
   );
@@ -167,6 +174,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     setCategory("all");
     setShowAddForm(false);
     setEditingId(null);
+    setHighlightedId(null);
     setStatusBanner(null);
   }, [construct.id]);
 
@@ -174,6 +182,9 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
       }
     };
   }, []);
@@ -291,6 +302,50 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     });
     setShowAddForm(true);
   };
+
+  // Handle external inspector focus requests (e.g. double-clicking a feature on a map canvas)
+  useEffect(() => {
+    if (!inspectorFocus || inspectorFocus.kind !== "feature") return;
+    if (lastHandledFocusSeqRef.current === inspectorFocus.seq) return;
+
+    const target = construct.features.find((f) => f.id === inspectorFocus.id);
+    if (!target) return;
+
+    lastHandledFocusSeqRef.current = inspectorFocus.seq;
+    setQuery("");
+    setCategory("all");
+
+    let rafId: number | null = null;
+    if (inspectorFocus.mode === "edit") {
+      openEditForm(target);
+      rafId = requestAnimationFrame(() => {
+        formRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      });
+    } else {
+      setHighlightedId(target.id);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedId(null);
+      }, 2500);
+      rafId = requestAnimationFrame(() => {
+        featureItemRefs.current
+          .get(target.id)
+          ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+
+    onClearInspectorFocus?.();
+    return () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [inspectorFocus, construct.features, seqLen, isProtein, onClearInspectorFocus]);
 
   const handleSaveForm = (e: React.FormEvent) => {
     e.preventDefault();
@@ -546,6 +601,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
       {/* Inline Add / Edit Form */}
       {showAddForm && (
         <form
+          ref={formRef}
           onSubmit={handleSaveForm}
           className={`border-b ${p.border} ${p.surface} px-3 py-2.5 space-y-2`}
         >
@@ -775,6 +831,13 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
             return (
               <div
                 key={feature.id}
+                ref={(el) => {
+                  if (el) {
+                    featureItemRefs.current.set(feature.id, el);
+                  } else {
+                    featureItemRefs.current.delete(feature.id);
+                  }
+                }}
                 role="button"
                 tabIndex={0}
                 onClick={() => onSelectRange(span.start, span.end)}
@@ -785,11 +848,15 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
                   }
                 }}
                 className={`group flex cursor-pointer items-start gap-2.5 px-3 py-2 transition-colors ${
-                  isSelected
+                  highlightedId === feature.id
                     ? p.isDark
-                      ? "bg-indigo-500/15"
-                      : "bg-indigo-50/90"
-                    : p.surfaceHover
+                      ? "bg-indigo-500/20 ring-1 ring-inset ring-indigo-400/70"
+                      : "bg-indigo-50 ring-1 ring-inset ring-indigo-500/70"
+                    : isSelected
+                      ? p.isDark
+                        ? "bg-indigo-500/15"
+                        : "bg-indigo-50/90"
+                      : p.surfaceHover
                 }`}
               >
                 {/* Jewel color dot */}

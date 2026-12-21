@@ -113,6 +113,8 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
   const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
   const setFindBarOpen = useWorkbenchStore((s) => s.setFindBarOpen);
   const setRightInspectorTab = useWorkbenchStore((s) => s.setRightInspectorTab);
+  const primerHybridization = useWorkbenchStore((s) => s.primerHybridization);
+  const focusInspectorObject = useWorkbenchStore((s) => s.focusInspectorObject);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
   const importFiles = useWorkbenchStore((s) => s.importFiles);
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
@@ -460,6 +462,30 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       navigateSequenceTo(primer.start);
     },
     [setSelection, setSelectedFeatureId, navigateSequenceTo],
+  );
+
+  const handleFeatureDoubleClick = useCallback(
+    (feature: Feature) => {
+      handleFeatureClick(feature);
+      focusInspectorObject({ kind: "feature", id: feature.id, mode: "edit" });
+    },
+    [handleFeatureClick, focusInspectorObject],
+  );
+
+  const handlePrimerDoubleClick = useCallback(
+    (primer: Primer) => {
+      handlePrimerClick(primer);
+      focusInspectorObject({ kind: "primer", id: primer.id, mode: "edit" });
+    },
+    [handlePrimerClick, focusInspectorObject],
+  );
+
+  const handleCutSiteDoubleClick = useCallback(
+    (site: CutSite) => {
+      handleCutSiteClick(site);
+      focusInspectorObject({ kind: "enzyme", name: site.enzymeName, position: site.topCut });
+    },
+    [handleCutSiteClick, focusInspectorObject],
   );
 
   const handleCrisprClick = useCallback(
@@ -1291,8 +1317,11 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 onSelectionChange={setSelection}
                 onSelectionCommit={handleMapSelectionCommit}
                 onFeatureClick={handleFeatureClick}
+                onFeatureDoubleClick={handleFeatureDoubleClick}
                 onCutSiteClick={handleCutSiteClick}
+                onCutSiteDoubleClick={handleCutSiteDoubleClick}
                 onPrimerClick={handlePrimerClick}
+                onPrimerDoubleClick={handlePrimerDoubleClick}
                 onCrisprClick={handleCrisprClick}
                 onContextMenuCanvas={(e, hit) => {
                   e.preventDefault();
@@ -1317,8 +1346,11 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
                 onSelectionChange={setSelection}
                 onSelectionCommit={handleMapSelectionCommit}
                 onFeatureClick={handleFeatureClick}
+                onFeatureDoubleClick={handleFeatureDoubleClick}
                 onCutSiteClick={handleCutSiteClick}
+                onCutSiteDoubleClick={handleCutSiteDoubleClick}
                 onPrimerClick={handlePrimerClick}
+                onPrimerDoubleClick={handlePrimerDoubleClick}
               />
             )}
           </div>
@@ -1549,13 +1581,17 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
               fontPreset={fontPreset}
               colorBlindSafe={colorBlindSafe}
               tracks={effectiveSequenceTracks}
+              primerHybridization={primerHybridization}
               className="w-full h-full"
               onSelectionChange={setSelection}
               onCursorChange={setCursorBp}
               onDirectEditKey={handleDirectEditKey}
               onFeatureClick={handleFeatureClick}
+              onFeatureDoubleClick={handleFeatureDoubleClick}
               onCutSiteClick={handleCutSiteClick}
+              onCutSiteDoubleClick={handleCutSiteDoubleClick}
               onPrimerClick={handlePrimerClick}
+              onPrimerDoubleClick={handlePrimerDoubleClick}
               onHoverPositionChange={setHoverBp}
               onContextMenuCanvas={(e, hit) => {
                 e.preventDefault();

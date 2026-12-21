@@ -60,5 +60,10 @@ export {
   type ScanPrimerBindingsOptions,
   type ScanPrimerBindingsResult,
 } from "./freezer-scan";
+export {
+  DEFAULT_PRIMER_HYBRIDIZATION_PARAMS,
+  findPrimerBindingSites,
+  type FindPrimerBindingSitesOptions,
+} from "./primer-hybridization";
 export * from "./bench-calculators";
 export * from "./qpcr-lamp";

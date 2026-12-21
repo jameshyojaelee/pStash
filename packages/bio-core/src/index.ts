@@ -30,3 +30,7 @@ export * from "./validation/self-test";
 // Disambiguate `reverseComplement` (exported by both `./sequence/index` and `./parsers/utils`);
 // expose the canonical IUPAC + RNA-aware implementation from `./sequence/index`.
 export { reverseComplement } from "./sequence/index";
+
+// Disambiguate `PrimerBindingSite` (exported by both `./types/thermo` and `./cloning/pcr-sdm`).
+export type { PrimerBindingSite } from "./types/thermo";
+export type { PrimerBindingSite as PcrSdmPrimerBindingSite } from "./cloning/pcr-sdm";

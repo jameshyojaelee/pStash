@@ -9,9 +9,14 @@
  */
 
 import type { Construct, Primer } from "../types/construct";
-import type { PolymeraseId } from "../types/thermo";
+import type {
+  PolymeraseId,
+  PrimerBindingKind,
+  PrimerHybridizationParams,
+} from "../types/thermo";
 import { cleanPastedDna, iupacMatchesBase, reverseComplement } from "../sequence/iupac";
 import { searchMotif, sliceCircular } from "../sequence/operations";
+import { findPrimerBindingSites } from "./primer-hybridization";
 import { calculatePairTa, calculateTm } from "./tm";
 
 export interface PrimerBindingHit {
@@ -31,10 +36,14 @@ export interface PrimerBindingHit {
   mismatches: number;
   /** Number of 5' non-annealing overhang bases. */
   tailLength: number;
+  /** Number of 3' non-annealing overhang bases (>0 for 5'-only secondary binding sites). */
+  threePrimeTailLength?: number;
   /** Melting temperature (°C) of the annealed portion. */
   annealingTm: number;
   /** Alias for `annealingTm`. */
   tm: number;
+  /** Binding classification when scanned with `options.hybridization`. */
+  bindingKind?: PrimerBindingKind;
   notes?: string;
 }
 
@@ -69,6 +78,12 @@ export interface ScanPrimerBindingsOptions {
   maxAmpliconBp?: number;
   /** Polymerase profile for Tm and Ta calculations (default: "q5"). */
   polymerase?: PolymeraseId;
+  /**
+   * Optional SnapGene-style primer hybridization parameters.
+   * When provided, per-oligo binding discovery delegates to `findPrimerBindingSites`
+   * (with only productive `"3prime"` hits used for PCR amplicon prediction).
+   */
+  hybridization?: Partial<PrimerHybridizationParams>;
 }
 
 export interface ScanPrimerBindingsResult {
@@ -230,117 +245,155 @@ export function scanPrimerBindings(
 
   const hits: PrimerBindingHit[] = [];
 
-  for (const oligo of oligos) {
-    const fullSeq = cleanPastedDna(oligo.sequence, true).sequence;
-    const oligoLen = fullSeq.length;
-    if (oligoLen < minAnnealLength || minAnnealLength > seqLen) continue;
-
-    // Seed with the 3'-most `seedLen` bases (honoring `minAnnealLength < 15` and never inflating
-    // above `minAnnealLength` from a stale `oligo.tailLength`), then extend 5'-ward.
-    const seedLen = Math.min(oligoLen, minAnnealLength);
-    const seedSeq = fullSeq.slice(oligoLen - seedLen);
-
-    const rawMatches = searchMotif(
-      { sequence: seq, topology: construct.topology },
-      seedSeq,
-      {
-        mode: "iupac",
-        strand: "both",
-        maxMismatches,
-        allowOverlaps: true,
-        includePalindromicReverse: true,
-      },
-    );
-
-    // Deduplicate by (strand, 3'-end coordinate) keeping the highest-quality binding for this oligo
-    const bestByAnchor = new Map<string, PrimerBindingHit>();
-
-    for (const m of rawMatches) {
-      const mm = m.mismatches ?? 0;
-
-      // Enforce polymerase 3'-end extension rule: for mismatch hits, the 3'-terminal 3 bases must match
-      if (mm > 0) {
-        const tail3Check = Math.min(3, seedLen);
-        let terminalOk = true;
-        for (let k = 1; k <= tail3Check; k++) {
-          if (
-            !iupacMatchesBase(
-              seedSeq[seedLen - k],
-              m.matchedSequence[m.matchedSequence.length - k],
-            )
-          ) {
-            terminalOk = false;
-            break;
-          }
-        }
-        if (!terminalOk) continue;
-      }
-
-      const extended = extendBinding5Prime(
-        seq,
-        isCircular,
-        fullSeq,
-        seedLen,
-        m.start,
-        m.strand,
-        mm,
-        maxMismatches,
-      );
-
-      if (extended.annealLen < minAnnealLength || extended.mismatches > maxMismatches) {
-        continue;
-      }
-
-      const annealingSequence = fullSeq.slice(extended.tailLength);
-      const tmVal = calculateTm(annealingSequence, { polymerase }).tm;
-
-      // 3'-end anchor on construct: `end` for +1 strand, `start` for -1 strand
-      const anchorCoord = m.strand === 1 ? extended.end : extended.start;
-      const anchorKey = `${m.strand}:${anchorCoord}`;
-
-      const candidate: PrimerBindingHit = {
-        oligoId: oligo.id,
-        oligoName: oligo.name,
-        sequence: fullSeq,
-        annealingSequence,
-        strand: m.strand,
-        start: extended.start,
-        end: extended.end,
-        wrapsOrigin: extended.wrapsOrigin,
-        mismatches: extended.mismatches,
-        tailLength: extended.tailLength,
-        annealingTm: tmVal,
-        tm: tmVal,
-        ...(oligo.notes ? { notes: oligo.notes } : {}),
-      };
-
-      const prev = bestByAnchor.get(anchorKey);
-      if (
-        !prev ||
-        candidate.mismatches < prev.mismatches ||
-        (candidate.mismatches === prev.mismatches &&
-          candidate.annealingSequence.length > prev.annealingSequence.length)
-      ) {
-        bestByAnchor.set(anchorKey, candidate);
+  if (options.hybridization !== undefined) {
+    for (const oligo of oligos) {
+      const sites = findPrimerBindingSites(construct, oligo.sequence, {
+        ...options.hybridization,
+        polymerase,
+      });
+      for (const site of sites) {
+        hits.push({
+          oligoId: oligo.id,
+          oligoName: oligo.name,
+          sequence: site.sequence,
+          annealingSequence: site.annealingSequence,
+          strand: site.strand,
+          start: site.start,
+          end: site.end,
+          wrapsOrigin: site.wrapsOrigin,
+          mismatches: site.mismatches,
+          tailLength: site.tailLength,
+          threePrimeTailLength: site.threePrimeTailLength,
+          annealingTm: site.annealingTm,
+          tm: site.annealingTm,
+          bindingKind: site.bindingKind,
+          ...(oligo.notes ? { notes: oligo.notes } : {}),
+        });
       }
     }
+  } else {
+    for (const oligo of oligos) {
+      const fullSeq = cleanPastedDna(oligo.sequence, true).sequence;
+      const oligoLen = fullSeq.length;
+      if (oligoLen < minAnnealLength || minAnnealLength > seqLen) continue;
 
-    for (const hit of bestByAnchor.values()) {
-      hits.push(hit);
+      // Seed with the 3'-most `seedLen` bases (honoring `minAnnealLength < 15` and never inflating
+      // above `minAnnealLength` from a stale `oligo.tailLength`), then extend 5'-ward.
+      const seedLen = Math.min(oligoLen, minAnnealLength);
+      const seedSeq = fullSeq.slice(oligoLen - seedLen);
+
+      const rawMatches = searchMotif(
+        { sequence: seq, topology: construct.topology },
+        seedSeq,
+        {
+          mode: "iupac",
+          strand: "both",
+          maxMismatches,
+          allowOverlaps: true,
+          includePalindromicReverse: true,
+        },
+      );
+
+      // Deduplicate by (strand, 3'-end coordinate) keeping the highest-quality binding for this oligo
+      const bestByAnchor = new Map<string, PrimerBindingHit>();
+
+      for (const m of rawMatches) {
+        const mm = m.mismatches ?? 0;
+
+        // Enforce polymerase 3'-end extension rule: for mismatch hits, the 3'-terminal 3 bases must match
+        if (mm > 0) {
+          const tail3Check = Math.min(3, seedLen);
+          let terminalOk = true;
+          for (let k = 1; k <= tail3Check; k++) {
+            if (
+              !iupacMatchesBase(
+                seedSeq[seedLen - k],
+                m.matchedSequence[m.matchedSequence.length - k],
+              )
+            ) {
+              terminalOk = false;
+              break;
+            }
+          }
+          if (!terminalOk) continue;
+        }
+
+        const extended = extendBinding5Prime(
+          seq,
+          isCircular,
+          fullSeq,
+          seedLen,
+          m.start,
+          m.strand,
+          mm,
+          maxMismatches,
+        );
+
+        if (extended.annealLen < minAnnealLength || extended.mismatches > maxMismatches) {
+          continue;
+        }
+
+        const annealingSequence = fullSeq.slice(extended.tailLength);
+        const baseTm = calculateTm(annealingSequence, { polymerase }).tm;
+        // Apply nearest-neighbor / empirical mismatch destabilization (~1.0-1.5°C per % mismatch; ~4.25°C per mismatch on a 20-mer)
+        const mismatchPenaltyC =
+          extended.mismatches > 0
+            ? (extended.mismatches * 85) / Math.max(10, annealingSequence.length)
+            : 0;
+        const tmVal = Math.max(0, Math.round((baseTm - mismatchPenaltyC) * 100) / 100);
+
+        // 3'-end anchor on construct: `end` for +1 strand, `start` for -1 strand
+        const anchorCoord = m.strand === 1 ? extended.end : extended.start;
+        const anchorKey = `${m.strand}:${anchorCoord}`;
+
+        const candidate: PrimerBindingHit = {
+          oligoId: oligo.id,
+          oligoName: oligo.name,
+          sequence: fullSeq,
+          annealingSequence,
+          strand: m.strand,
+          start: extended.start,
+          end: extended.end,
+          wrapsOrigin: extended.wrapsOrigin,
+          mismatches: extended.mismatches,
+          tailLength: extended.tailLength,
+          annealingTm: tmVal,
+          tm: tmVal,
+          ...(oligo.notes ? { notes: oligo.notes } : {}),
+        };
+
+        const prev = bestByAnchor.get(anchorKey);
+        if (
+          !prev ||
+          candidate.mismatches < prev.mismatches ||
+          (candidate.mismatches === prev.mismatches &&
+            candidate.annealingSequence.length > prev.annealingSequence.length)
+        ) {
+          bestByAnchor.set(anchorKey, candidate);
+        }
+      }
+
+      for (const hit of bestByAnchor.values()) {
+        hits.push(hit);
+      }
     }
   }
 
   hits.sort(
     (a, b) =>
+      (a.bindingKind === "5prime_only" ? 1 : 0) -
+        (b.bindingKind === "5prime_only" ? 1 : 0) ||
       a.mismatches - b.mismatches ||
       b.annealingTm - a.annealingTm ||
       a.start - b.start ||
       a.oligoName.localeCompare(b.oligoName),
   );
 
-  // Predict all valid inward-facing forward (+1) + reverse (-1) PCR amplicon pairs
-  const fwdHits = hits.filter((h) => h.strand === 1);
-  const revHits = hits.filter((h) => h.strand === -1);
+  // Predict all valid inward-facing forward (+1) + reverse (-1) PCR amplicon pairs.
+  // Exclude non-extending 5'-only secondary hits so they never produce fake PCR amplicons.
+  const extendableHits = hits.filter((h) => h.bindingKind !== "5prime_only");
+  const fwdHits = extendableHits.filter((h) => h.strand === 1);
+  const revHits = extendableHits.filter((h) => h.strand === -1);
   const amplicons: PredictedAmplicon[] = [];
 
   for (const fwd of fwdHits) {

@@ -78,8 +78,11 @@ export interface LinearMapCanvasProps {
   onSelectionChange?: (selection: SequenceSelection | null) => void;
   onSelectionCommit?: (selection: SequenceSelection | null, focusBp?: number) => void;
   onFeatureClick?: (feature: Feature) => void;
+  onFeatureDoubleClick?: (feature: Feature) => void;
   onCutSiteClick?: (site: CutSite) => void;
+  onCutSiteDoubleClick?: (site: CutSite) => void;
   onPrimerClick?: (primer: Primer) => void;
+  onPrimerDoubleClick?: (primer: Primer) => void;
   onViewportChange?: (range: { start: number; end: number }) => void;
   onContextMenuCanvas?: (
     e: React.MouseEvent<HTMLCanvasElement>,
@@ -184,8 +187,11 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       onSelectionChange,
       onSelectionCommit,
       onFeatureClick,
+      onFeatureDoubleClick,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onViewportChange,
       onContextMenuCanvas,
     },
@@ -363,8 +369,11 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       onSelectionChange,
       onSelectionCommit,
       onFeatureClick,
+      onFeatureDoubleClick,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onViewportChange,
       onContextMenuCanvas,
     });
@@ -383,8 +392,11 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       onSelectionChange,
       onSelectionCommit,
       onFeatureClick,
+      onFeatureDoubleClick,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onViewportChange,
       onContextMenuCanvas,
     };
@@ -880,6 +892,13 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             const spans = getLinearFeatureSpans(f, len);
             const totalLen = spans.reduce((acc, s) => acc + (s.end - s.start), 0);
             const first = spans[0];
+            const lines = [
+              `${f.type} · ${f.strand === 1 ? "+" : f.strand === -1 ? "−" : "·"}`,
+              first
+                ? `${first.start + 1}..${first.end} (${formatBp(totalLen)})`
+                : formatBp(totalLen),
+            ];
+            if (p.onFeatureDoubleClick) lines.push("Double-click to edit");
             drawCanvasTooltip(
               ctx,
               t,
@@ -888,12 +907,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
               hover.x,
               hover.y,
               f.name,
-              [
-                `${f.type} · ${f.strand === 1 ? "+" : f.strand === -1 ? "−" : "·"}`,
-                first
-                  ? `${first.start + 1}..${first.end} (${formatBp(totalLen)})`
-                  : formatBp(totalLen),
-              ],
+              lines,
               getFeatureColor(f, t)
             );
           } else if (hover.kind === "enzyme") {
@@ -902,6 +916,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             if (s.methylationBlocked) {
               lines.push(`⚠ Blocked (${s.methylationWarnings.join(", ").toUpperCase()})`);
             }
+            if (p.onCutSiteDoubleClick) lines.push("Double-click to inspect");
             drawCanvasTooltip(
               ctx,
               t,
@@ -915,6 +930,11 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
             );
           } else if (hover.kind === "primer") {
             const pr = hover.primer;
+            const lines = [
+              `${pr.strand === 1 ? "Fwd (+)" : "Rev (−)"} · ${pr.start + 1}..${pr.end}`,
+              pr.tm ? `Tm ${pr.tm.toFixed(1)}°C` : `${pr.sequence.length} nt`,
+            ];
+            if (p.onPrimerDoubleClick) lines.push("Double-click to edit");
             drawCanvasTooltip(
               ctx,
               t,
@@ -923,10 +943,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
               hover.x,
               hover.y,
               pr.name,
-              [
-                `${pr.strand === 1 ? "Fwd (+)" : "Rev (−)"} · ${pr.start + 1}..${pr.end}`,
-                pr.tm ? `Tm ${pr.tm.toFixed(1)}°C` : `${pr.sequence.length} nt`,
-              ],
+              lines,
               pr.color || t.primerDefault
             );
           }
@@ -1565,6 +1582,42 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       propsRef.current.onContextMenuCanvas(e, null);
     }, []);
 
+    const handleDoubleClick = useCallback(
+      (e: React.MouseEvent<HTMLCanvasElement>) => {
+        const canvas = canvasRef.current;
+        if (!canvas) {
+          resetView();
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+
+        const enz = hitTestRects(x, y, enzymeRectsRef.current, 2);
+        const feat = hitTestRects(x, y, featureRectsRef.current, 1);
+        const pr = hitTestRects(x, y, primerRectsRef.current, 2);
+
+        if (enz) {
+          if (propsRef.current.onCutSiteDoubleClick) {
+            propsRef.current.onCutSiteDoubleClick(enz.data);
+            return;
+          }
+        } else if (feat) {
+          if (propsRef.current.onFeatureDoubleClick) {
+            propsRef.current.onFeatureDoubleClick(feat.data);
+            return;
+          }
+        } else if (pr) {
+          if (propsRef.current.onPrimerDoubleClick) {
+            propsRef.current.onPrimerDoubleClick(pr.data);
+            return;
+          }
+        }
+        resetView();
+      },
+      [resetView]
+    );
+
     return (
       <div
         ref={containerRef}
@@ -1584,7 +1637,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           onPointerLeave={handlePointerLeave}
           onContextMenu={handleContextMenu}
           onKeyDown={handleKeyDown}
-          onDoubleClick={resetView}
+          onDoubleClick={handleDoubleClick}
           aria-label={`Linear map overview of ${construct.name}, ${construct.sequence.length.toLocaleString()} bp, ${construct.features.length} features. Use arrow keys to pan and plus, minus, or zero to zoom.`}
         />
       </div>

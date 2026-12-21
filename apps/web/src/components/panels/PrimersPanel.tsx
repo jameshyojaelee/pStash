@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,7 +8,10 @@ import {
   ChevronUp,
   Copy,
   Download,
+  Edit3,
   Plus,
+  RotateCcw,
+  SlidersHorizontal,
   Snowflake,
   Sparkles,
   Thermometer,
@@ -16,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  DEFAULT_PRIMER_HYBRIDIZATION_PARAMS,
   analyzeHeteroDimer,
   analyzeSecondaryStructure,
   calculatePairTa,
@@ -23,16 +27,21 @@ import {
   cleanPastedDna,
   designPcrPrimers,
   exportPrimerOrder,
+  findPrimerBindingSites,
   reverseComplement,
   scanPrimerBindings,
+  type Construct,
   type PolymeraseId,
   type Primer,
   type PrimerBindingHit,
+  type PrimerHybridizationParams,
   type PrimerOrderEntry,
   type PrimerOrderFormat,
   type PrimerPairResult,
   type SecondaryStructureResult,
 } from "@pstash/bio-core";
+
+type DetectedBindingSite = ReturnType<typeof findPrimerBindingSites>[number];
 import type { InspectorPanelProps } from "./types";
 import {
   copyToClipboard,
@@ -40,6 +49,7 @@ import {
   getFeatureSpan,
   getPanelPalette,
   isDnaConstruct,
+  type PanelPalette,
 } from "./panelTheme";
 import {
   MetricHelpPopover,
@@ -61,6 +71,61 @@ const EXPORT_FORMATS: Array<{ id: PrimerOrderFormat; label: string; ext: string 
   { id: "twist_csv", label: "Twist Bioscience CSV", ext: "csv" },
   { id: "genscript_csv", label: "GenScript CSV", ext: "csv" },
 ];
+
+const PRIMER_COLOR_SWATCHES = [
+  "#14B8A6",
+  "#6366F1",
+  "#EC4899",
+  "#F59E0B",
+  "#10B981",
+  "#3B82F6",
+  "#A855F7",
+  "#EF4444",
+] as const;
+
+const HYBRIDIZATION_HELP_BODY = (
+  <div className="space-y-1.5">
+    <p>
+      <strong>3&prime;-End Seed-and-Extend:</strong> scans both strands
+      (circular-aware) for at least <code>min3PrimeMatch</code> complementary
+      bases at the primer&apos;s 3&prime; end, then extends 5&prime;-ward.
+    </p>
+    <p>
+      <strong>Single Isolated Mismatch:</strong> when enabled, tolerates one
+      internal mismatch while enforcing strict 3&prime;-terminal base pairing
+      for polymerase extension and requiring a &ge;3 bp continuous match bridge
+      so non-annealing 5&prime; overhangs (RE, Gibson, Golden Gate tails) are
+      auto-detected rather than absorbed.
+    </p>
+    <p>
+      <strong>Thermodynamic Filter:</strong> computes SantaLucia/Owczarzy
+      nearest-neighbor Tm with a <code>&minus;85/len °C</code> mismatch penalty;
+      sites below <code>minTmC</code> are excluded.
+    </p>
+    <p>
+      <strong>5&prime;-Only Secondary Sites:</strong> optionally flags
+      non-extensible binding sites that fail 3&prime; matching but match at
+      least <code>min5PrimeMatch</code> bases at the 5&prime; end.
+    </p>
+  </div>
+);
+
+interface EditPrimerFormState {
+  id: string;
+  name: string;
+  sequence: string;
+  autoRebind: boolean;
+  selectedSiteIdx: number;
+  strand: 1 | -1;
+  tailLen: string;
+  color: string;
+  notes: string;
+  originalStart: number;
+  originalEnd: number;
+  originalStrand: 1 | -1;
+  originalTailLength: number;
+  originalSequence: string;
+}
 
 function severityBadgeClass(
   severity: SecondaryStructureResult["severity"],
@@ -89,12 +154,291 @@ function getAnnealingSeq(primer: Primer): string {
   return primer.sequence;
 }
 
+function computeManualBindingCoords(
+  construct: Construct,
+  anneal: string,
+  strand: 1 | -1,
+  fallbackStart: number
+): { start: number; end: number } {
+  const upperSeq = construct.sequence.toUpperCase();
+  const seqLen = upperSeq.length;
+  if (seqLen === 0) return { start: 0, end: 0 };
+
+  const searchTarget = strand === 1 ? anneal : reverseComplement(anneal, false);
+  const searchHaystack =
+    construct.topology === "circular" && anneal.length > 1
+      ? upperSeq + upperSeq.slice(0, Math.min(seqLen, anneal.length - 1))
+      : upperSeq;
+  const foundIdx = searchHaystack.indexOf(searchTarget);
+
+  if (foundIdx >= 0) {
+    const start = foundIdx % seqLen;
+    const rawEnd = start + anneal.length;
+    const end =
+      construct.topology === "circular" && rawEnd > seqLen
+        ? rawEnd % seqLen
+        : Math.min(seqLen, rawEnd);
+    return { start, end };
+  }
+
+  const start = Math.max(0, Math.min(seqLen - 1, fallbackStart));
+  const rawEnd = start + anneal.length;
+  const end =
+    construct.topology === "circular" && rawEnd > seqLen
+      ? rawEnd % seqLen
+      : Math.min(seqLen, rawEnd);
+  return { start, end };
+}
+
+function formatHybSummary(params: PrimerHybridizationParams): string {
+  const parts = [
+    `3' ≥${params.min3PrimeMatch} bp`,
+    params.allowSingleIsolatedMismatch ? "1 mm" : "0 mm",
+    `Tm ≥${params.minTmC}°C`,
+  ];
+  if (params.show5PrimeBindingSites) {
+    parts.push(`5' ≥${params.min5PrimeMatch} bp`);
+  }
+  return parts.join(" · ");
+}
+
+interface BindingSitesPreviewProps {
+  sites: DetectedBindingSite[];
+  selectedIndex: number;
+  onSelectIndex: (index: number) => void;
+  seqLength: number;
+  hybParams: PrimerHybridizationParams;
+  palette: PanelPalette;
+  onSwitchToManual: () => void;
+  onOpenHybDrawer: () => void;
+  preserveExistingNotice?: string;
+}
+
+const BindingSitesPreview: React.FC<BindingSitesPreviewProps> = ({
+  sites,
+  selectedIndex,
+  onSelectIndex,
+  seqLength,
+  hybParams,
+  palette: p,
+  onSwitchToManual,
+  onOpenHybDrawer,
+  preserveExistingNotice,
+}) => {
+  if (seqLength < 6) {
+    return null;
+  }
+
+  if (sites.length === 0) {
+    return (
+      <div
+        role="status"
+        className={`rounded-md border p-2 text-[11px] space-y-1.5 ${
+          p.isDark
+            ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+            : "border-amber-300 bg-amber-50 text-amber-900"
+        }`}
+      >
+        <div className="flex items-start gap-1.5">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            No binding site matched current hybridization parameters (3&prime;
+            &ge; {hybParams.min3PrimeMatch} bp, Tm &ge; {hybParams.minTmC}°C).
+            Adjust Hybridization Parameters above or switch to Manual placement.
+          </span>
+        </div>
+        {preserveExistingNotice && (
+          <p className="opacity-85">{preserveExistingNotice}</p>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <button
+            type="button"
+            onClick={onOpenHybDrawer}
+            className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+          >
+            Hybridization Params
+          </button>
+          <button
+            type="button"
+            onClick={onSwitchToManual}
+            className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer ${p.buttonSecondary}`}
+          >
+            Switch to Manual
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const clampedIdx = Math.min(selectedIndex, sites.length - 1);
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <span
+          className={`text-[11px] font-medium ${
+            p.isDark ? "text-teal-300" : "text-teal-800"
+          }`}
+        >
+          {sites.length === 1
+            ? "Auto-detected binding site"
+            : `${sites.length} binding sites found — select target`}
+        </span>
+      </div>
+      <div className="max-h-32 space-y-1 overflow-y-auto pr-0.5">
+        {sites.map((site, idx) => {
+          const isSelected = idx === clampedIdx;
+          return (
+            <button
+              key={`${site.strand}-${site.start}-${site.end}-${site.bindingKind}-${idx}`}
+              type="button"
+              aria-pressed={isSelected}
+              onClick={() => onSelectIndex(idx)}
+              className={`w-full rounded-md border px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                isSelected
+                  ? p.isDark
+                    ? "border-teal-400/60 bg-teal-500/15 text-slate-100"
+                    : "border-teal-500 bg-teal-50 text-slate-900"
+                  : `${p.border} ${p.surfaceElevated} ${p.surfaceHover}`
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                <span
+                  className={`inline-flex items-center gap-0.5 font-semibold ${
+                    site.strand === 1
+                      ? p.isDark
+                        ? "text-emerald-300"
+                        : "text-emerald-700"
+                      : p.isDark
+                        ? "text-amber-300"
+                        : "text-amber-700"
+                  }`}
+                >
+                  {site.strand === 1 ? (
+                    <ArrowRight className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <ArrowLeft className="h-3 w-3 shrink-0" />
+                  )}
+                  {site.strand === 1 ? "+" : "-"}
+                </span>
+                <span>
+                  {site.start + 1}..{site.end}
+                  {site.wrapsOrigin ? " (wraps)" : ""}
+                </span>
+                <span
+                  className={`rounded px-1 py-0.5 text-[10px] leading-none ${
+                    site.mismatches === 0
+                      ? p.isDark
+                        ? "bg-emerald-500/20 text-emerald-200"
+                        : "bg-emerald-50 text-emerald-800"
+                      : p.isDark
+                        ? "bg-amber-500/20 text-amber-200"
+                        : "bg-amber-50 text-amber-900"
+                  }`}
+                >
+                  {site.mismatches} mm
+                </span>
+                {site.bindingKind === "5prime_only" && (
+                  <span
+                    className={`rounded border px-1 py-0.5 text-[10px] leading-none font-medium ${
+                      p.isDark
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                        : "border-amber-300 bg-amber-50 text-amber-900"
+                    }`}
+                  >
+                    5&prime;-only
+                  </span>
+                )}
+              </div>
+              <div
+                className={`mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums ${p.textMuted}`}
+              >
+                <span>Anneal {site.annealingSequence.length} nt</span>
+                {site.tailLength > 0 && (
+                  <span
+                    className={
+                      p.isDark
+                        ? "text-indigo-300 font-medium"
+                        : "text-indigo-700 font-medium"
+                    }
+                  >
+                    5&prime; Tail {site.tailLength} nt
+                  </span>
+                )}
+                <span
+                  className={
+                    p.isDark
+                      ? "text-teal-300 font-medium"
+                      : "text-teal-800 font-medium"
+                  }
+                >
+                  Tm {site.annealingTm.toFixed(1)}°C
+                </span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+interface TmPreviewBarProps {
+  fullLength: number;
+  annealTm: number;
+  fullTm: number;
+  gcPercent: number;
+  tailLength: number;
+  palette: PanelPalette;
+}
+
+const TmPreviewBar: React.FC<TmPreviewBarProps> = ({
+  fullLength,
+  annealTm,
+  fullTm,
+  gcPercent,
+  tailLength,
+  palette: p,
+}) => (
+  <div
+    className={`flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-md border px-2 py-1 font-mono text-[11px] tabular-nums ${p.border} ${p.surfaceElevated}`}
+  >
+    <span>{fullLength} nt</span>
+    <span
+      className={
+        p.isDark ? "text-teal-300 font-medium" : "text-teal-800 font-medium"
+      }
+    >
+      Anneal Tm {annealTm.toFixed(1)}°C
+    </span>
+    {tailLength > 0 && (
+      <>
+        <span className={p.textMuted}>Full Tm {fullTm.toFixed(1)}°C</span>
+        <span
+          className={
+            p.isDark
+              ? "text-indigo-300 font-medium"
+              : "text-indigo-700 font-medium"
+          }
+        >
+          5&prime; Overhang {tailLength} nt
+        </span>
+      </>
+    )}
+    <span>GC {gcPercent.toFixed(1)}%</span>
+  </div>
+);
+
 export const PrimersPanel: React.FC<InspectorPanelProps> = ({
   construct,
   oligos = [],
   selection,
   theme,
   defaultPolymerase,
+  primerHybridization,
+  onPrimerHybridizationChange,
+  inspectorFocus,
+  onClearInspectorFocus,
   onSelectRange,
   onUpdateConstruct,
   onAddPrimer,
@@ -105,6 +449,38 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
   const [polymerase, setPolymerase] = useState<PolymeraseId>(
     defaultPolymerase ?? "q5"
   );
+  const [localHybParams, setLocalHybParams] =
+    useState<PrimerHybridizationParams>(() => ({
+      ...DEFAULT_PRIMER_HYBRIDIZATION_PARAMS,
+    }));
+  const hybParams: PrimerHybridizationParams =
+    primerHybridization ?? localHybParams;
+
+  const updateHybParams = useCallback(
+    (next: PrimerHybridizationParams) => {
+      if (!primerHybridization) {
+        setLocalHybParams(next);
+      }
+      onPrimerHybridizationChange?.(next);
+    },
+    [primerHybridization, onPrimerHybridizationChange]
+  );
+
+  const [showHybDrawer, setShowHybDrawer] = useState(false);
+  const [min3Draft, setMin3Draft] = useState(String(hybParams.min3PrimeMatch));
+  const [minTmDraft, setMinTmDraft] = useState(String(hybParams.minTmC));
+  const [min5Draft, setMin5Draft] = useState(String(hybParams.min5PrimeMatch));
+
+  useEffect(() => {
+    setMin3Draft(String(hybParams.min3PrimeMatch));
+    setMinTmDraft(String(hybParams.minTmC));
+    setMin5Draft(String(hybParams.min5PrimeMatch));
+  }, [
+    hybParams.min3PrimeMatch,
+    hybParams.minTmC,
+    hybParams.min5PrimeMatch,
+  ]);
+
   const [exportFormat, setExportFormat] =
     useState<PrimerOrderFormat>("idt_bulk_csv");
   const [showAddForm, setShowAddForm] = useState(false);
@@ -114,6 +490,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const primerCardRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const lastHandledFocusSeqRef = useRef<number | null>(null);
   const [pairFwdId, setPairFwdId] = useState<string>("");
   const [pairRevId, setPairRevId] = useState<string>("");
   const [designedPairs, setDesignedPairs] = useState<PrimerPairResult[] | null>(
@@ -122,6 +500,19 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
   const [designError, setDesignError] = useState<string | null>(null);
   const [pasteHint, setPasteHint] = useState<string | null>(null);
   const [manualError, setManualError] = useState<string | null>(null);
+
+  // Add primer form state
+  const [newName, setNewName] = useState("");
+  const [newSeq, setNewSeq] = useState("");
+  const [addAutoBind, setAddAutoBind] = useState(true);
+  const [selectedAddSiteIdx, setSelectedAddSiteIdx] = useState(0);
+  const [newStrand, setNewStrand] = useState<1 | -1>(1);
+  const [newTailLen, setNewTailLen] = useState("0");
+
+  // Inline edit primer state
+  const [editForm, setEditForm] = useState<EditPrimerFormState | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editPasteHint, setEditPasteHint] = useState<string | null>(null);
 
   // Sync polymerase when defaultPolymerase changes in settings
   useEffect(() => {
@@ -135,6 +526,9 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     setDesignedPairs(null);
     setDesignError(null);
     setShowAddForm(false);
+    setEditForm(null);
+    setEditError(null);
+    setEditPasteHint(null);
     setPairFwdId("");
     setPairRevId("");
     setExpandedId(null);
@@ -152,11 +546,70 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     };
   }, []);
 
-  // Manual primer form state
-  const [newName, setNewName] = useState("");
-  const [newSeq, setNewSeq] = useState("");
-  const [newStrand, setNewStrand] = useState<1 | -1>(1);
-  const [newTailLen, setNewTailLen] = useState("0");
+  const startEditPrimer = useCallback(
+    (primer: Primer) => {
+      setShowAddForm(false);
+      setEditError(null);
+      setEditPasteHint(null);
+      const cleanedSeq = cleanPastedDna(primer.sequence, true).sequence;
+      const initialSites =
+        isDna && cleanedSeq.length >= 6
+          ? findPrimerBindingSites(construct, cleanedSeq, {
+              ...hybParams,
+              polymerase,
+            })
+          : [];
+      const matchingIdx = initialSites.findIndex(
+        (site) =>
+          site.start === primer.start &&
+          site.end === primer.end &&
+          site.strand === primer.strand
+      );
+      setEditForm({
+        id: primer.id,
+        name: primer.name,
+        sequence: primer.sequence,
+        autoRebind: true,
+        selectedSiteIdx: matchingIdx >= 0 ? matchingIdx : 0,
+        strand: primer.strand,
+        tailLen: String(primer.tailLength ?? 0),
+        color: primer.color ?? PRIMER_COLOR_SWATCHES[0],
+        notes: primer.notes ?? "",
+        originalStart: primer.start,
+        originalEnd: primer.end,
+        originalStrand: primer.strand,
+        originalTailLength: primer.tailLength ?? 0,
+        originalSequence: cleanedSeq,
+      });
+    },
+    [construct, hybParams, isDna, polymerase]
+  );
+
+  // Handle double-click / inspectorFocus targeting a specific primer
+  useEffect(() => {
+    if (!inspectorFocus || inspectorFocus.kind !== "primer") return;
+    if (lastHandledFocusSeqRef.current === inspectorFocus.seq) return;
+    const target = construct.primers.find((pr) => pr.id === inspectorFocus.id);
+    if (!target) return;
+
+    lastHandledFocusSeqRef.current = inspectorFocus.seq;
+    setExpandedId(target.id);
+    if (inspectorFocus.mode === "edit") {
+      startEditPrimer(target);
+    }
+    const cardEl = primerCardRefs.current.get(target.id);
+    if (cardEl) {
+      window.requestAnimationFrame(() => {
+        cardEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+    onClearInspectorFocus?.();
+  }, [
+    inspectorFocus,
+    construct.primers,
+    startEditPrimer,
+    onClearInspectorFocus,
+  ]);
 
   // Compute live thermodynamics & secondary structures for all construct primers
   const analyzedPrimers = useMemo(() => {
@@ -182,7 +635,6 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
   }, [construct.primers, polymerase, isDna]);
 
   // Auto-resolve pair for live Ta + Hetero-Dimer calculation.
-  // Search ALL construct.primers by ID so picking an opposite-strand primer never snaps back!
   const fwdPrimers = useMemo(
     () => construct.primers.filter((pr) => pr.strand === 1),
     [construct.primers]
@@ -227,44 +679,140 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     return { ta, heteroDimer, isSelfPair, isSameStrand };
   }, [selectedFwd, selectedRev, polymerase, isDna]);
 
-  // Check My Freezer: scan workspace oligos against active construct (0-2 mismatches + 5' tail support + PCR amplicons)
+  // Check My Freezer: honor user hybridization settings + polymerase
   const freezerScan = useMemo(() => {
     if (!isDna || !oligos || oligos.length === 0 || construct.sequence.length < 12) {
       return { hits: [], amplicons: [] };
     }
     return scanPrimerBindings(construct, oligos, {
-      maxMismatches: 2,
+      hybridization: hybParams,
       polymerase,
     });
-  }, [construct, oligos, polymerase, isDna]);
+  }, [construct, oligos, hybParams, polymerase, isDna]);
 
   const attachedSeqSet = useMemo(
     () => new Set(construct.primers.map((pr) => pr.sequence.toUpperCase())),
     [construct.primers]
   );
 
+  // Add form cleaned sequence & live auto-binding detection
   const cleanedNewSeq = useMemo(() => cleanPastedDna(newSeq, true), [newSeq]);
 
-  // Compute live Tm on the ANNEALING region (`slice(tailLen)`), plus Full Tm when a 5' tail is specified
-  const manualTmPreview = useMemo(() => {
+  const addBindingSites = useMemo<DetectedBindingSite[]>(() => {
+    if (!isDna || !showAddForm || cleanedNewSeq.sequence.length < 6) {
+      return [];
+    }
+    return findPrimerBindingSites(construct, cleanedNewSeq.sequence, {
+      ...hybParams,
+      polymerase,
+    });
+  }, [isDna, showAddForm, construct, cleanedNewSeq.sequence, hybParams, polymerase]);
+
+  const selectedAddSite = useMemo<DetectedBindingSite | null>(() => {
+    if (!addAutoBind || addBindingSites.length === 0) return null;
+    return addBindingSites[selectedAddSiteIdx] ?? addBindingSites[0] ?? null;
+  }, [addAutoBind, addBindingSites, selectedAddSiteIdx]);
+
+  // Live Tm preview for Add Primer form (auto-detected site OR manual tail)
+  const addTmPreview = useMemo(() => {
     if (!isDna) return null;
     const fullSeq = cleanedNewSeq.sequence;
     if (fullSeq.length < 6) return null;
-    const parsedTail = Math.max(0, parseInt(newTailLen, 10) || 0);
+
+    if (selectedAddSite) {
+      return {
+        fullLength: fullSeq.length,
+        tailLength: selectedAddSite.tailLength,
+        annealTm: selectedAddSite.annealingTm,
+        fullTm: selectedAddSite.fullTm,
+        gcPercent: selectedAddSite.gcPercent,
+      };
+    }
+
+    const parsedTail = addAutoBind ? 0 : Math.max(0, parseInt(newTailLen, 10) || 0);
     const clampedTail = Math.min(Math.max(0, fullSeq.length - 6), parsedTail);
     const annealSeq = fullSeq.slice(clampedTail);
     if (annealSeq.length < 6) return null;
-    const annealTm = calculateTm(annealSeq, { polymerase });
-    const fullTm =
-      clampedTail > 0 ? calculateTm(fullSeq, { polymerase }) : annealTm;
+    const annealTmRes = calculateTm(annealSeq, { polymerase });
+    const fullTmRes =
+      clampedTail > 0 ? calculateTm(fullSeq, { polymerase }) : annealTmRes;
     return {
       fullLength: fullSeq.length,
       tailLength: clampedTail,
-      annealLength: annealSeq.length,
-      annealTm,
-      fullTm,
+      annealTm: annealTmRes.tm,
+      fullTm: fullTmRes.tm,
+      gcPercent: annealTmRes.gcPercent,
     };
-  }, [cleanedNewSeq.sequence, newTailLen, polymerase, isDna]);
+  }, [
+    isDna,
+    cleanedNewSeq.sequence,
+    selectedAddSite,
+    addAutoBind,
+    newTailLen,
+    polymerase,
+  ]);
+
+  // Inline Edit form cleaned sequence & live auto-binding detection
+  const cleanedEditSeq = useMemo(
+    () => cleanPastedDna(editForm?.sequence ?? "", true),
+    [editForm?.sequence]
+  );
+
+  const editBindingSites = useMemo<DetectedBindingSite[]>(() => {
+    if (!isDna || !editForm || cleanedEditSeq.sequence.length < 6) {
+      return [];
+    }
+    return findPrimerBindingSites(construct, cleanedEditSeq.sequence, {
+      ...hybParams,
+      polymerase,
+    });
+  }, [isDna, editForm, construct, cleanedEditSeq.sequence, hybParams, polymerase]);
+
+  const selectedEditSite = useMemo<DetectedBindingSite | null>(() => {
+    if (!editForm || !editForm.autoRebind || editBindingSites.length === 0) {
+      return null;
+    }
+    return (
+      editBindingSites[editForm.selectedSiteIdx] ?? editBindingSites[0] ?? null
+    );
+  }, [editForm, editBindingSites]);
+
+  // Live Tm preview for Inline Edit form
+  const editTmPreview = useMemo(() => {
+    if (!isDna || !editForm) return null;
+    const fullSeq = cleanedEditSeq.sequence;
+    if (fullSeq.length < 6) return null;
+
+    if (selectedEditSite) {
+      return {
+        fullLength: fullSeq.length,
+        tailLength: selectedEditSite.tailLength,
+        annealTm: selectedEditSite.annealingTm,
+        fullTm: selectedEditSite.fullTm,
+        gcPercent: selectedEditSite.gcPercent,
+      };
+    }
+
+    const fallbackTail =
+      editForm.autoRebind && fullSeq === editForm.originalSequence
+        ? editForm.originalTailLength
+        : editForm.autoRebind
+          ? 0
+          : Math.max(0, parseInt(editForm.tailLen, 10) || 0);
+    const clampedTail = Math.min(Math.max(0, fullSeq.length - 6), fallbackTail);
+    const annealSeq = fullSeq.slice(clampedTail);
+    if (annealSeq.length < 6) return null;
+    const annealTmRes = calculateTm(annealSeq, { polymerase });
+    const fullTmRes =
+      clampedTail > 0 ? calculateTm(fullSeq, { polymerase }) : annealTmRes;
+    return {
+      fullLength: fullSeq.length,
+      tailLength: clampedTail,
+      annealTm: annealTmRes.tm,
+      fullTm: fullTmRes.tm,
+      gcPercent: annealTmRes.gcPercent,
+    };
+  }, [isDna, editForm, cleanedEditSeq.sequence, selectedEditSite, polymerase]);
 
   if (!isDna) {
     return (
@@ -400,8 +948,13 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
   };
 
   const openManualAdd = () => {
+    setEditForm(null);
     setShowAddForm(true);
     setManualError(null);
+    setPasteHint(null);
+    setAddAutoBind(true);
+    setSelectedAddSiteIdx(0);
+    setNewTailLen("0");
     setNewName(`Primer_${construct.primers.length + 1}`);
     const seqLen = construct.sequence.length;
     if (selection && selection.start !== selection.end && seqLen > 0) {
@@ -410,7 +963,6 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
         const len = Math.min(30, selection.end - selection.start);
         region = construct.sequence.slice(selection.start, selection.start + len);
       } else if (construct.topology === "circular") {
-        // Handle circular origin-wrapping selections cleanly
         const wrapped =
           construct.sequence.slice(selection.start) +
           construct.sequence.slice(0, selection.end);
@@ -426,6 +978,15 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     } else {
       setNewSeq("");
     }
+  };
+
+  const handleToggleAddAutoBind = (nextAuto: boolean) => {
+    if (!nextAuto && selectedAddSite) {
+      setNewStrand(selectedAddSite.strand);
+      setNewTailLen(String(selectedAddSite.tailLength));
+    }
+    setAddAutoBind(nextAuto);
+    setManualError(null);
   };
 
   const handleSaveManualPrimer = (e: React.FormEvent) => {
@@ -445,48 +1006,54 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       return;
     }
 
-    const parsedTail = Math.max(0, parseInt(newTailLen, 10) || 0);
-    if (parsedTail > cleanSeq.length - 6) {
-      setManualError(
-        `5' tail (${parsedTail} nt) leaves fewer than 6 annealing bases.`
-      );
-      return;
-    }
-    const tailLen = parsedTail;
-    const anneal = cleanSeq.slice(tailLen);
-    const searchTarget =
-      newStrand === 1 ? anneal : reverseComplement(anneal, false);
-
-    // Circular-aware binding search (handles sites straddling bp 1 origin!)
-    const upperSeq = construct.sequence.toUpperCase();
-    const seqLen = upperSeq.length;
-    const searchHaystack =
-      construct.topology === "circular" && seqLen > 0 && anneal.length > 1
-        ? upperSeq + upperSeq.slice(0, Math.min(seqLen, anneal.length - 1))
-        : upperSeq;
-    const foundIdx = searchHaystack.indexOf(searchTarget);
-
     let start: number;
     let end: number;
-    if (foundIdx >= 0 && seqLen > 0) {
-      start = foundIdx % seqLen;
-      const rawEnd = start + anneal.length;
-      end =
-        construct.topology === "circular" && rawEnd > seqLen
-          ? rawEnd % seqLen
-          : Math.min(seqLen, rawEnd);
-    } else {
-      start = selection ? selection.start : 0;
-      const rawEnd = start + anneal.length;
-      end =
-        construct.topology === "circular" && seqLen > 0 && rawEnd > seqLen
-          ? rawEnd % seqLen
-          : Math.min(seqLen, rawEnd);
-    }
+    let strand: 1 | -1;
+    let tailLength: number;
+    let tmVal: number;
+    let tmFullVal: number;
+    let gcPercentVal: number;
 
-    const tmRes = calculateTm(anneal, { polymerase });
-    const fullTmRes =
-      tailLen > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
+    if (addAutoBind) {
+      if (!selectedAddSite) {
+        setManualError(
+          `No binding site matched current hybridization parameters (3' ≥ ${hybParams.min3PrimeMatch} bp, Tm ≥ ${hybParams.minTmC}°C). Adjust Hybridization Parameters above or switch to Manual placement.`
+        );
+        return;
+      }
+      start = selectedAddSite.start;
+      end = selectedAddSite.end;
+      strand = selectedAddSite.strand;
+      tailLength = selectedAddSite.tailLength;
+      tmVal = Number(selectedAddSite.annealingTm.toFixed(1));
+      tmFullVal = Number(selectedAddSite.fullTm.toFixed(1));
+      gcPercentVal = Number(selectedAddSite.gcPercent.toFixed(1));
+    } else {
+      const parsedTail = Math.max(0, parseInt(newTailLen, 10) || 0);
+      if (parsedTail > cleanSeq.length - 6) {
+        setManualError(
+          `5' tail (${parsedTail} nt) leaves fewer than 6 annealing bases.`
+        );
+        return;
+      }
+      tailLength = parsedTail;
+      strand = newStrand;
+      const anneal = cleanSeq.slice(tailLength);
+      const coords = computeManualBindingCoords(
+        construct,
+        anneal,
+        strand,
+        selection ? selection.start : 0
+      );
+      start = coords.start;
+      end = coords.end;
+      const tmRes = calculateTm(anneal, { polymerase });
+      const fullTmRes =
+        tailLength > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
+      tmVal = Number(tmRes.tm.toFixed(1));
+      tmFullVal = Number(fullTmRes.tm.toFixed(1));
+      gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
+    }
 
     const primer: Primer = {
       id: `primer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -494,11 +1061,11 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       sequence: cleanSeq,
       start,
       end,
-      strand: newStrand,
-      tailLength: tailLen > 0 ? tailLen : undefined,
-      tm: tmRes.tm,
-      tmFull: fullTmRes.tm,
-      gcPercent: tmRes.gcPercent,
+      strand,
+      tailLength: tailLength > 0 ? tailLength : undefined,
+      tm: tmVal,
+      tmFull: tmFullVal,
+      gcPercent: gcPercentVal,
     };
 
     onAddPrimer(primer);
@@ -507,12 +1074,160 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     setNewName("");
     setNewSeq("");
     setNewTailLen("0");
+    setSelectedAddSiteIdx(0);
     setPasteHint(null);
     setManualError(null);
   };
 
+  const handleToggleEditAutoRebind = (nextAuto: boolean) => {
+    if (!editForm) return;
+    setEditError(null);
+    if (!nextAuto && selectedEditSite) {
+      setEditForm({
+        ...editForm,
+        autoRebind: false,
+        strand: selectedEditSite.strand,
+        tailLen: String(selectedEditSite.tailLength),
+      });
+    } else {
+      setEditForm({
+        ...editForm,
+        autoRebind: nextAuto,
+        selectedSiteIdx: 0,
+      });
+    }
+  };
+
+  const handleSaveEditPrimer = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editForm) return;
+    setEditError(null);
+
+    const cleaned = cleanPastedDna(editForm.sequence, true);
+    const cleanSeq = cleaned.sequence;
+    const resolvedName = editForm.name.trim() || cleaned.extractedName || "";
+
+    if (!resolvedName) {
+      setEditError("Enter a primer name.");
+      return;
+    }
+    if (cleanSeq.length < 6) {
+      setEditError(
+        `Primer sequence must contain at least 6 DNA bases (currently ${cleanSeq.length} nt).`
+      );
+      return;
+    }
+
+    let start: number;
+    let end: number;
+    let strand: 1 | -1;
+    let tailLength: number;
+    let tmVal: number;
+    let tmFullVal: number;
+    let gcPercentVal: number;
+
+    if (editForm.autoRebind) {
+      if (selectedEditSite) {
+        start = selectedEditSite.start;
+        end = selectedEditSite.end;
+        strand = selectedEditSite.strand;
+        tailLength = selectedEditSite.tailLength;
+        tmVal = Number(selectedEditSite.annealingTm.toFixed(1));
+        tmFullVal = Number(selectedEditSite.fullTm.toFixed(1));
+        gcPercentVal = Number(selectedEditSite.gcPercent.toFixed(1));
+      } else if (cleanSeq === editForm.originalSequence) {
+        // Metadata-only edit on an existing primer that doesn't match strict params
+        start = editForm.originalStart;
+        end = editForm.originalEnd;
+        strand = editForm.originalStrand;
+        tailLength = Math.min(
+          Math.max(0, cleanSeq.length - 6),
+          editForm.originalTailLength
+        );
+        const anneal = cleanSeq.slice(tailLength);
+        const tmRes = calculateTm(anneal, { polymerase });
+        const fullTmRes =
+          tailLength > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
+        tmVal = Number(tmRes.tm.toFixed(1));
+        tmFullVal = Number(fullTmRes.tm.toFixed(1));
+        gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
+      } else {
+        setEditError(
+          `No binding site matched current hybridization parameters (3' ≥ ${hybParams.min3PrimeMatch} bp, Tm ≥ ${hybParams.minTmC}°C). Adjust Hybridization Parameters above or switch to Manual placement.`
+        );
+        return;
+      }
+    } else {
+      const parsedTail = Math.max(0, parseInt(editForm.tailLen, 10) || 0);
+      if (parsedTail > cleanSeq.length - 6) {
+        setEditError(
+          `5' tail (${parsedTail} nt) leaves fewer than 6 annealing bases.`
+        );
+        return;
+      }
+      tailLength = parsedTail;
+      strand = editForm.strand;
+      const anneal = cleanSeq.slice(tailLength);
+      const coords = computeManualBindingCoords(
+        construct,
+        anneal,
+        strand,
+        editForm.originalStart
+      );
+      start = coords.start;
+      end = coords.end;
+      const tmRes = calculateTm(anneal, { polymerase });
+      const fullTmRes =
+        tailLength > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
+      tmVal = Number(tmRes.tm.toFixed(1));
+      tmFullVal = Number(fullTmRes.tm.toFixed(1));
+      gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
+    }
+
+    const trimmedNotes = editForm.notes.trim();
+    const updatedPrimers = construct.primers.map((pr) =>
+      pr.id === editForm.id
+        ? {
+            ...pr,
+            name: resolvedName,
+            sequence: cleanSeq,
+            start,
+            end,
+            strand,
+            tailLength: tailLength > 0 ? tailLength : undefined,
+            tm: tmVal,
+            tmFull: tmFullVal,
+            gcPercent: gcPercentVal,
+            color: editForm.color || pr.color,
+            notes: trimmedNotes || undefined,
+          }
+        : pr
+    );
+
+    onUpdateConstruct(
+      {
+        ...construct,
+        primers: updatedPrimers,
+        metadata: {
+          ...construct.metadata,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      `Edit primer ${resolvedName}`
+    );
+    onSelectRange(start, end);
+    setEditForm(null);
+    setEditError(null);
+    setEditPasteHint(null);
+  };
+
   const handleDeletePrimer = (primerId: string) => {
     const target = construct.primers.find((pr) => pr.id === primerId);
+    if (editForm?.id === primerId) {
+      setEditForm(null);
+      setEditError(null);
+      setEditPasteHint(null);
+    }
     onUpdateConstruct(
       {
         ...construct,
@@ -567,9 +1282,20 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     ? freezerScan.hits
     : freezerScan.hits.slice(0, 8);
 
+  const isDefaultHyb =
+    hybParams.min3PrimeMatch ===
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch &&
+    hybParams.allowSingleIsolatedMismatch ===
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.allowSingleIsolatedMismatch &&
+    hybParams.minTmC === DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC &&
+    hybParams.show5PrimeBindingSites ===
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.show5PrimeBindingSites &&
+    hybParams.min5PrimeMatch ===
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch;
+
   return (
     <div className={`flex h-full flex-col ${p.root}`}>
-      {/* Header & Polymerase Selector */}
+      {/* Header, Polymerase Selector & Hybridization Parameters */}
       <div className={`border-b ${p.border} px-3 py-2.5 space-y-2`}>
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -612,7 +1338,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
           </div>
         </div>
 
-        {/* Stacked Polymerase Segmented Selector (crisp zero-wrap fit at 300–344px) */}
+        {/* Stacked Polymerase Segmented Selector (crisp zero-wrap fit at 300–360px) */}
         <div className="space-y-1">
           <div className="flex items-center justify-between">
             <span
@@ -640,6 +1366,246 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Collapsible Hybridization Parameters Bar & Drawer */}
+        <div className={`rounded-md border ${p.border} ${p.surface}`}>
+          <button
+            type="button"
+            aria-expanded={showHybDrawer}
+            aria-controls="primer-hybridization-drawer"
+            onClick={() => setShowHybDrawer((v) => !v)}
+            className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer ${p.surfaceHover}`}
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <SlidersHorizontal
+                className={`h-3 w-3 shrink-0 ${
+                  p.isDark ? "text-teal-300" : "text-teal-700"
+                }`}
+              />
+              <span
+                className={`truncate rounded px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${p.badgeNeutral}`}
+                title={formatHybSummary(hybParams)}
+              >
+                {formatHybSummary(hybParams)}
+              </span>
+            </div>
+            {showHybDrawer ? (
+              <ChevronUp className={`h-3.5 w-3.5 shrink-0 ${p.textMuted}`} />
+            ) : (
+              <ChevronDown className={`h-3.5 w-3.5 shrink-0 ${p.textMuted}`} />
+            )}
+          </button>
+
+          {showHybDrawer && (
+            <div
+              id="primer-hybridization-drawer"
+              className={`border-t ${p.border} px-2.5 py-2 space-y-2 text-[11px]`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider ${p.textMuted}`}
+                >
+                  Hybridization Parameters
+                  <MetricHelpPopover
+                    title="Primer Hybridization Algorithm"
+                    body={HYBRIDIZATION_HELP_BODY}
+                    theme={theme}
+                  />
+                </span>
+                <button
+                  type="button"
+                  disabled={isDefaultHyb}
+                  onClick={() =>
+                    updateHybParams({ ...DEFAULT_PRIMER_HYBRIDIZATION_PARAMS })
+                  }
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    isDefaultHyb
+                      ? `${p.textMuted} opacity-50 cursor-default`
+                      : `${p.buttonGhost} cursor-pointer`
+                  }`}
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  Reset Defaults
+                </button>
+              </div>
+
+              {/* 1. Min 3' bases */}
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="hyb-min-3prime" className={p.textSecondary}>
+                  Match at least
+                </label>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <input
+                    id="hyb-min-3prime"
+                    type="number"
+                    min={6}
+                    max={30}
+                    value={min3Draft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setMin3Draft(raw);
+                      const parsed = parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed >= 6 && parsed <= 30) {
+                        updateHybParams({ ...hybParams, min3PrimeMatch: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseInt(min3Draft, 10);
+                      const clamped = Number.isFinite(parsed)
+                        ? Math.max(6, Math.min(30, parsed))
+                        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch;
+                      setMin3Draft(String(clamped));
+                      if (clamped !== hybParams.min3PrimeMatch) {
+                        updateHybParams({ ...hybParams, min3PrimeMatch: clamped });
+                      }
+                    }}
+                    className={`w-14 rounded px-1.5 py-0.5 text-center font-mono text-[11px] tabular-nums ${p.input}`}
+                  />
+                  <span className={p.textMuted}>bases at 3&prime; end</span>
+                </div>
+              </div>
+
+              {/* 2. Single isolated mismatch */}
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="hyb-allow-mm"
+                  className={`flex items-center gap-1.5 cursor-pointer ${p.textSecondary}`}
+                >
+                  <input
+                    id="hyb-allow-mm"
+                    type="checkbox"
+                    checked={hybParams.allowSingleIsolatedMismatch}
+                    onChange={(e) =>
+                      updateHybParams({
+                        ...hybParams,
+                        allowSingleIsolatedMismatch: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 rounded accent-indigo-500 cursor-pointer"
+                  />
+                  <span>Allow a single isolated mismatch</span>
+                </label>
+                <span
+                  className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                    hybParams.allowSingleIsolatedMismatch
+                      ? p.chipActive
+                      : p.badgeNeutral
+                  }`}
+                >
+                  {hybParams.allowSingleIsolatedMismatch ? "Yes" : "No"}
+                </span>
+              </div>
+
+              {/* 3. Require Tm */}
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="hyb-min-tm" className={p.textSecondary}>
+                  Require Tm of at least
+                </label>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <input
+                    id="hyb-min-tm"
+                    type="number"
+                    min={0}
+                    max={85}
+                    value={minTmDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setMinTmDraft(raw);
+                      const parsed = parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 85) {
+                        updateHybParams({ ...hybParams, minTmC: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = parseInt(minTmDraft, 10);
+                      const clamped = Number.isFinite(parsed)
+                        ? Math.max(0, Math.min(85, parsed))
+                        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC;
+                      setMinTmDraft(String(clamped));
+                      if (clamped !== hybParams.minTmC) {
+                        updateHybParams({ ...hybParams, minTmC: clamped });
+                      }
+                    }}
+                    className={`w-14 rounded px-1.5 py-0.5 text-center font-mono text-[11px] tabular-nums ${p.input}`}
+                  />
+                  <span className={p.textMuted}>°C</span>
+                </div>
+              </div>
+
+              {/* 4. 5'-only binding sites */}
+              <div className="space-y-1.5 pt-0.5">
+                <label
+                  htmlFor="hyb-show-5prime"
+                  className={`flex items-center gap-1.5 cursor-pointer ${p.textSecondary}`}
+                >
+                  <input
+                    id="hyb-show-5prime"
+                    type="checkbox"
+                    checked={hybParams.show5PrimeBindingSites}
+                    onChange={(e) =>
+                      updateHybParams({
+                        ...hybParams,
+                        show5PrimeBindingSites: e.target.checked,
+                      })
+                    }
+                    className="h-3.5 w-3.5 rounded accent-indigo-500 cursor-pointer"
+                  />
+                  <span>Show 5&prime;-only binding sites (no 3&prime; match)</span>
+                </label>
+                <div
+                  className={`flex items-center justify-between gap-2 pl-5 ${
+                    hybParams.show5PrimeBindingSites ? "" : "opacity-50"
+                  }`}
+                >
+                  <label htmlFor="hyb-min-5prime" className={p.textMuted}>
+                    Minimum 5&prime; match
+                  </label>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className={p.textMuted}>&ge;</span>
+                    <input
+                      id="hyb-min-5prime"
+                      type="number"
+                      min={6}
+                      max={40}
+                      disabled={!hybParams.show5PrimeBindingSites}
+                      value={min5Draft}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setMin5Draft(raw);
+                        const parsed = parseInt(raw, 10);
+                        if (
+                          Number.isFinite(parsed) &&
+                          parsed >= 6 &&
+                          parsed <= 40
+                        ) {
+                          updateHybParams({
+                            ...hybParams,
+                            min5PrimeMatch: parsed,
+                          });
+                        }
+                      }}
+                      onBlur={() => {
+                        const parsed = parseInt(min5Draft, 10);
+                        const clamped = Number.isFinite(parsed)
+                          ? Math.max(6, Math.min(40, parsed))
+                          : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch;
+                        setMin5Draft(String(clamped));
+                        if (clamped !== hybParams.min5PrimeMatch) {
+                          updateHybParams({
+                            ...hybParams,
+                            min5PrimeMatch: clamped,
+                          });
+                        }
+                      }}
+                      className={`w-14 rounded px-1.5 py-0.5 text-center font-mono text-[11px] tabular-nums ${p.input}`}
+                    />
+                    <span className={p.textMuted}>bases at 5&prime; end</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Export IDT / Twist CSV Row */}
@@ -794,7 +1760,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
 
-        {/* Inline Manual Add Primer Form */}
+        {/* Smart Auto-Binding Add Primer Form */}
         {showAddForm && (
           <form
             onSubmit={handleSaveManualPrimer}
@@ -831,12 +1797,16 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-2">
-              <div className="col-span-2">
-                <label className={`mb-0.5 block text-[11px] ${p.textMuted}`}>
+            <div className="space-y-2">
+              <div>
+                <label
+                  htmlFor="add-primer-name"
+                  className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                >
                   Name
                 </label>
                 <input
+                  id="add-primer-name"
                   type="text"
                   required
                   value={newName}
@@ -845,17 +1815,23 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                   className={`w-full rounded-md px-2 py-1 text-xs ${p.input}`}
                 />
               </div>
-              <div className="col-span-2">
-                <label className={`mb-0.5 block text-[11px] ${p.textMuted}`}>
+
+              <div>
+                <label
+                  htmlFor="add-primer-seq"
+                  className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                >
                   Sequence (5&apos; → 3&apos;, FASTA/numbered auto-cleaned)
                 </label>
                 <textarea
+                  id="add-primer-seq"
                   rows={2}
                   required
                   value={newSeq}
                   onChange={(e) => {
                     const val = e.target.value;
                     setNewSeq(val);
+                    setSelectedAddSiteIdx(0);
                     setManualError(null);
                     const res = cleanPastedDna(val, true);
                     if (
@@ -890,61 +1866,95 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                   </p>
                 )}
               </div>
-              <div>
-                <label className={`mb-0.5 block text-[11px] ${p.textMuted}`}>
-                  Strand
-                </label>
-                <div className="grid grid-cols-2 gap-1">
-                  {([1, -1] as const).map((st) => (
-                    <button
-                      key={st}
-                      type="button"
-                      onClick={() => setNewStrand(st)}
-                      className={`rounded-md py-1 text-[11px] font-mono cursor-pointer ${
-                        newStrand === st ? p.chipActive : p.chipInactive
-                      }`}
-                    >
-                      {st === 1 ? "Fwd (+1)" : "Rev (-1)"}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div>
-                <label className={`mb-0.5 block text-[11px] ${p.textMuted}`}>
-                  5&apos; Tail (bp)
-                </label>
+
+              {/* Auto-detect binding site & 5' overhang toggle */}
+              <label
+                htmlFor="add-primer-autobind"
+                className={`flex items-center gap-1.5 text-[11px] cursor-pointer ${p.textSecondary}`}
+              >
                 <input
-                  type="number"
-                  min={0}
-                  value={newTailLen}
-                  onChange={(e) => {
-                    setNewTailLen(e.target.value);
-                    setManualError(null);
-                  }}
-                  className={`w-full rounded-md px-2 py-1 font-mono text-xs tabular-nums ${p.input}`}
+                  id="add-primer-autobind"
+                  type="checkbox"
+                  checked={addAutoBind}
+                  onChange={(e) => handleToggleAddAutoBind(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-teal-500 cursor-pointer"
                 />
-              </div>
+                <span>Auto-detect binding site &amp; 5&prime; overhang</span>
+              </label>
+
+              {addAutoBind ? (
+                <BindingSitesPreview
+                  sites={addBindingSites}
+                  selectedIndex={selectedAddSiteIdx}
+                  onSelectIndex={setSelectedAddSiteIdx}
+                  seqLength={cleanedNewSeq.sequence.length}
+                  hybParams={hybParams}
+                  palette={p}
+                  onSwitchToManual={() => handleToggleAddAutoBind(false)}
+                  onOpenHybDrawer={() => setShowHybDrawer(true)}
+                />
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <span className={`mb-0.5 block text-[11px] ${p.textMuted}`}>
+                        Strand
+                      </span>
+                      <div className="grid grid-cols-2 gap-1">
+                        {([1, -1] as const).map((st) => (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setNewStrand(st)}
+                            className={`rounded-md py-1 text-[11px] font-mono cursor-pointer ${
+                              newStrand === st ? p.chipActive : p.chipInactive
+                            }`}
+                          >
+                            {st === 1 ? "Fwd (+1)" : "Rev (-1)"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="add-primer-tail"
+                        className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                      >
+                        5&apos; Tail (nt)
+                      </label>
+                      <input
+                        id="add-primer-tail"
+                        type="number"
+                        min={0}
+                        value={newTailLen}
+                        onChange={(e) => {
+                          setNewTailLen(e.target.value);
+                          setManualError(null);
+                        }}
+                        className={`w-full rounded-md px-2 py-1 font-mono text-xs tabular-nums ${p.input}`}
+                      />
+                    </div>
+                  </div>
+                  <p className={`text-[11px] ${p.textMuted}`}>
+                    Manual placement uses exact match on selected strand, or{" "}
+                    {selection
+                      ? `current selection (bp ${selection.start + 1})`
+                      : "bp 1"}
+                    .
+                  </p>
+                </div>
+              )}
             </div>
 
-            {manualTmPreview && (
-              <div
-                className={`flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border px-2 py-1 font-mono text-[11px] tabular-nums ${p.border} ${p.surfaceElevated}`}
-              >
-                <span>{manualTmPreview.fullLength} nt</span>
-                <span
-                  className={
-                    p.isDark ? "text-teal-300 font-medium" : "text-teal-800 font-medium"
-                  }
-                >
-                  Anneal Tm {manualTmPreview.annealTm.tm.toFixed(1)}°C
-                </span>
-                {manualTmPreview.tailLength > 0 && (
-                  <span className={p.textMuted}>
-                    Full {manualTmPreview.fullTm.tm.toFixed(1)}°C
-                  </span>
-                )}
-                <span>GC {manualTmPreview.annealTm.gcPercent.toFixed(1)}%</span>
-              </div>
+            {addTmPreview && (
+              <TmPreviewBar
+                fullLength={addTmPreview.fullLength}
+                annealTm={addTmPreview.annealTm}
+                fullTm={addTmPreview.fullTm}
+                gcPercent={addTmPreview.gcPercent}
+                tailLength={addTmPreview.tailLength}
+                palette={p}
+              />
             )}
 
             <div className="flex justify-end gap-1.5">
@@ -1112,7 +2122,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                 {freezerScan.hits.length === 0 ? (
                   <p className={`text-[11px] ${p.textMuted}`}>
                     None of your {oligos.length} freezer oligos bind{" "}
-                    {construct.name} (≤2 mismatches).
+                    {construct.name} under current hybridization settings (3&prime;
+                    &ge; {hybParams.min3PrimeMatch} bp, Tm &ge; {hybParams.minTmC}°C).
                   </p>
                 ) : (
                   <>
@@ -1227,6 +2238,17 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                                 >
                                   {hit.mismatches} mm
                                 </span>
+                                {hit.bindingKind === "5prime_only" && (
+                                  <span
+                                    className={`shrink-0 rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-medium ${
+                                      p.isDark
+                                        ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                                        : "border-amber-300 bg-amber-50 text-amber-900"
+                                    }`}
+                                  >
+                                    5&prime;-only
+                                  </span>
+                                )}
                               </div>
                               <div
                                 className={`mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums ${p.textMuted}`}
@@ -1309,216 +2331,554 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
           <div className={`divide-y ${p.divider}`}>
             {analyzedPrimers.map(({ primer, tmAnneal, tmFull, secondary }) => {
               const isExpanded = expandedId === primer.id;
+              const isEditing = editForm?.id === primer.id;
               const hasTail = (primer.tailLength ?? 0) > 0;
 
               return (
                 <div
                   key={primer.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectRange(primer.start, primer.end)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelectRange(primer.start, primer.end);
+                  ref={(el) => {
+                    if (el) {
+                      primerCardRefs.current.set(primer.id, el);
+                    } else {
+                      primerCardRefs.current.delete(primer.id);
                     }
                   }}
-                  className={`cursor-pointer px-3 py-2.5 transition-colors ${p.surfaceHover}`}
+                  role={isEditing ? undefined : "button"}
+                  tabIndex={isEditing ? undefined : 0}
+                  onClick={
+                    isEditing
+                      ? undefined
+                      : () => onSelectRange(primer.start, primer.end)
+                  }
+                  onKeyDown={
+                    isEditing
+                      ? undefined
+                      : (e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelectRange(primer.start, primer.end);
+                          }
+                        }
+                  }
+                  className={`px-3 py-2.5 transition-colors ${
+                    isEditing ? p.surface : `cursor-pointer ${p.surfaceHover}`
+                  }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        {primer.strand === 1 ? (
-                          <ArrowRight
-                            className={`h-3.5 w-3.5 shrink-0 ${
-                              p.isDark ? "text-emerald-300" : "text-emerald-700"
+                  {isEditing && editForm ? (
+                    <form
+                      onSubmit={handleSaveEditPrimer}
+                      onClick={(e) => e.stopPropagation()}
+                      className="space-y-2"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span
+                          className={`text-[11px] font-semibold uppercase tracking-wider ${
+                            p.isDark ? "text-teal-300" : "text-teal-700"
+                          }`}
+                        >
+                          Edit Primer
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Cancel editing ${primer.name}`}
+                          onClick={() => {
+                            setEditForm(null);
+                            setEditError(null);
+                            setEditPasteHint(null);
+                          }}
+                          className={`rounded p-0.5 cursor-pointer ${p.buttonGhost}`}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      {editError && (
+                        <div
+                          role="alert"
+                          className={`rounded-md border px-2 py-1.5 text-[11px] ${
+                            p.isDark
+                              ? "border-rose-500/35 bg-rose-500/12 text-rose-200"
+                              : "border-rose-300 bg-rose-50 text-rose-800"
+                          }`}
+                        >
+                          {editError}
+                        </div>
+                      )}
+
+                      <div>
+                        <label
+                          htmlFor={`edit-primer-name-${primer.id}`}
+                          className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                        >
+                          Name
+                        </label>
+                        <input
+                          id={`edit-primer-name-${primer.id}`}
+                          type="text"
+                          required
+                          value={editForm.name}
+                          onChange={(e) =>
+                            setEditForm({ ...editForm, name: e.target.value })
+                          }
+                          className={`w-full rounded-md px-2 py-1 text-xs ${p.input}`}
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor={`edit-primer-seq-${primer.id}`}
+                          className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                        >
+                          Sequence (5&apos; → 3&apos;, FASTA/numbered auto-cleaned)
+                        </label>
+                        <textarea
+                          id={`edit-primer-seq-${primer.id}`}
+                          rows={2}
+                          required
+                          value={editForm.sequence}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditError(null);
+                            const res = cleanPastedDna(val, true);
+                            if (res.strippedCount > 0 || res.hadFastaHeader) {
+                              setEditPasteHint(
+                                res.hadFastaHeader
+                                  ? `Cleaned FASTA header${
+                                      res.extractedName
+                                        ? ` (${res.extractedName})`
+                                        : ""
+                                    } & formatting`
+                                  : `Cleaned ${res.strippedCount} non-DNA char(s)`
+                              );
+                            } else {
+                              setEditPasteHint(null);
+                            }
+                            setEditForm({
+                              ...editForm,
+                              sequence: val,
+                              selectedSiteIdx: 0,
+                            });
+                          }}
+                          className={`w-full rounded-md px-2 py-1 font-mono text-xs ${p.input}`}
+                        />
+                        {editPasteHint && (
+                          <p
+                            className={`mt-0.5 text-[11px] ${
+                              p.isDark ? "text-cyan-300" : "text-cyan-700"
                             }`}
-                          />
-                        ) : (
-                          <ArrowLeft
-                            className={`h-3.5 w-3.5 shrink-0 ${
-                              p.isDark ? "text-amber-300" : "text-amber-700"
-                            }`}
-                          />
+                          >
+                            {editPasteHint}
+                          </p>
                         )}
-                        <span className="truncate text-xs font-semibold">
-                          {primer.name}
+                      </div>
+
+                      {/* Auto-rebind toggle */}
+                      <label
+                        htmlFor={`edit-primer-autorebind-${primer.id}`}
+                        className={`flex items-center gap-1.5 text-[11px] cursor-pointer ${p.textSecondary}`}
+                      >
+                        <input
+                          id={`edit-primer-autorebind-${primer.id}`}
+                          type="checkbox"
+                          checked={editForm.autoRebind}
+                          onChange={(e) =>
+                            handleToggleEditAutoRebind(e.target.checked)
+                          }
+                          className="h-3.5 w-3.5 rounded accent-teal-500 cursor-pointer"
+                        />
+                        <span>Auto-rebind &amp; detect 5&prime; overhang</span>
+                      </label>
+
+                      {editForm.autoRebind ? (
+                        <BindingSitesPreview
+                          sites={editBindingSites}
+                          selectedIndex={editForm.selectedSiteIdx}
+                          onSelectIndex={(idx) =>
+                            setEditForm({ ...editForm, selectedSiteIdx: idx })
+                          }
+                          seqLength={cleanedEditSeq.sequence.length}
+                          hybParams={hybParams}
+                          palette={p}
+                          onSwitchToManual={() =>
+                            handleToggleEditAutoRebind(false)
+                          }
+                          onOpenHybDrawer={() => setShowHybDrawer(true)}
+                          preserveExistingNotice={
+                            cleanedEditSeq.sequence === editForm.originalSequence
+                              ? `Sequence unchanged — saving will preserve current coordinates (${editForm.originalStart + 1}..${editForm.originalEnd}).`
+                              : undefined
+                          }
+                        />
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <span
+                              className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                            >
+                              Strand
+                            </span>
+                            <div className="grid grid-cols-2 gap-1">
+                              {([1, -1] as const).map((st) => (
+                                <button
+                                  key={st}
+                                  type="button"
+                                  onClick={() =>
+                                    setEditForm({ ...editForm, strand: st })
+                                  }
+                                  className={`rounded-md py-1 text-[11px] font-mono cursor-pointer ${
+                                    editForm.strand === st
+                                      ? p.chipActive
+                                      : p.chipInactive
+                                  }`}
+                                >
+                                  {st === 1 ? "Fwd (+1)" : "Rev (-1)"}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div>
+                            <label
+                              htmlFor={`edit-primer-tail-${primer.id}`}
+                              className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                            >
+                              5&apos; Tail (nt)
+                            </label>
+                            <input
+                              id={`edit-primer-tail-${primer.id}`}
+                              type="number"
+                              min={0}
+                              value={editForm.tailLen}
+                              onChange={(e) => {
+                                setEditError(null);
+                                setEditForm({
+                                  ...editForm,
+                                  tailLen: e.target.value,
+                                });
+                              }}
+                              className={`w-full rounded-md px-2 py-1 font-mono text-xs tabular-nums ${p.input}`}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {editTmPreview && (
+                        <TmPreviewBar
+                          fullLength={editTmPreview.fullLength}
+                          annealTm={editTmPreview.annealTm}
+                          fullTm={editTmPreview.fullTm}
+                          gcPercent={editTmPreview.gcPercent}
+                          tailLength={editTmPreview.tailLength}
+                          palette={p}
+                        />
+                      )}
+
+                      {/* Color Swatch Picker */}
+                      <div>
+                        <span
+                          className={`mb-1 block text-[11px] ${p.textMuted}`}
+                        >
+                          Color
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {PRIMER_COLOR_SWATCHES.map((hex) => {
+                            const selected =
+                              editForm.color.toUpperCase() === hex;
+                            return (
+                              <button
+                                key={hex}
+                                type="button"
+                                aria-label={`Select primer color ${hex}`}
+                                aria-pressed={selected}
+                                onClick={() =>
+                                  setEditForm({ ...editForm, color: hex })
+                                }
+                                style={{ backgroundColor: hex }}
+                                className={`h-5 w-5 rounded-full transition-transform cursor-pointer ${
+                                  selected
+                                    ? p.isDark
+                                      ? "scale-110 ring-2 ring-white ring-offset-2 ring-offset-[#12151E]"
+                                      : "scale-110 ring-2 ring-slate-900 ring-offset-2 ring-offset-slate-50"
+                                    : "opacity-80 hover:opacity-100"
+                                }`}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Notes Input */}
+                      <div>
+                        <label
+                          htmlFor={`edit-primer-notes-${primer.id}`}
+                          className={`mb-0.5 block text-[11px] ${p.textMuted}`}
+                        >
+                          Notes
+                        </label>
+                        <input
+                          id={`edit-primer-notes-${primer.id}`}
+                          type="text"
+                          value={editForm.notes}
+                          onChange={(e) =>
+                            setEditForm({ ...editForm, notes: e.target.value })
+                          }
+                          placeholder="Optional annealing, cloning, or tube notes..."
+                          className={`w-full rounded-md px-2 py-1 text-xs ${p.input}`}
+                        />
+                      </div>
+
+                      <div className="flex justify-end gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditForm(null);
+                            setEditError(null);
+                            setEditPasteHint(null);
+                          }}
+                          className={`rounded-md px-2.5 py-1 text-[11px] cursor-pointer ${p.buttonSecondary}`}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer ${p.buttonPrimary}`}
+                        >
+                          Save Changes
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {primer.color && (
+                              <span
+                                aria-hidden="true"
+                                className="h-2 w-2 shrink-0 rounded-full"
+                                style={{ backgroundColor: primer.color }}
+                              />
+                            )}
+                            {primer.strand === 1 ? (
+                              <ArrowRight
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  p.isDark
+                                    ? "text-emerald-300"
+                                    : "text-emerald-700"
+                                }`}
+                              />
+                            ) : (
+                              <ArrowLeft
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  p.isDark ? "text-amber-300" : "text-amber-700"
+                                }`}
+                              />
+                            )}
+                            <span className="truncate text-xs font-semibold">
+                              {primer.name}
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                            >
+                              {primer.sequence.length} nt
+                            </span>
+                          </div>
+
+                          <div
+                            className={`mt-1 truncate font-mono text-[11px] tracking-wide ${p.textSecondary}`}
+                          >
+                            {hasTail ? (
+                              <>
+                                <span
+                                  className={
+                                    p.isDark
+                                      ? "text-indigo-300 font-semibold"
+                                      : "text-indigo-700 font-semibold"
+                                  }
+                                >
+                                  {primer.sequence.slice(0, primer.tailLength)}
+                                </span>
+                                <span>
+                                  {primer.sequence.slice(primer.tailLength)}
+                                </span>
+                              </>
+                            ) : (
+                              primer.sequence
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            aria-label={`Copy ${primer.name} sequence`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopySeq(primer.id, primer.sequence);
+                            }}
+                            className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
+                            title="Copy 5'->3' sequence"
+                          >
+                            {copiedId === primer.id ? (
+                              <Check
+                                className={`h-3.5 w-3.5 ${
+                                  p.isDark
+                                    ? "text-emerald-300"
+                                    : "text-emerald-700"
+                                }`}
+                              />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Edit primer ${primer.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              startEditPrimer(primer);
+                            }}
+                            className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
+                            title="Edit primer"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Toggle secondary structure for ${primer.name}`}
+                            aria-expanded={isExpanded}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedId(isExpanded ? null : primer.id);
+                            }}
+                            className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
+                            title="Secondary structure details"
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Remove primer ${primer.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeletePrimer(primer.id);
+                            }}
+                            className={`rounded p-1 transition-colors cursor-pointer ${
+                              p.isDark
+                                ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+                                : "text-slate-600 hover:bg-rose-50 hover:text-rose-700"
+                            }`}
+                            title="Remove primer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Thermo & Secondary Structure Pills */}
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1 font-mono text-[11px] tabular-nums">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-semibold ${
+                            p.isDark
+                              ? "bg-indigo-500/20 text-indigo-200"
+                              : "bg-indigo-50 text-indigo-800"
+                          }`}
+                        >
+                          Tm {tmAnneal.tm.toFixed(1)}°C
+                          {hasTail ? ` (${tmFull.tm.toFixed(1)}°C full)` : ""}
                         </span>
                         <span
-                          className={`font-mono text-[11px] tabular-nums ${p.textMuted}`}
+                          className={`rounded px-1.5 py-0.5 ${p.badgeNeutral}`}
                         >
-                          {primer.sequence.length} nt
+                          GC {tmAnneal.gcPercent.toFixed(0)}%
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 ${severityBadgeClass(
+                            secondary.hairpin.severity,
+                            p.isDark
+                          )}`}
+                          title={`Hairpin Tm ${secondary.hairpin.tm.toFixed(1)}°C`}
+                        >
+                          HP {secondary.hairpin.deltaG.toFixed(1)}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 ${severityBadgeClass(
+                            secondary.selfDimer.severity,
+                            p.isDark
+                          )}`}
+                          title={
+                            secondary.selfDimer.involves3PrimeEnd
+                              ? "Self-dimer involves 3' end!"
+                              : "Self-dimer ΔG (kcal/mol)"
+                          }
+                        >
+                          SD {secondary.selfDimer.deltaG.toFixed(1)}
+                          {secondary.selfDimer.involves3PrimeEnd ? " 3'!" : ""}
+                        </span>
+                        <span className={`ml-auto ${p.textMuted}`}>
+                          {primer.start + 1}..{primer.end}
                         </span>
                       </div>
 
-                      <div
-                        className={`mt-1 truncate font-mono text-[11px] tracking-wide ${p.textSecondary}`}
-                      >
-                        {hasTail ? (
-                          <>
-                            <span
-                              className={
-                                p.isDark
-                                  ? "text-indigo-300 font-semibold"
-                                  : "text-indigo-700 font-semibold"
-                              }
+                      {/* Expandable ASCII Structure Diagram & Notes */}
+                      {isExpanded && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className={`mt-2 rounded-md border p-2 font-mono text-[11px] space-y-1.5 ${p.border} ${p.surface}`}
+                        >
+                          {primer.notes && (
+                            <p
+                              className={`font-sans text-[11px] ${p.textSecondary}`}
                             >
-                              {primer.sequence.slice(0, primer.tailLength)}
+                              {primer.notes}
+                            </p>
+                          )}
+                          <div className="flex flex-wrap justify-between gap-2 text-[11px]">
+                            <span className={p.textMuted}>
+                              MW {(tmFull.molecularWeightDa / 1000).toFixed(2)}{" "}
+                              kDa
                             </span>
-                            <span>
-                              {primer.sequence.slice(primer.tailLength)}
+                            <span className={p.textMuted}>
+                              GC Clamp: {tmAnneal.hasGcClamp ? "Yes" : "No"}
                             </span>
-                          </>
-                        ) : (
-                          primer.sequence
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        aria-label={`Copy ${primer.name} sequence`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleCopySeq(primer.id, primer.sequence);
-                        }}
-                        className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
-                        title="Copy 5'->3' sequence"
-                      >
-                        {copiedId === primer.id ? (
-                          <Check
-                            className={`h-3.5 w-3.5 ${
-                              p.isDark ? "text-emerald-300" : "text-emerald-700"
-                            }`}
-                          />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Toggle secondary structure for ${primer.name}`}
-                        aria-expanded={isExpanded}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setExpandedId(isExpanded ? null : primer.id);
-                        }}
-                        className={`rounded p-1 cursor-pointer ${p.buttonGhost}`}
-                        title="Secondary structure details"
-                      >
-                        {isExpanded ? (
-                          <ChevronUp className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Remove primer ${primer.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeletePrimer(primer.id);
-                        }}
-                        className={`rounded p-1 transition-colors cursor-pointer ${
-                          p.isDark
-                            ? "text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
-                            : "text-slate-600 hover:bg-rose-50 hover:text-rose-700"
-                        }`}
-                        title="Remove primer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Thermo & Secondary Structure Pills */}
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1 font-mono text-[11px] tabular-nums">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-semibold ${
-                        p.isDark
-                          ? "bg-indigo-500/20 text-indigo-200"
-                          : "bg-indigo-50 text-indigo-800"
-                      }`}
-                    >
-                      Tm {tmAnneal.tm.toFixed(1)}°C
-                      {hasTail ? ` (${tmFull.tm.toFixed(1)}°C full)` : ""}
-                    </span>
-                    <span className={`rounded px-1.5 py-0.5 ${p.badgeNeutral}`}>
-                      GC {tmAnneal.gcPercent.toFixed(0)}%
-                    </span>
-                    <span
-                      className={`rounded px-1.5 py-0.5 ${severityBadgeClass(
-                        secondary.hairpin.severity,
-                        p.isDark
-                      )}`}
-                      title={`Hairpin Tm ${secondary.hairpin.tm.toFixed(1)}°C`}
-                    >
-                      HP {secondary.hairpin.deltaG.toFixed(1)}
-                    </span>
-                    <span
-                      className={`rounded px-1.5 py-0.5 ${severityBadgeClass(
-                        secondary.selfDimer.severity,
-                        p.isDark
-                      )}`}
-                      title={
-                        secondary.selfDimer.involves3PrimeEnd
-                          ? "Self-dimer involves 3' end!"
-                          : "Self-dimer ΔG (kcal/mol)"
-                      }
-                    >
-                      SD {secondary.selfDimer.deltaG.toFixed(1)}
-                      {secondary.selfDimer.involves3PrimeEnd ? " 3'!" : ""}
-                    </span>
-                    <span className={`ml-auto ${p.textMuted}`}>
-                      {primer.start + 1}..{primer.end}
-                    </span>
-                  </div>
-
-                  {/* Expandable ASCII Structure Diagram */}
-                  {isExpanded && (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      className={`mt-2 rounded-md border p-2 font-mono text-[11px] space-y-1.5 ${p.border} ${p.surface}`}
-                    >
-                      <div className="flex flex-wrap justify-between gap-2 text-[11px]">
-                        <span className={p.textMuted}>
-                          MW {(tmFull.molecularWeightDa / 1000).toFixed(2)} kDa
-                        </span>
-                        <span className={p.textMuted}>
-                          GC Clamp: {tmAnneal.hasGcClamp ? "Yes" : "No"}
-                        </span>
-                        <span className={p.textMuted}>
-                          ΔG {tmAnneal.deltaG.toFixed(1)} kcal/mol
-                        </span>
-                      </div>
-                      {secondary.hairpin.alignmentDiagram && (
-                        <div>
-                          <div
-                            className={`text-[11px] uppercase ${p.textMuted}`}
-                          >
-                            Hairpin (ΔG {secondary.hairpin.deltaG.toFixed(1)}{" "}
-                            kcal/mol, Tm {secondary.hairpin.tm.toFixed(1)}°C)
+                            <span className={p.textMuted}>
+                              ΔG {tmAnneal.deltaG.toFixed(1)} kcal/mol
+                            </span>
                           </div>
-                          <pre className="mt-0.5 overflow-x-auto whitespace-pre text-[11px] leading-tight">
-                            {secondary.hairpin.alignmentDiagram}
-                          </pre>
+                          {secondary.hairpin.alignmentDiagram && (
+                            <div>
+                              <div
+                                className={`text-[11px] uppercase ${p.textMuted}`}
+                              >
+                                Hairpin (ΔG{" "}
+                                {secondary.hairpin.deltaG.toFixed(1)} kcal/mol,
+                                Tm {secondary.hairpin.tm.toFixed(1)}°C)
+                              </div>
+                              <pre className="mt-0.5 overflow-x-auto whitespace-pre text-[11px] leading-tight">
+                                {secondary.hairpin.alignmentDiagram}
+                              </pre>
+                            </div>
+                          )}
+                          {secondary.selfDimer.alignmentDiagram && (
+                            <div>
+                              <div
+                                className={`text-[11px] uppercase ${p.textMuted}`}
+                              >
+                                Self-Dimer (ΔG{" "}
+                                {secondary.selfDimer.deltaG.toFixed(1)} kcal/mol)
+                              </div>
+                              <pre className="mt-0.5 overflow-x-auto whitespace-pre text-[11px] leading-tight">
+                                {secondary.selfDimer.alignmentDiagram}
+                              </pre>
+                            </div>
+                          )}
                         </div>
                       )}
-                      {secondary.selfDimer.alignmentDiagram && (
-                        <div>
-                          <div
-                            className={`text-[11px] uppercase ${p.textMuted}`}
-                          >
-                            Self-Dimer (ΔG{" "}
-                            {secondary.selfDimer.deltaG.toFixed(1)} kcal/mol)
-                          </div>
-                          <pre className="mt-0.5 overflow-x-auto whitespace-pre text-[11px] leading-tight">
-                            {secondary.selfDimer.alignmentDiagram}
-                          </pre>
-                        </div>
-                      )}
-                    </div>
+                    </>
                   )}
                 </div>
               );

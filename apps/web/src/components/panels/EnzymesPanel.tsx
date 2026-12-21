@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -57,6 +57,8 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
   theme,
   activeEnzymes,
   customEnzymeSets,
+  inspectorFocus,
+  onClearInspectorFocus,
   onSelectRange,
   onUpdateConstruct,
   onSelectEnzymes,
@@ -69,6 +71,12 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
   // Dedicated 2–4 enzyme "Digest Tube" for unambiguous double-digest buffer/temp/star-activity checking
   const [digestTube, setDigestTube] = useState<string[]>([]);
   const [showAllCompatWarnings, setShowAllCompatWarnings] = useState(false);
+  const [highlightedEnzyme, setHighlightedEnzyme] = useState<string | null>(
+    null
+  );
+  const enzymeRowRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
+  const highlightTimerRef = useRef<number | null>(null);
+  const lastHandledFocusSeqRef = useRef<number | null>(null);
 
   // Reset activeSet if a selected custom enzyme set was deleted
   useEffect(() => {
@@ -81,10 +89,19 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
     }
   }, [activeSet, customEnzymeSets]);
 
-  // Reset transient tube expansion on construct switch
+  // Reset transient tube expansion and highlight on construct switch
   useEffect(() => {
     setShowAllCompatWarnings(false);
+    setHighlightedEnzyme(null);
   }, [construct.id]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
 
   const isDna = isDnaConstruct(construct);
 
@@ -232,6 +249,92 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
     if (!isDna || checkedDigestEnzymes.length < 2) return null;
     return checkDoubleDigestCompatibility(checkedDigestEnzymes);
   }, [checkedDigestEnzymes, isDna]);
+
+  // Handle external inspector focus requests (e.g. double-clicking a cut site on a map canvas)
+  useEffect(() => {
+    if (!inspectorFocus || inspectorFocus.kind !== "enzyme") return;
+    if (lastHandledFocusSeqRef.current === inspectorFocus.seq) return;
+
+    lastHandledFocusSeqRef.current = inspectorFocus.seq;
+    const targetName = inspectorFocus.name;
+
+    // Ensure the active enzyme set can display the focused enzyme (e.g. multi-cutters when on "unique")
+    if (activeSet === "unique") {
+      const targetSites = cutSites.filter((s) => s.enzymeName === targetName);
+      const activeCuts = targetSites.filter((s) => !s.methylationBlocked).length;
+      const blockedCuts = targetSites.filter((s) => s.methylationBlocked).length;
+      const isUniqueVisible =
+        activeCuts === 1 || (activeCuts === 0 && blockedCuts === 1);
+      if (!isUniqueVisible) {
+        if (ENZYME_SETS.common.includes(targetName)) {
+          setActiveSet("common");
+        } else if (ENZYME_SETS.golden_gate.includes(targetName)) {
+          setActiveSet("golden_gate");
+        } else if (ENZYME_SETS.six_cutters.includes(targetName)) {
+          setActiveSet("six_cutters");
+        } else if (ENZYME_SETS.eight_cutters.includes(targetName)) {
+          setActiveSet("eight_cutters");
+        } else {
+          const matchingCustom = (customEnzymeSets ?? []).find((s) =>
+            s.enzymes.includes(targetName)
+          );
+          if (matchingCustom) {
+            setActiveSet(`custom:${matchingCustom.id}`);
+          }
+        }
+      }
+    } else if (
+      candidateEnzymeNames &&
+      !candidateEnzymeNames.includes(targetName)
+    ) {
+      if (ENZYME_SETS.common.includes(targetName)) {
+        setActiveSet("common");
+      } else if (ENZYME_SETS.golden_gate.includes(targetName)) {
+        setActiveSet("golden_gate");
+      } else if (ENZYME_SETS.six_cutters.includes(targetName)) {
+        setActiveSet("six_cutters");
+      } else if (ENZYME_SETS.eight_cutters.includes(targetName)) {
+        setActiveSet("eight_cutters");
+      } else {
+        const matchingCustom = (customEnzymeSets ?? []).find((s) =>
+          s.enzymes.includes(targetName)
+        );
+        if (matchingCustom) {
+          setActiveSet(`custom:${matchingCustom.id}`);
+        } else {
+          setActiveSet("unique");
+        }
+      }
+    }
+
+    setQuery(targetName);
+    setOnlyCutters(false);
+    setHighlightedEnzyme(targetName);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedEnzyme(null);
+    }, 2500);
+
+    const rafId = requestAnimationFrame(() => {
+      enzymeRowRefs.current
+        .get(targetName)
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+
+    onClearInspectorFocus?.();
+    return () => {
+      cancelAnimationFrame(rafId);
+    };
+  }, [
+    inspectorFocus,
+    activeSet,
+    cutSites,
+    candidateEnzymeNames,
+    customEnzymeSets,
+    onClearInspectorFocus,
+  ]);
 
   if (!isDna) {
     return (
@@ -728,12 +831,23 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
             return (
               <div
                 key={enz.name}
+                ref={(el) => {
+                  if (el) {
+                    enzymeRowRefs.current.set(enz.name, el);
+                  } else {
+                    enzymeRowRefs.current.delete(enz.name);
+                  }
+                }}
                 className={`px-3 py-2 transition-colors ${
-                  isOnMap
+                  highlightedEnzyme === enz.name
                     ? p.isDark
-                      ? "bg-indigo-500/[0.08]"
-                      : "bg-indigo-50/70"
-                    : p.surfaceHover
+                      ? "bg-cyan-500/15 ring-1 ring-inset ring-cyan-400/70"
+                      : "bg-cyan-50 ring-1 ring-inset ring-cyan-500/70"
+                    : isOnMap
+                      ? p.isDark
+                        ? "bg-indigo-500/[0.08]"
+                        : "bg-indigo-50/70"
+                      : p.surfaceHover
                 }`}
               >
                 <div className="flex items-center justify-between gap-1.5">

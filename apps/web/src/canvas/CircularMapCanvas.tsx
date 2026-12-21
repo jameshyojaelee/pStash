@@ -184,9 +184,12 @@ export interface CircularMapCanvasProps {
   onSelectionChange?: (selection: SequenceSelection | null) => void;
   onSelectionCommit?: (selection: SequenceSelection | null, focusBp?: number) => void;
   onFeatureClick?: (feature: Feature) => void;
+  onFeatureDoubleClick?: (feature: Feature) => void;
   onFeatureHover?: (feature: Feature | null) => void;
   onCutSiteClick?: (site: CutSite) => void;
+  onCutSiteDoubleClick?: (site: CutSite) => void;
   onPrimerClick?: (primer: Primer) => void;
+  onPrimerDoubleClick?: (primer: Primer) => void;
   onCrisprClick?: (guide: CrisprGuide) => void;
   onContextMenuCanvas?: (
     e: React.MouseEvent<HTMLCanvasElement>,
@@ -286,9 +289,12 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       onSelectionChange,
       onSelectionCommit,
       onFeatureClick,
+      onFeatureDoubleClick,
       onFeatureHover,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onCrisprClick,
       onContextMenuCanvas,
     },
@@ -519,9 +525,12 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       onSelectionChange,
       onSelectionCommit,
       onFeatureClick,
+      onFeatureDoubleClick,
       onFeatureHover,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onCrisprClick,
       onContextMenuCanvas,
     });
@@ -550,9 +559,12 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       onSelectionChange,
       onSelectionCommit,
       onFeatureClick,
+      onFeatureDoubleClick,
       onFeatureHover,
       onCutSiteClick,
+      onCutSiteDoubleClick,
       onPrimerClick,
+      onPrimerDoubleClick,
       onCrisprClick,
       onContextMenuCanvas,
     };
@@ -1673,6 +1685,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               `${span.start + 1}..${span.end === 0 ? len : span.end} (${formatBp(span.length)})`,
             ];
             if (f.notes) lines.push(f.notes.slice(0, 48));
+            if (p.onFeatureDoubleClick) lines.push("Double-click to edit");
             drawCanvasTooltip(ctx, t, width, height, hover.x, hover.y, f.name, lines, color);
           } else if (hover.kind === "enzyme") {
             const s = hover.site;
@@ -1689,6 +1702,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
                 `⚠ Blocked by ${s.methylationWarnings.join(", ").toUpperCase()} methylation`
               );
             }
+            if (p.onCutSiteDoubleClick) lines.push("Double-click to inspect");
             drawCanvasTooltip(
               ctx,
               t,
@@ -1707,6 +1721,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               `${pr.start + 1}..${pr.end}${pr.tm ? ` · Tm ${pr.tm.toFixed(1)}°C` : ""}`,
             ];
             if (pr.tailLength) lines.push(`5' flap tail: ${pr.tailLength} nt`);
+            if (p.onPrimerDoubleClick) lines.push("Double-click to edit");
             drawCanvasTooltip(
               ctx,
               t,
@@ -2465,6 +2480,34 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
       [hitTestPoint]
     );
 
+    const handleDoubleClick = useCallback(
+      (e: React.MouseEvent<HTMLCanvasElement>) => {
+        const canvas = canvasRef.current;
+        if (!canvas) {
+          resetView();
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const hit = hitTestPoint(x, y);
+        if (hit?.kind === "feature" && propsRef.current.onFeatureDoubleClick) {
+          propsRef.current.onFeatureDoubleClick(hit.feature);
+          return;
+        }
+        if (hit?.kind === "enzyme" && propsRef.current.onCutSiteDoubleClick) {
+          propsRef.current.onCutSiteDoubleClick(hit.site);
+          return;
+        }
+        if (hit?.kind === "primer" && propsRef.current.onPrimerDoubleClick) {
+          propsRef.current.onPrimerDoubleClick(hit.primer);
+          return;
+        }
+        resetView();
+      },
+      [hitTestPoint, resetView]
+    );
+
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLCanvasElement>) => {
         if (e.key === "+" || e.key === "=") {
@@ -2505,7 +2548,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           onPointerLeave={handlePointerLeave}
           onContextMenu={handleContextMenu}
           onKeyDown={handleKeyDown}
-          onDoubleClick={resetView}
+          onDoubleClick={handleDoubleClick}
           aria-label={`Circular plasmid map of ${construct.name}, ${construct.sequence.length.toLocaleString()} bp, ${construct.features.length} features. Press plus, minus, or zero to zoom.`}
         />
 

@@ -86,6 +86,10 @@ export function App() {
   const theme = useWorkbenchStore((s) => s.theme);
   const colorBlindSafe = useWorkbenchStore((s) => s.colorBlindSafe);
   const defaultPolymerase = useWorkbenchStore((s) => s.defaultPolymerase);
+  const primerHybridization = useWorkbenchStore((s) => s.primerHybridization);
+  const setPrimerHybridization = useWorkbenchStore((s) => s.setPrimerHybridization);
+  const inspectorFocus = useWorkbenchStore((s) => s.inspectorFocus);
+  const clearInspectorFocus = useWorkbenchStore((s) => s.clearInspectorFocus);
   const activeEnzymes = useWorkbenchStore((s) => s.activeEnzymes);
   const customFeatures = useWorkbenchStore((s) => s.customFeatures);
   const customEnzymeSets = useWorkbenchStore((s) => s.customEnzymeSets);
@@ -1458,6 +1462,10 @@ export function App() {
                   selection={selection}
                   theme={theme}
                   defaultPolymerase={defaultPolymerase}
+                  primerHybridization={primerHybridization}
+                  onPrimerHybridizationChange={setPrimerHybridization}
+                  inspectorFocus={inspectorFocus}
+                  onClearInspectorFocus={clearInspectorFocus}
                   colorBlindSafe={colorBlindSafe}
                   storedVerificationReport={activeVerificationReport}
                   storedTraces={activeEvidence?.traces}

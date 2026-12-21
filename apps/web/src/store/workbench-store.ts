@@ -33,8 +33,10 @@ import {
   type MigrationMergeResult,
   type PolymeraseId,
   type Primer,
+  type PrimerHybridizationParams,
   type SyncEvent,
   type VerificationReport,
+  DEFAULT_PRIMER_HYBRIDIZATION_PARAMS,
   calculateTm,
   checkEditCdsImpact,
   cleanPastedDna,
@@ -644,6 +646,7 @@ interface PersistedPrefsSnapshot {
   uiScale?: UiScale;
   colorBlindSafe?: boolean;
   defaultPolymerase?: PolymeraseId;
+  primerHybridization?: Partial<PrimerHybridizationParams>;
   viewMode?: ViewMode;
   mapMode?: MapMode;
   leftSidebarOpen?: boolean;
@@ -878,6 +881,7 @@ function writePrefsNow(state: WorkbenchState): void {
       uiScale: state.uiScale,
       colorBlindSafe: state.colorBlindSafe,
       defaultPolymerase: state.defaultPolymerase,
+      primerHybridization: state.primerHybridization,
       viewMode: state.viewMode,
       mapMode: state.mapMode,
       leftSidebarOpen: state.leftSidebarOpen,
@@ -1277,6 +1281,12 @@ export interface WorkbenchState {
   publicationMode: boolean;
   lastSyncPulseAt: number;
   defaultPolymerase: PolymeraseId;
+  primerHybridization: PrimerHybridizationParams;
+  inspectorFocus:
+    | { kind: "feature"; id: string; mode: "view" | "edit"; seq: number }
+    | { kind: "primer"; id: string; mode: "view" | "edit"; seq: number }
+    | { kind: "enzyme"; name: string; position?: number; seq: number }
+    | null;
   activeEnzymes: string[];
   sequenceTracks: SequenceTrackVisibility;
 
@@ -1381,6 +1391,14 @@ export interface WorkbenchState {
   setColorBlindSafe: (enabled: boolean) => void;
   togglePublicationMode: () => void;
   setDefaultPolymerase: (pol: PolymeraseId) => void;
+  setPrimerHybridization: (next: PrimerHybridizationParams) => void;
+  focusInspectorObject: (
+    req:
+      | { kind: "feature"; id: string; mode: "view" | "edit" }
+      | { kind: "primer"; id: string; mode: "view" | "edit" }
+      | { kind: "enzyme"; name: string; position?: number },
+  ) => void;
+  clearInspectorFocus: () => void;
   setActiveEnzymes: (enzymes: string[]) => void;
   updateSequenceTracks: (patch: Partial<SequenceTrackVisibility>) => void;
 
@@ -1657,6 +1675,35 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     persistedPrefs.defaultPolymerase === "q5"
       ? persistedPrefs.defaultPolymerase
       : "q5",
+  primerHybridization: {
+    min3PrimeMatch: clampNumber(
+      persistedPrefs.primerHybridization?.min3PrimeMatch,
+      6,
+      30,
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch,
+    ),
+    allowSingleIsolatedMismatch:
+      typeof persistedPrefs.primerHybridization?.allowSingleIsolatedMismatch === "boolean"
+        ? persistedPrefs.primerHybridization.allowSingleIsolatedMismatch
+        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.allowSingleIsolatedMismatch,
+    minTmC: clampNumber(
+      persistedPrefs.primerHybridization?.minTmC,
+      0,
+      85,
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC,
+    ),
+    show5PrimeBindingSites:
+      typeof persistedPrefs.primerHybridization?.show5PrimeBindingSites === "boolean"
+        ? persistedPrefs.primerHybridization.show5PrimeBindingSites
+        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.show5PrimeBindingSites,
+    min5PrimeMatch: clampNumber(
+      persistedPrefs.primerHybridization?.min5PrimeMatch,
+      6,
+      40,
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch,
+    ),
+  },
+  inspectorFocus: null,
   activeEnzymes: initialActiveEnzymes,
   sequenceTracks: { ...DEFAULT_SEQUENCE_TRACKS },
 
@@ -2042,6 +2089,55 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setDefaultPolymerase: (defaultPolymerase) => {
     set({ defaultPolymerase });
     writePrefsNow(get());
+  },
+
+  setPrimerHybridization: (next) => {
+    const sanitized: PrimerHybridizationParams = {
+      min3PrimeMatch: clampNumber(
+        Math.round(next.min3PrimeMatch),
+        6,
+        30,
+        DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch,
+      ),
+      allowSingleIsolatedMismatch: Boolean(next.allowSingleIsolatedMismatch),
+      minTmC: clampNumber(
+        next.minTmC,
+        0,
+        85,
+        DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC,
+      ),
+      show5PrimeBindingSites: Boolean(next.show5PrimeBindingSites),
+      min5PrimeMatch: clampNumber(
+        Math.round(next.min5PrimeMatch),
+        6,
+        40,
+        DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch,
+      ),
+    };
+    set({ primerHybridization: sanitized });
+    writePrefsNow(get());
+  },
+
+  focusInspectorObject: (req) => {
+    const tab: InspectorTab =
+      req.kind === "feature"
+        ? "features"
+        : req.kind === "primer"
+          ? "primers"
+          : "enzymes";
+    const nextSeq = (get().inspectorFocus?.seq ?? 0) + 1;
+    set({
+      rightInspectorOpen: true,
+      rightInspectorTab: tab,
+      inspectorFocus: { ...req, seq: nextSeq },
+    });
+    writePrefsNow(get());
+  },
+
+  clearInspectorFocus: () => {
+    if (get().inspectorFocus !== null) {
+      set({ inspectorFocus: null });
+    }
   },
 
   setActiveEnzymes: (activeEnzymes) => {
