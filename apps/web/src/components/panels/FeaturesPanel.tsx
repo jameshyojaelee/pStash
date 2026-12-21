@@ -157,6 +157,7 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const featureItemRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
   const formRef = useRef<HTMLFormElement | null>(null);
   const lastHandledFocusSeqRef = useRef<number | null>(null);
@@ -185,6 +186,10 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
       }
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
+      }
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
       }
     };
   }, []);
@@ -315,10 +320,15 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     setQuery("");
     setCategory("all");
 
-    let rafId: number | null = null;
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+
     if (inspectorFocus.mode === "edit") {
       openEditForm(target);
-      rafId = requestAnimationFrame(() => {
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
         formRef.current?.scrollIntoView({
           behavior: "smooth",
           block: "nearest",
@@ -332,7 +342,8 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
       highlightTimerRef.current = window.setTimeout(() => {
         setHighlightedId(null);
       }, 2500);
-      rafId = requestAnimationFrame(() => {
+      focusRafRef.current = requestAnimationFrame(() => {
+        focusRafRef.current = null;
         featureItemRefs.current
           .get(target.id)
           ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -340,11 +351,6 @@ export const FeaturesPanel: React.FC<InspectorPanelProps> = ({
     }
 
     onClearInspectorFocus?.();
-    return () => {
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-      }
-    };
   }, [inspectorFocus, construct.features, seqLen, isProtein, onClearInspectorFocus]);
 
   const handleSaveForm = (e: React.FormEvent) => {

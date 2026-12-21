@@ -235,6 +235,7 @@ export const CrisprPanel: React.FC<
   // P0: Reset target mode & ephemeral notices on construct switch
   useEffect(() => {
     setTargetMode("auto");
+    setHdrPrefill(null);
     setSavedNotice(false);
     setLoggedHeaderNotice(false);
     setLoggedGuideId(null);
@@ -690,6 +691,9 @@ export const CrisprPanel: React.FC<
         end: guide.end,
         strand: guide.strand === 1 ? -1 : 1,
         tailLength: revParts.prefix.length,
+        ...(revParts.suffix.length > 0
+          ? { threePrimeTailLength: revParts.suffix.length }
+          : {}),
         gcPercent: guide.gcPercent,
         color: "#0D9488",
         notes: `${guide.casEnzyme} guide bottom oligo (${guide.cloningOligos.vector}; PAM ${guide.pam}; RS2 ${guide.onTargetScore.toFixed(1)})`,
@@ -861,6 +865,7 @@ export const CrisprPanel: React.FC<
             selection={selection}
             theme={theme}
             prefill={hdrPrefill}
+            onConsumePrefill={() => setHdrPrefill(null)}
             onSelectRange={onSelectRange}
             onAddPrimer={onAddPrimer}
             onCreateConstruct={onCreateConstruct}

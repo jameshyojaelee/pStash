@@ -7,8 +7,8 @@
  * - Discovers Cas9/Cas12a/SpRY/xCas9 guides near the edit with exact circular-aware cut-to-edit distances
  * - Automatically designs silent PAM-disrupting (priority) or PAM-proximal seed-disrupting blocking
  *   mutations verified for 100% protein identity across ALL overlapping CDS features on both strands
- * - Builds Richardson et al. (2016) asymmetric ssODNs (36 nt PAM-distal / 91 nt PAM-proximal on
- *   non-target strand), symmetric ssODNs, and dsDNA homology-arm templates
+ * - Builds Richardson et al. (2016) asymmetric ssODNs (36 nt PAM-distal / 91 nt PAM-proximal,
+ *   complementary to the Cas9 non-target strand), symmetric ssODNs, and dsDNA homology-arm templates
  * - Detects diagnostic RFLP restriction site gain/loss around the edit locus using REBASE 6-cutters
  * - Designs flanking genotyping PCR primers and ~250 bp Sanger ICE / Amplicon NGS reference windows
  */
@@ -237,6 +237,15 @@ function applyEditToConstruct(
     };
   }
 
+  // Reducing both ends modulo n would turn a whole-circle edit into an insertion.
+  if (circular && refLen === n) {
+    return {
+      editedConstruct: replaceRange(construct, 0, n, newSeq),
+      editedEditStart: 0,
+      editedEditEnd: newSeq.length,
+    };
+  }
+
   const wrapsOrigin = circular && editStart + refLen > n;
   const rawEnd = wrapsOrigin ? mod(editStart + refLen, n) : editStart + refLen;
 
@@ -273,6 +282,21 @@ function applyEditToConstruct(
     editedEditStart: editStart,
     editedEditEnd: editStart + newSeq.length,
   };
+}
+
+function getFeatureCodonStartFrame(feature: Feature): 0 | 1 | 2 {
+  const start = Number(feature.qualifiers?.codon_start?.[0]);
+  return start === 2 ? 1 : start === 3 ? 2 : 0;
+}
+
+function translateCodingFeature(cf: IndexedCodingFeature, sequence = cf.cdsSequence): string {
+  const frame = getFeatureCodonStartFrame(cf.feature);
+  return translateDna(sequence, {
+    table: cf.translationTable,
+    frame,
+    includeStopSymbol: true,
+    convertStartCodonToM: frame === 0,
+  });
 }
 
 function chooseOptimalMutantCodon(
@@ -363,6 +387,11 @@ function resolveRequestedEdit(
   const circular = construct.topology === "circular";
   const warnings: string[] = [];
 
+  const cleanNew = (options.newSequence ?? "").toUpperCase();
+  if (/[^ACGT]/.test(cleanNew)) {
+    return { error: "Invalid DNA in `newSequence`. Only A/C/G/T bases are allowed." };
+  }
+
   if (options.editMode === "substitution" && options.aaMutation) {
     const rawMut = options.aaMutation.trim();
     const match = rawMut.match(/^([A-Z*])?(\d+)([A-Z*])$/i);
@@ -390,11 +419,8 @@ function resolveRequestedEdit(
     }
 
     const tableId = targetCf.translationTable;
-    const protein = translateDna(targetCf.cdsSequence, {
-      table: tableId,
-      includeStopSymbol: true,
-      convertStartCodonToM: true,
-    });
+    const frame = getFeatureCodonStartFrame(targetCf.feature);
+    const protein = translateCodingFeature(targetCf);
 
     let codonIdx = requestedResidueNum - 1;
     if (codonIdx < 0 || codonIdx >= protein.length) {
@@ -407,6 +433,7 @@ function resolveRequestedEdit(
     if (requestedRefAa && protein[codonIdx] !== requestedRefAa) {
       // Canonical wtGFP -> eGFP Val2 insertion offset convention (e.g. Y66H -> Y67H)
       if (
+        requestedResidueNum >= 2 &&
         /gfp/i.test(targetCf.feature.name) &&
         protein[1] === "V" &&
         codonIdx + 1 < protein.length &&
@@ -419,13 +446,14 @@ function resolveRequestedEdit(
         );
       } else {
         return {
-          error: `Residue mismatch at position ${requestedResidueNum} of "${targetCf.feature.name}": expected ${requestedRefAa}, found ${protein[codonIdx]} (codon ${targetCf.cdsSequence.slice(codonIdx * 3, codonIdx * 3 + 3)}).`,
+          error: `Residue mismatch at position ${requestedResidueNum} of "${targetCf.feature.name}": expected ${requestedRefAa}, found ${protein[codonIdx]} (codon ${targetCf.cdsSequence.slice(frame + codonIdx * 3, frame + codonIdx * 3 + 3)}).`,
         };
       }
     }
 
     const actualRefAa = protein[codonIdx];
-    const refCodon = targetCf.cdsSequence.slice(codonIdx * 3, codonIdx * 3 + 3);
+    const codonStart = frame + codonIdx * 3;
+    const refCodon = targetCf.cdsSequence.slice(codonStart, codonStart + 3);
     if (actualRefAa === targetAa) {
       return {
         error: `No-op amino-acid mutation: residue ${codonIdx + 1} of "${targetCf.feature.name}" is already ${actualRefAa} (${refCodon}).`,
@@ -439,10 +467,21 @@ function resolveRequestedEdit(
       };
     }
 
+    if (
+      frame === 0 &&
+      codonIdx === 0 &&
+      targetAa !== "M" &&
+      getGeneticCode(tableId).startCodons.has(altCodon)
+    ) {
+      return {
+        error: `Cannot resolve ${rawMut}: ${altCodon} is a start codon in table ${tableId} and translates as M at residue 1.`,
+      };
+    }
+
     const codonPositions = [
-      targetCf.cdsToConstruct[codonIdx * 3],
-      targetCf.cdsToConstruct[codonIdx * 3 + 1],
-      targetCf.cdsToConstruct[codonIdx * 3 + 2],
+      targetCf.cdsToConstruct[codonStart],
+      targetCf.cdsToConstruct[codonStart + 1],
+      targetCf.cdsToConstruct[codonStart + 2],
     ];
     if (codonPositions.some((p) => p === undefined)) {
       return {
@@ -544,10 +583,6 @@ function resolveRequestedEdit(
         error: `Insertion position ${options.editPosition} is out of bounds for ${n} bp construct.`,
       };
     }
-    const cleanNew = (options.newSequence ?? "")
-      .toUpperCase()
-      .replace(/U/g, "T")
-      .replace(/[^ACGT]/g, "");
     if (cleanNew.length === 0) {
       return {
         error: "`newSequence` must contain at least 1 valid DNA base (A/C/G/T) for insertion mode.",
@@ -574,7 +609,7 @@ function resolveRequestedEdit(
 
   if (options.editMode === "deletion") {
     const refLength = options.refLength ?? 1;
-    if (!Number.isInteger(refLength) || refLength <= 0 || refLength >= n) {
+    if (!Number.isInteger(refLength) || refLength <= 0 || refLength > n || (!circular && refLength === n)) {
       return {
         error: `Invalid deletion \`refLength\` (${String(refLength)}) for ${n} bp construct.`,
       };
@@ -598,10 +633,6 @@ function resolveRequestedEdit(
   }
 
   // Substitution (nucleotide)
-  const cleanNew = (options.newSequence ?? "")
-    .toUpperCase()
-    .replace(/U/g, "T")
-    .replace(/[^ACGT]/g, "");
   if (cleanNew.length === 0) {
     return {
       error: "`newSequence` (or `aaMutation`) is required for substitution HDR design.",
@@ -754,172 +785,43 @@ function evaluateEditOnGuideSite(
   editDisruptsPam: boolean;
   editDisruptsSeed: boolean;
   editedPam: string;
+  pamStart: number;
+  junction: number;
 } {
+  // Anchor the junction at the surviving spacer edge. If that base was
+  // deleted, use the adjacent PAM base, then the replacement boundary.
+  const right = geom.pamOnFwdRight;
   const wtLen = wtSeq.length;
-  const edLen = targetEditedSeq.length;
-  const P = spec.pam.length;
-  const seedCheckLen = Math.min(6, geom.seedPositions.length);
-
-  // Build WT 6-nt seed in spacer orientation (closest-to-PAM first)
-  let wtSeed6 = "";
-  for (let i = 0; i < seedCheckLen; i++) {
-    const b = wtSeq[geom.seedPositions[i]];
-    wtSeed6 += guide.strand === -1 ? complement(b, false) : b;
-  }
-
-  // Helper to read P bases starting at `fwdStart` on targetEditedSeq, converting to guide-strand PAM orientation
-  const readPamAt = (fwdStart: number): string => {
-    const raw = sliceLen(targetEditedSeq, fwdStart, P, circular);
-    if (raw.length < P) return raw;
-    return guide.strand === -1 ? reverseComplement(raw, false) : raw;
-  };
-
-  // Helper to read `seedCheckLen` proximal seed bases from `fwdStart`, returning closest-to-PAM first in guide strand
-  const readSeed6 = (fwdStart: number, pamOnRight: boolean): string => {
-    const raw = sliceLen(targetEditedSeq, fwdStart, seedCheckLen, circular);
-    if (raw.length < seedCheckLen) return raw;
-    if (pamOnRight) {
-      // Closest to PAM is the rightmost base of `raw`
-      let out = "";
-      for (let i = raw.length - 1; i >= 0; i--) {
-        out += guide.strand === -1 ? complement(raw[i], false) : raw[i];
-      }
-      return out;
-    }
-    // Closest to PAM is the leftmost base of `raw`
-    let out = "";
-    for (let i = 0; i < raw.length; i++) {
-      out += guide.strand === -1 ? complement(raw[i], false) : raw[i];
-    }
-    return out;
-  };
-
-  // Equal-length substitution fast path (no coordinate shifts!)
-  if (refLen === newLen && !(circular && editStart + refLen > wtLen)) {
-    let editedPam = "";
-    for (let i = 0; i < P; i++) {
-      const b = targetEditedSeq[geom.pamPositions[i]];
-      editedPam += guide.strand === -1 ? complement(b, false) : b;
-    }
-    let editedSeed6 = "";
-    for (let i = 0; i < seedCheckLen; i++) {
-      const b = targetEditedSeq[geom.seedPositions[i]];
-      editedSeed6 += guide.strand === -1 ? complement(b, false) : b;
-    }
-    return {
-      editDisruptsPam: !iupacMatches(spec.pam, editedPam),
-      editDisruptsSeed: editedSeed6 !== wtSeed6,
-      editedPam,
-    };
-  }
-
-  // General path (insertions, deletions, unequal substitutions, circular origin-wrapping edits)
-  let editedPam = guide.pam;
-  let editedSeed6 = wtSeed6;
-
-  if (geom.pamOnFwdRight) {
-    // Spacer is immediately LEFT of junctionPos; PAM is [junctionPos, junctionPos + P)
-    const lastSpacerWtPos = circular
-      ? mod(geom.junctionPos - 1, wtLen)
-      : geom.junctionPos - 1;
-    const mappedLastSpacer =
-      lastSpacerWtPos >= 0 && lastSpacerWtPos < wtLen
-        ? mapWtPosToEdited(lastSpacerWtPos, editStart, refLen, newLen, wtLen, circular)
-        : null;
-
-    if (mappedLastSpacer !== null) {
-      const pamStartInEd = circular ? mod(mappedLastSpacer + 1, edLen) : mappedLastSpacer + 1;
-      editedPam = readPamAt(pamStartInEd);
-      const seedStartInEd = circular
-        ? mod(mappedLastSpacer - seedCheckLen + 1, edLen)
-        : mappedLastSpacer - seedCheckLen + 1;
-      editedSeed6 = readSeed6(seedStartInEd, true);
-    } else {
-      // The spacer-PAM boundary itself was deleted or replaced by the edit!
-      // Check if an intact PAM sits at editedEditEnd or editedEditStart
-      const pamCand = readPamAt(editedEditStart);
-      editedPam = pamCand;
-      editedSeed6 = ""; // spacer boundary was altered directly
-    }
-
-    // Also handle insertion strictly inside the spacer-side seed or PAM when lastSpacer was unchanged
-    if (refLen === 0 && newLen > 0) {
-      // Check if insertion fell inside the PAM: junctionPos < editStart < junctionPos + P
-      const relFromJunction = circular
-        ? mod(editStart - geom.junctionPos, wtLen)
-        : editStart - geom.junctionPos;
-      if (relFromJunction > 0 && relFromJunction < P) {
-        editedPam = readPamAt(
-          mappedLastSpacer !== null
-            ? circular
-              ? mod(mappedLastSpacer + 1, edLen)
-              : mappedLastSpacer + 1
-            : editedEditStart,
-        );
-      }
-      // Check if insertion fell inside proximal seed 1..6 (between junctionPos-6 and junctionPos)
-      const relBeforeJunction = circular
-        ? mod(geom.junctionPos - editStart, wtLen)
-        : geom.junctionPos - editStart;
-      if (relBeforeJunction > 0 && relBeforeJunction < seedCheckLen) {
-        editedSeed6 = ""; // insertion splits proximal seed
-      }
-    }
+  const map = (pos: number) =>
+    mapWtPosToEdited(circular ? mod(pos, wtLen) : pos, editStart, refLen, newLen, wtLen, circular);
+  let junction: number;
+  if (refLen === newLen) {
+    const rotation = circular ? Math.max(0, editStart + refLen - wtLen) : 0;
+    junction = geom.junctionPos - rotation;
   } else {
-    // PAM is [junctionPos - P, junctionPos); spacer starts at junctionPos
-    const firstSpacerWtPos = geom.junctionPos;
-    const mappedFirstSpacer =
-      firstSpacerWtPos >= 0 && firstSpacerWtPos < wtLen
-        ? mapWtPosToEdited(firstSpacerWtPos, editStart, refLen, newLen, wtLen, circular)
-        : null;
-
-    if (mappedFirstSpacer !== null) {
-      const pamStartInEd = circular
-        ? mod(mappedFirstSpacer - P, edLen)
-        : mappedFirstSpacer - P;
-      editedPam = readPamAt(pamStartInEd);
-      editedSeed6 = readSeed6(mappedFirstSpacer, false);
-    } else {
-      const pamStartInEd = circular ? mod(editedEditEnd - P, edLen) : editedEditEnd - P;
-      editedPam = readPamAt(pamStartInEd);
-      editedSeed6 = "";
-    }
-
-    if (refLen === 0 && newLen > 0) {
-      const relBeforeJunction = circular
-        ? mod(geom.junctionPos - editStart, wtLen)
-        : geom.junctionPos - editStart;
-      if (relBeforeJunction > 0 && relBeforeJunction < P) {
-        editedPam = readPamAt(
-          mappedFirstSpacer !== null
-            ? circular
-              ? mod(mappedFirstSpacer - P, edLen)
-              : mappedFirstSpacer - P
-            : editedEditStart,
-        );
-      }
-      const relAfterJunction = circular
-        ? mod(editStart - geom.junctionPos, wtLen)
-        : editStart - geom.junctionPos;
-      if (relAfterJunction > 0 && relAfterJunction < seedCheckLen) {
-        editedSeed6 = "";
-      }
-    }
+    const spacerEdge = map(geom.seedPositions[0]);
+    const pamEdge = map(geom.junctionPos - (right ? 0 : 1));
+    if (spacerEdge !== null) junction = spacerEdge + (right ? 1 : 0);
+    else if (pamEdge !== null) junction = pamEdge + (right ? 0 : 1);
+    else junction = right ? editedEditStart : editedEditEnd;
   }
 
+  const pamStart = junction - (right ? 0 : spec.pam.length);
+  const rawPam = sliceLen(targetEditedSeq, pamStart, spec.pam.length, circular);
+  const editedPam = guide.strand === -1 ? reverseComplement(rawPam, false) : rawPam;
+  // Compare both windows on the forward strand. An indel in a repeat can
+  // preserve all six proximal bases, even when the spacer edge was deleted.
+  const seedLength = Math.min(6, geom.seedPositions.length);
+  const offset = right ? seedLength : 0;
+  const wtSeed = sliceLen(wtSeq, geom.junctionPos - offset, seedLength, circular);
+  const editedSeed = sliceLen(targetEditedSeq, junction - offset, seedLength, circular);
   return {
-    editDisruptsPam: editedPam.length !== P || !iupacMatches(spec.pam, editedPam),
-    editDisruptsSeed: editedSeed6 !== wtSeed6,
+    editDisruptsPam: editedPam.length !== spec.pam.length || !iupacMatches(spec.pam, editedPam),
+    editDisruptsSeed: editedSeed !== wtSeed,
     editedPam,
+    pamStart,
+    junction,
   };
-}
-
-function isValidStartCodon(codon: string, tableId: number): boolean {
-  if (codon === "ATG") return true;
-  if (tableId === 11) {
-    return codon === "GTG" || codon === "TTG";
-  }
-  return false;
 }
 
 interface SilentCheckResult {
@@ -964,34 +866,25 @@ function verifySilentBlockingSubstitution(
     if (cdsIdx === undefined) continue;
 
     overlappedCoding = true;
-    const codonIdx = Math.floor(cdsIdx / 3);
-    const codonOff = cdsIdx % 3;
-    if (codonIdx * 3 + 3 > cf.cdsSequence.length) {
-      // Partial trailing base beyond complete codons — safe
-      continue;
+    const frame = getFeatureCodonStartFrame(cf.feature);
+    const codonOff = (cdsIdx - frame) % 3;
+    const codonStart = cdsIdx - codonOff;
+    if (cdsIdx < frame || codonStart + 3 > cf.cdsSequence.length) {
+      // A partial codon cannot be verified as synonymous.
+      return { allowed: false, isNonCoding: false, proteinIdentityVerified: false, adaptiveness: 0 };
     }
 
-    const refCodon = cf.cdsSequence.slice(codonIdx * 3, codonIdx * 3 + 3);
+    const refCodon = cf.cdsSequence.slice(codonStart, codonStart + 3);
     const altCodingBase =
       cf.feature.strand === -1 ? complement(altFwdBase, false) : altFwdBase;
     const mutCodon =
       refCodon.slice(0, codonOff) + altCodingBase + refCodon.slice(codonOff + 1);
 
-    // Protect initiation codon integrity
-    if (codonIdx === 0 && isValidStartCodon(refCodon, cf.translationTable)) {
-      if (!isValidStartCodon(mutCodon, cf.translationTable)) {
-        return {
-          allowed: false,
-          isNonCoding: false,
-          proteinIdentityVerified: false,
-          adaptiveness: 0,
-        };
-      }
-    }
-
+    const starts = getGeneticCode(cf.translationTable).startCodons;
     const refAa = translateCodon(refCodon, cf.translationTable);
     const mutAa = translateCodon(mutCodon, cf.translationTable);
-    if (mutAa !== refAa) {
+    // Retain the ordinary synonym check as well as initiation status.
+    if (mutAa !== refAa || (codonStart === 0 && starts.has(refCodon) !== starts.has(mutCodon))) {
       return {
         allowed: false,
         isNonCoding: false,
@@ -1003,13 +896,7 @@ function verifySilentBlockingSubstitution(
     // Full-length CDS translation verification against target-edited protein
     const mutCds =
       cf.cdsSequence.slice(0, cdsIdx) + altCodingBase + cf.cdsSequence.slice(cdsIdx + 1);
-    const mutProtein = translateDna(mutCds, {
-      table: cf.translationTable,
-      includeStopSymbol: true,
-      convertStartCodonToM: true,
-    });
-    const expectedProtein = targetProteins.get(cf.feature.id);
-    if (expectedProtein !== undefined && mutProtein !== expectedProtein) {
+    if (translateCodingFeature(cf, mutCds) !== targetProteins.get(cf.feature.id)) {
       return {
         allowed: false,
         isNonCoding: false,
@@ -1021,7 +908,8 @@ function verifySilentBlockingSubstitution(
     const adapt = codonTable.entries[mutCodon]?.adaptiveness ?? 0.5;
     if (adapt < minAdaptiveness) minAdaptiveness = adapt;
     if (!primaryCodonChange) {
-      primaryCodonChange = `${refCodon}->${mutCodon} (${refAa}->${refAa})`;
+      const aa = codonStart === 0 && starts.has(refCodon) ? "M" : refAa;
+      primaryCodonChange = `${refCodon}->${mutCodon} (${aa}->${aa})`;
     }
   }
 
@@ -1116,20 +1004,25 @@ function designBlockingMutation(ctx: {
   }
 
   const pamCandidates: CandidateBlock[] = [];
-  const basePam = siteStatus.editedPam.length === spec.pam.length ? siteStatus.editedPam : guide.pam;
+  const basePam = siteStatus.editedPam;
+  const pamWindow = sliceLen(targetEditedSeq, siteStatus.pamStart, spec.pam.length, circular);
+  const editedOffset = (pos: number, start: number) =>
+    circular ? mod(pos - start, targetEditedSeq.length) : pos - start;
 
-  for (let pamIdx = 0; pamIdx < geom.pamPositions.length; pamIdx++) {
-    const wtPos = geom.pamPositions[pamIdx];
+  for (const wtPos of geom.pamPositions) {
     const editedPos = mapWtPosToEdited(wtPos, editStart, refLen, newLen, wtLen, circular);
     if (editedPos === null) continue; // Never overwrite the user's edit span!
     const refFwdBase = targetEditedSeq[editedPos];
     if (!refFwdBase) continue;
 
+    // Apply the candidate to the actual edited PAM window. An insertion
+    // inside the PAM may have pushed the original base out of this window.
+    const offset = editedOffset(editedPos, siteStatus.pamStart);
+    if (offset < 0 || offset >= spec.pam.length) continue;
     for (const altFwdBase of DNA_BASES) {
       if (altFwdBase === refFwdBase) continue;
-      const altPamBase = guide.strand === -1 ? complement(altFwdBase, false) : altFwdBase;
-      const candPam = basePam.slice(0, pamIdx) + altPamBase + basePam.slice(pamIdx + 1);
-      // Must genuinely abolish the Cas enzyme's PAM motif
+      const blocked = pamWindow.slice(0, offset) + altFwdBase + pamWindow.slice(offset + 1);
+      const candPam = guide.strand === -1 ? reverseComplement(blocked, false) : blocked;
       if (iupacMatches(spec.pam, candPam)) continue;
 
       const check = verifySilentBlockingSubstitution(
@@ -1201,11 +1094,13 @@ function designBlockingMutation(ctx: {
 
   // Priority 4: Search single-base silent substitutions in PAM-proximal seed (positions 1..8, preferring 1..4)
   const seedCandidates: CandidateBlock[] = [];
-  for (let i = 0; i < geom.seedPositions.length; i++) {
-    const seedPos = i + 1; // 1-based distance from PAM
-    const wtPos = geom.seedPositions[i];
+  for (const wtPos of geom.seedPositions) {
     const editedPos = mapWtPosToEdited(wtPos, editStart, refLen, newLen, wtLen, circular);
     if (editedPos === null) continue;
+    const seedPos = 1 + (geom.pamOnFwdRight
+      ? editedOffset(siteStatus.junction - 1, editedPos)
+      : editedOffset(editedPos, siteStatus.junction));
+    if (seedPos < 1 || seedPos > geom.seedPositions.length) continue;
     const refFwdBase = targetEditedSeq[editedPos];
     if (!refFwdBase) continue;
 
@@ -1300,14 +1195,9 @@ function resolveDonorGeometry(
   } else if (donorFormat === "dsDNA") {
     donorStrand = "sense";
   } else {
-    // ssODN "auto": Richardson 2016 non-target strand
-    // 3'-PAM (SpCas9/SaCas9/SpRY/xCas9): same strand as spacer
-    // 5'-PAM (Cas12a): opposite strand to spacer
-    if (spec.pamSide === "3_prime") {
-      donorStrand = guide.strand === 1 ? "sense" : "antisense";
-    } else {
-      donorStrand = guide.strand === 1 ? "antisense" : "sense";
-    }
+    // Richardson et al. Fig. 3: complement the Cas9 non-target strand.
+    // Cas12a also uses the strand opposite the spacer.
+    donorStrand = guide.strand === 1 ? "antisense" : "sense";
   }
 
   if (donorFormat === "dsDNA") {
@@ -1392,44 +1282,34 @@ function detectRflpChanges(
     const wtHits = findOccurrences(wtWindow, site);
     const edHits = findOccurrences(edWindow, site);
 
-    if (edHits.length > wtHits.length) {
-      // Pick the gained occurrence closest to the edit center
-      const unchangedLeft = new Set(wtHits.filter((p) => p + 6 <= safeLeft));
-      const delta = edWindow.length - wtWindow.length;
-      const unchangedRight = new Set(
-        wtHits.filter((p) => p >= safeLeft + wtRefLen).map((p) => p + delta),
-      );
-      const gainedHits = edHits.filter((p) => !unchangedLeft.has(p) && !unchangedRight.has(p));
-      const pick =
-        (gainedHits.length > 0 ? gainedHits : edHits).sort(
-          (a, b) => Math.abs(a - edCenter) - Math.abs(b - edCenter),
-        )[0];
-      const pos = circular ? mod(edWinStart + pick, edLen) : edWinStart + pick;
+    // Align downstream sites across the indel. Consume matches once so
+    // repeated motifs can be gained and lost independently in one edit.
+    const delta = edWindow.length - wtWindow.length;
+    const gained = new Set(edHits);
+    const lost: number[] = [];
+    const wtEnd = safeLeft + wtRefLen;
+    for (const pos of wtHits) {
+      // A deleted start cannot claim a downstream copy shifted into its place.
+      const removed = pos < wtEnd && pos >= wtEnd + delta;
+      const mapped = pos >= wtEnd ? pos + delta : pos;
+      if (removed || !gained.delete(mapped)) lost.push(pos);
+    }
+    for (const pick of gained) {
       changes.push({
         enzyme: enz.name,
         site,
         change: "gained",
-        position: pos,
+        position: circular ? mod(edWinStart + pick, edLen) : edWinStart + pick,
         isCommon: Boolean(enz.isCommon),
         distFromCenter: Math.abs(pick - edCenter),
       });
-    } else if (edHits.length < wtHits.length) {
-      const unchangedLeft = new Set(edHits.filter((p) => p + 6 <= safeLeft));
-      const delta = edWindow.length - wtWindow.length;
-      const unchangedRight = new Set(
-        edHits.filter((p) => p >= safeLeft + (editedEditEnd - editedEditStart)).map((p) => p - delta),
-      );
-      const lostHits = wtHits.filter((p) => !unchangedLeft.has(p) && !unchangedRight.has(p));
-      const pick =
-        (lostHits.length > 0 ? lostHits : wtHits).sort(
-          (a, b) => Math.abs(a - wtCenter) - Math.abs(b - wtCenter),
-        )[0];
-      const pos = circular ? mod(wtWinStart + pick, wtLen) : wtWinStart + pick;
+    }
+    for (const pick of lost) {
       changes.push({
         enzyme: enz.name,
         site,
         change: "lost",
-        position: pos,
+        position: circular ? mod(wtWinStart + pick, wtLen) : wtWinStart + pick,
         isCommon: Boolean(enz.isCommon),
         distFromCenter: Math.abs(pick - wtCenter),
       });
@@ -1527,23 +1407,26 @@ function designHdrGenotypingPrimers(
     if (circular && targetStart === targetEnd) continue;
 
     try {
+      const minLength = 18;
+      const maxLength = 26;
       const pairs = designPcrPrimers(construct, targetStart, targetEnd, {
-        minLength: 18,
-        maxLength: 26,
+        minLength,
+        maxLength,
         minGcPercent: 35,
         maxGcPercent: 65,
         requireGcClamp: false,
-        maxPairs: 1,
+        maxPairs: (maxLength - minLength + 1) ** 2,
       });
-      if (pairs.length === 0) continue;
-      const top = pairs[0];
-      // Ensure forward and reverse annealing regions do not overlap the edit or blocking site
-      if (
-        top.forward.annealingSequence.length >= desiredLeft - 2 ||
-        top.reverse.annealingSequence.length >= desiredRight - 2
-      ) {
-        continue;
-      }
+      // Flank clamping can put a blocker inside either primer. Search all
+      // ranked lengths at these anchors before trying the next offset.
+      const top = pairs.find(({ forward, reverse }) =>
+        forward.annealingSequence.length < desiredLeft - 2 &&
+        reverse.annealingSequence.length < desiredRight - 2 &&
+        (blockWtPos === undefined || [forward, reverse].every((primer) =>
+          !isPosInEditSpan(blockWtPos, primer.start, primer.annealingSequence.length, n, circular),
+        )),
+      );
+      if (!top) continue;
       const hdrLen = top.ampliconLength + deltaLen;
       if (hdrLen <= 0) continue;
 
@@ -1734,17 +1617,13 @@ export function designHdrDonors(
     newSequence,
   );
   const targetEditedSeq = targetEditedConstruct.sequence.toUpperCase();
+  if (targetEditedSeq.length === 0) {
+    return emptyResult("Whole-construct deletion leaves no sequence for an HDR donor.", editPosition);
+  }
   const editedCodingFeatures = indexCodingFeatures(targetEditedConstruct);
   const targetProteins = new Map<string, string>();
   for (const cf of editedCodingFeatures) {
-    targetProteins.set(
-      cf.feature.id,
-      translateDna(cf.cdsSequence, {
-        table: cf.translationTable,
-        includeStopSymbol: true,
-        convertStartCodonToM: true,
-      }),
-    );
+    targetProteins.set(cf.feature.id, translateCodingFeature(cf));
   }
 
   // 3. Scan candidate guides near the edit locus
@@ -1911,6 +1790,11 @@ export function designHdrDonors(
     const donorLength = donorSequence.length;
 
     // Practical donor & guide warnings
+    if (leftArmSequence.length < 15 || rightArmSequence.length < 15) {
+      candidateWarnings.push(
+        `Short homology arm (left ${leftArmSequence.length} nt, right ${rightArmSequence.length} nt). At least one arm is shorter than 15 nt.`,
+      );
+    }
     if (donorFormat === "ssODN" && donorLength > 200) {
       candidateWarnings.push(
         `Exceeds standard 200 nt IDT Ultramer ssODN limit (${donorLength} nt) — consider shorter arms or dsDNA gBlock/Twist fragment.`,

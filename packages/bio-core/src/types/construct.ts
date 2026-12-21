@@ -19,7 +19,9 @@ export type SourceFormat =
   | "pstash"
   | "dna"
   | "genbank"
+  | "embl"
   | "fasta"
+  | "fastq"
   | "gff3"
   | "addgene"
   | "ncbi"
@@ -95,6 +97,10 @@ export interface Primer {
   strand: 1 | -1;
   /** Non-annealing 5' tail length in bp (Gibson overlaps, Golden Gate BsaI sites, RE tails). */
   tailLength?: number;
+  /** Non-annealing 3' tail length in bp (for 5'-only secondary binding sites or U6 trailing overhangs). */
+  threePrimeTailLength?: number;
+  /** Whether this primer binding is a productive 3'-anchored match or a secondary 5'-only binding site. */
+  bindingKind?: "3prime" | "5prime_only";
   /** Calculated melting temperature (°C) for the annealing portion. */
   tm?: number;
   /** Calculated full-length melting temperature (°C). */

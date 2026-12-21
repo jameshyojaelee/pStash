@@ -41,6 +41,7 @@ type PresetSetId =
   | "golden_gate"
   | "six_cutters"
   | "eight_cutters"
+  | "all"
   | `custom:${string}`;
 
 interface EnzymeGroupSummary {
@@ -76,6 +77,7 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
   );
   const enzymeRowRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
   const highlightTimerRef = useRef<number | null>(null);
+  const focusRafRef = useRef<number | null>(null);
   const lastHandledFocusSeqRef = useRef<number | null>(null);
 
   // Reset activeSet if a selected custom enzyme set was deleted
@@ -100,6 +102,10 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
+      if (focusRafRef.current !== null) {
+        cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
     };
   }, []);
 
@@ -115,6 +121,7 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
   const candidateEnzymeNames = useMemo<string[] | undefined>(() => {
     if (activeSet === "common") return ENZYME_SETS.common;
     if (activeSet === "unique") return undefined; // scan all REBASE, filter to 1 active or 1 blocked unique site
+    if (activeSet === "all") return undefined; // scan all REBASE enzymes without unique filter
     if (activeSet === "golden_gate") return ENZYME_SETS.golden_gate;
     if (activeSet === "six_cutters") return ENZYME_SETS.six_cutters;
     if (activeSet === "eight_cutters") return ENZYME_SETS.eight_cutters;
@@ -149,6 +156,19 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
         if (!byName.has(key)) {
           byName.set(key, {
             name: key,
+            def,
+            sites: [],
+            activeCuts: 0,
+            blockedCuts: 0,
+            warnings: new Set(),
+          });
+        }
+      }
+    } else if (activeSet === "all" && !onlyCutters) {
+      for (const def of Object.values(REBASE_ENZYME_MAP)) {
+        if (!byName.has(def.name)) {
+          byName.set(def.name, {
+            name: def.name,
             def,
             sites: [],
             activeCuts: 0,
@@ -258,7 +278,7 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
     lastHandledFocusSeqRef.current = inspectorFocus.seq;
     const targetName = inspectorFocus.name;
 
-    // Ensure the active enzyme set can display the focused enzyme (e.g. multi-cutters when on "unique")
+    // Ensure the active enzyme set can display the focused enzyme (e.g. multi-cutters when on "unique", or enzymes outside all presets)
     if (activeSet === "unique") {
       const targetSites = cutSites.filter((s) => s.enzymeName === targetName);
       const activeCuts = targetSites.filter((s) => !s.methylationBlocked).length;
@@ -280,10 +300,13 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
           );
           if (matchingCustom) {
             setActiveSet(`custom:${matchingCustom.id}`);
+          } else {
+            setActiveSet("all");
           }
         }
       }
     } else if (
+      activeSet !== "all" &&
       candidateEnzymeNames &&
       !candidateEnzymeNames.includes(targetName)
     ) {
@@ -302,7 +325,7 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
         if (matchingCustom) {
           setActiveSet(`custom:${matchingCustom.id}`);
         } else {
-          setActiveSet("unique");
+          setActiveSet("all");
         }
       }
     }
@@ -317,16 +340,18 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
       setHighlightedEnzyme(null);
     }, 2500);
 
-    const rafId = requestAnimationFrame(() => {
+    if (focusRafRef.current !== null) {
+      cancelAnimationFrame(focusRafRef.current);
+      focusRafRef.current = null;
+    }
+    focusRafRef.current = requestAnimationFrame(() => {
+      focusRafRef.current = null;
       enzymeRowRefs.current
         .get(targetName)
         ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
 
     onClearInspectorFocus?.();
-    return () => {
-      cancelAnimationFrame(rafId);
-    };
   }, [
     inspectorFocus,
     activeSet,
@@ -460,6 +485,7 @@ export const EnzymesPanel: React.FC<EnzymesPanelProps> = ({
               ["golden_gate", "Golden Gate"],
               ["six_cutters", "6-Cutters"],
               ["eight_cutters", "8-Cutters"],
+              ["all", "All"],
             ] as const
           ).map(([id, label]) => (
             <button

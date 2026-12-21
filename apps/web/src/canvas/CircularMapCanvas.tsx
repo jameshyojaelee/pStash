@@ -249,6 +249,11 @@ interface SelectionHandleCache {
   norm: NormalizedRange;
 }
 
+type LastClickTarget =
+  | { kind: "feature"; data: Feature; clientX: number; clientY: number; time: number }
+  | { kind: "primer"; data: Primer; clientX: number; clientY: number; time: number }
+  | { kind: "enzyme"; data: CutSite; clientX: number; clientY: number; time: number };
+
 function getCutSiteKey(site: CutSite): string {
   return `${site.enzymeName}@${site.topCut}`;
 }
@@ -327,6 +332,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
     });
 
     const hoverRef = useRef<CircularCanvasHit | null>(null);
+    const lastClickTargetRef = useRef<LastClickTarget | null>(null);
     const lastNotifiedFeatureIdRef = useRef<string | null>(null);
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
     const pendingSelectionRef = useRef<{ hasPending: boolean; sel: SequenceSelection | null }>({
@@ -1872,6 +1878,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
           targetPanY: 0,
         };
         hoverRef.current = null;
+        lastClickTargetRef.current = null;
         dragRef.current.mode = "none";
         dragRef.current.moved = false;
         hoverSpringsRef.current.clear();
@@ -2354,6 +2361,7 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
             drag.mode === "resize-start" ||
             drag.mode === "resize-end")
         ) {
+          lastClickTargetRef.current = null;
           // Commit final selection immediately on pointerup
           const committedSel = activeSelectionRef.current;
           emitThrottledSelection(committedSel, true);
@@ -2363,30 +2371,65 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
               resolveMapCommitFocusBp(drag.mode, committedSel, propsRef.current.seqLength),
             );
           }
+        } else if (drag.moved) {
+          lastClickTargetRef.current = null;
         } else if (!drag.moved) {
-          const hit = hitTestPoint(x, y);
-          if (hit?.kind === "feature") {
-            propsRef.current.onFeatureClick?.(hit.feature);
-            const span = getFeatureCircularSpan(hit.feature, propsRef.current.seqLength);
-            if (span.length > 0) {
-              const featSel: SequenceSelection = {
-                start: span.start,
-                end: span.end,
-                wrapsOrigin: span.wrapsOrigin,
+          const prevTarget = lastClickTargetRef.current;
+          const nowTs = performance.now();
+          const isSecondClickOfDblClick =
+            prevTarget !== null &&
+            nowTs - prevTarget.time <= 650 &&
+            Math.hypot(e.clientX - prevTarget.clientX, e.clientY - prevTarget.clientY) <= 12;
+          if (!isSecondClickOfDblClick) {
+            const hit = hitTestPoint(x, y);
+            if (hit?.kind === "feature") {
+              lastClickTargetRef.current = {
+                kind: "feature",
+                data: hit.feature,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                time: nowTs,
               };
-              activeSelectionRef.current = featSel;
-              emitThrottledSelection(featSel, true);
+              propsRef.current.onFeatureClick?.(hit.feature);
+              const span = getFeatureCircularSpan(hit.feature, propsRef.current.seqLength);
+              if (span.length > 0) {
+                const featSel: SequenceSelection = {
+                  start: span.start,
+                  end: span.end,
+                  wrapsOrigin: span.wrapsOrigin,
+                };
+                activeSelectionRef.current = featSel;
+                emitThrottledSelection(featSel, true);
+              }
+            } else if (hit?.kind === "enzyme") {
+              lastClickTargetRef.current = {
+                kind: "enzyme",
+                data: hit.site,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                time: nowTs,
+              };
+              propsRef.current.onCutSiteClick?.(hit.site);
+            } else if (hit?.kind === "primer") {
+              lastClickTargetRef.current = {
+                kind: "primer",
+                data: hit.primer,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                time: nowTs,
+              };
+              propsRef.current.onPrimerClick?.(hit.primer);
+            } else if (hit?.kind === "crispr") {
+              lastClickTargetRef.current = null;
+              propsRef.current.onCrisprClick?.(hit.guide);
+            } else {
+              lastClickTargetRef.current = null;
+              if (activeSelectionRef.current) {
+                activeSelectionRef.current = null;
+                emitThrottledSelection(null, true);
+                propsRef.current.onSelectionCommit?.(null);
+              }
             }
-          } else if (hit?.kind === "enzyme") {
-            propsRef.current.onCutSiteClick?.(hit.site);
-          } else if (hit?.kind === "primer") {
-            propsRef.current.onPrimerClick?.(hit.primer);
-          } else if (hit?.kind === "crispr") {
-            propsRef.current.onCrisprClick?.(hit.guide);
-          } else if (activeSelectionRef.current) {
-            activeSelectionRef.current = null;
-            emitThrottledSelection(null, true);
-            propsRef.current.onSelectionCommit?.(null);
           }
         }
 
@@ -2482,6 +2525,31 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
 
     const handleDoubleClick = useCallback(
       (e: React.MouseEvent<HTMLCanvasElement>) => {
+        const last = lastClickTargetRef.current;
+        lastClickTargetRef.current = null;
+        const now = performance.now();
+        const recentTarget =
+          last &&
+          now - last.time <= 650 &&
+          Math.hypot(e.clientX - last.clientX, e.clientY - last.clientY) <= 12
+            ? last
+            : null;
+
+        if (recentTarget) {
+          if (recentTarget.kind === "feature") {
+            propsRef.current.onFeatureDoubleClick?.(recentTarget.data);
+            return;
+          }
+          if (recentTarget.kind === "enzyme") {
+            propsRef.current.onCutSiteDoubleClick?.(recentTarget.data);
+            return;
+          }
+          if (recentTarget.kind === "primer") {
+            propsRef.current.onPrimerDoubleClick?.(recentTarget.data);
+            return;
+          }
+        }
+
         const canvas = canvasRef.current;
         if (!canvas) {
           resetView();
@@ -2491,16 +2559,16 @@ export const CircularMapCanvas = forwardRef<CircularMapCanvasHandle, CircularMap
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
         const hit = hitTestPoint(x, y);
-        if (hit?.kind === "feature" && propsRef.current.onFeatureDoubleClick) {
-          propsRef.current.onFeatureDoubleClick(hit.feature);
+        if (hit?.kind === "feature") {
+          propsRef.current.onFeatureDoubleClick?.(hit.feature);
           return;
         }
-        if (hit?.kind === "enzyme" && propsRef.current.onCutSiteDoubleClick) {
-          propsRef.current.onCutSiteDoubleClick(hit.site);
+        if (hit?.kind === "enzyme") {
+          propsRef.current.onCutSiteDoubleClick?.(hit.site);
           return;
         }
-        if (hit?.kind === "primer" && propsRef.current.onPrimerDoubleClick) {
-          propsRef.current.onPrimerDoubleClick(hit.primer);
+        if (hit?.kind === "primer") {
+          propsRef.current.onPrimerDoubleClick?.(hit.primer);
           return;
         }
         resetView();

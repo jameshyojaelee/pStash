@@ -124,6 +124,8 @@ interface EditPrimerFormState {
   originalEnd: number;
   originalStrand: 1 | -1;
   originalTailLength: number;
+  originalThreePrimeTailLength: number;
+  originalBindingKind?: "3prime" | "5prime_only";
   originalSequence: string;
 }
 
@@ -147,9 +149,12 @@ function severityBadgeClass(
 }
 
 function getAnnealingSeq(primer: Primer): string {
-  const tail = primer.tailLength ?? 0;
-  if (tail > 0 && tail < primer.sequence.length) {
-    return primer.sequence.slice(tail);
+  const len = primer.sequence.length;
+  const tail5 = Math.max(0, primer.tailLength ?? 0);
+  const tail3 = Math.max(0, primer.threePrimeTailLength ?? 0);
+  const endIdx = len - tail3;
+  if (tail5 < endIdx && (tail5 > 0 || tail3 > 0)) {
+    return primer.sequence.slice(tail5, endIdx);
   }
   return primer.sequence;
 }
@@ -365,6 +370,17 @@ const BindingSitesPreview: React.FC<BindingSitesPreviewProps> = ({
                     5&prime; Tail {site.tailLength} nt
                   </span>
                 )}
+                {site.threePrimeTailLength > 0 && (
+                  <span
+                    className={
+                      p.isDark
+                        ? "text-amber-300 font-medium"
+                        : "text-amber-700 font-medium"
+                    }
+                  >
+                    3&prime; Tail {site.threePrimeTailLength} nt
+                  </span>
+                )}
                 <span
                   className={
                     p.isDark
@@ -563,13 +579,17 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
         (site) =>
           site.start === primer.start &&
           site.end === primer.end &&
-          site.strand === primer.strand
+          site.strand === primer.strand &&
+          site.tailLength === (primer.tailLength ?? 0) &&
+          (site.threePrimeTailLength ?? 0) ===
+            (primer.threePrimeTailLength ?? 0) &&
+          (site.bindingKind ?? "3prime") === (primer.bindingKind ?? "3prime")
       );
       setEditForm({
         id: primer.id,
         name: primer.name,
         sequence: primer.sequence,
-        autoRebind: true,
+        autoRebind: matchingIdx >= 0,
         selectedSiteIdx: matchingIdx >= 0 ? matchingIdx : 0,
         strand: primer.strand,
         tailLen: String(primer.tailLength ?? 0),
@@ -579,6 +599,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
         originalEnd: primer.end,
         originalStrand: primer.strand,
         originalTailLength: primer.tailLength ?? 0,
+        originalThreePrimeTailLength: primer.threePrimeTailLength ?? 0,
+        originalBindingKind: primer.bindingKind,
         originalSequence: cleanedSeq,
       });
     },
@@ -617,10 +639,11 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     return construct.primers.map((primer) => {
       const annealSeq = getAnnealingSeq(primer);
       const tmAnneal = calculateTm(annealSeq, { polymerase });
-      const tmFull =
-        primer.tailLength && primer.tailLength > 0
-          ? calculateTm(primer.sequence, { polymerase })
-          : tmAnneal;
+      const hasAnyTail =
+        (primer.tailLength ?? 0) > 0 || (primer.threePrimeTailLength ?? 0) > 0;
+      const tmFull = hasAnyTail
+        ? calculateTm(primer.sequence, { polymerase })
+        : tmAnneal;
       const secondary = analyzeSecondaryStructure(primer.sequence, {
         polymerase,
       });
@@ -710,7 +733,10 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
 
   const selectedAddSite = useMemo<DetectedBindingSite | null>(() => {
     if (!addAutoBind || addBindingSites.length === 0) return null;
-    return addBindingSites[selectedAddSiteIdx] ?? addBindingSites[0] ?? null;
+    return (
+      addBindingSites[Math.min(selectedAddSiteIdx, addBindingSites.length - 1)] ??
+      null
+    );
   }, [addAutoBind, addBindingSites, selectedAddSiteIdx]);
 
   // Live Tm preview for Add Primer form (auto-detected site OR manual tail)
@@ -773,7 +799,9 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       return null;
     }
     return (
-      editBindingSites[editForm.selectedSiteIdx] ?? editBindingSites[0] ?? null
+      editBindingSites[
+        Math.min(editForm.selectedSiteIdx, editBindingSites.length - 1)
+      ] ?? null
     );
   }, [editForm, editBindingSites]);
 
@@ -793,18 +821,34 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       };
     }
 
+    const unchangedSeq = fullSeq === editForm.originalSequence;
     const fallbackTail =
-      editForm.autoRebind && fullSeq === editForm.originalSequence
+      editForm.autoRebind && unchangedSeq
         ? editForm.originalTailLength
         : editForm.autoRebind
           ? 0
           : Math.max(0, parseInt(editForm.tailLen, 10) || 0);
     const clampedTail = Math.min(Math.max(0, fullSeq.length - 6), fallbackTail);
-    const annealSeq = fullSeq.slice(clampedTail);
+    const fallbackThreeTail =
+      unchangedSeq &&
+      (editForm.autoRebind ||
+        (editForm.strand === editForm.originalStrand &&
+          clampedTail === editForm.originalTailLength))
+        ? Math.min(
+            Math.max(0, fullSeq.length - clampedTail - 6),
+            editForm.originalThreePrimeTailLength
+          )
+        : 0;
+    const annealSeq = fullSeq.slice(
+      clampedTail,
+      fallbackThreeTail > 0 ? fullSeq.length - fallbackThreeTail : undefined
+    );
     if (annealSeq.length < 6) return null;
     const annealTmRes = calculateTm(annealSeq, { polymerase });
     const fullTmRes =
-      clampedTail > 0 ? calculateTm(fullSeq, { polymerase }) : annealTmRes;
+      clampedTail > 0 || fallbackThreeTail > 0
+        ? calculateTm(fullSeq, { polymerase })
+        : annealTmRes;
     return {
       fullLength: fullSeq.length,
       tailLength: clampedTail,
@@ -833,6 +877,12 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       end: hit.end,
       strand: hit.strand,
       tailLength: hit.tailLength > 0 ? hit.tailLength : undefined,
+      threePrimeTailLength:
+        (hit.threePrimeTailLength ?? 0) > 0
+          ? hit.threePrimeTailLength
+          : undefined,
+      bindingKind:
+        hit.bindingKind === "5prime_only" ? "5prime_only" : undefined,
       tm: Number(hit.annealingTm.toFixed(1)),
       tmFull: Number(tmRes.tm.toFixed(1)),
       gcPercent: Number(tmRes.gcPercent.toFixed(1)),
@@ -954,6 +1004,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     setPasteHint(null);
     setAddAutoBind(true);
     setSelectedAddSiteIdx(0);
+    setNewStrand(1);
     setNewTailLen("0");
     setNewName(`Primer_${construct.primers.length + 1}`);
     const seqLen = construct.sequence.length;
@@ -968,13 +1019,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
           construct.sequence.slice(0, selection.end);
         region = wrapped.slice(0, Math.min(30, wrapped.length));
       }
-      setNewSeq(
-        region
-          ? newStrand === 1
-            ? region
-            : reverseComplement(region, false)
-          : ""
-      );
+      setNewSeq(region || "");
     } else {
       setNewSeq("");
     }
@@ -1010,6 +1055,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     let end: number;
     let strand: 1 | -1;
     let tailLength: number;
+    let threePrimeTailLength: number | undefined;
+    let bindingKind: "3prime" | "5prime_only" | undefined;
     let tmVal: number;
     let tmFullVal: number;
     let gcPercentVal: number;
@@ -1025,6 +1072,14 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       end = selectedAddSite.end;
       strand = selectedAddSite.strand;
       tailLength = selectedAddSite.tailLength;
+      threePrimeTailLength =
+        selectedAddSite.threePrimeTailLength > 0
+          ? selectedAddSite.threePrimeTailLength
+          : undefined;
+      bindingKind =
+        selectedAddSite.bindingKind === "5prime_only"
+          ? "5prime_only"
+          : undefined;
       tmVal = Number(selectedAddSite.annealingTm.toFixed(1));
       tmFullVal = Number(selectedAddSite.fullTm.toFixed(1));
       gcPercentVal = Number(selectedAddSite.gcPercent.toFixed(1));
@@ -1037,6 +1092,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
         return;
       }
       tailLength = parsedTail;
+      threePrimeTailLength = undefined;
+      bindingKind = undefined;
       strand = newStrand;
       const anneal = cleanSeq.slice(tailLength);
       const coords = computeManualBindingCoords(
@@ -1063,6 +1120,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       end,
       strand,
       tailLength: tailLength > 0 ? tailLength : undefined,
+      threePrimeTailLength,
+      bindingKind,
       tm: tmVal,
       tmFull: tmFullVal,
       gcPercent: gcPercentVal,
@@ -1122,6 +1181,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
     let end: number;
     let strand: 1 | -1;
     let tailLength: number;
+    let threePrimeTailLength: number | undefined;
+    let bindingKind: "3prime" | "5prime_only" | undefined;
     let tmVal: number;
     let tmFullVal: number;
     let gcPercentVal: number;
@@ -1132,6 +1193,14 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
         end = selectedEditSite.end;
         strand = selectedEditSite.strand;
         tailLength = selectedEditSite.tailLength;
+        threePrimeTailLength =
+          selectedEditSite.threePrimeTailLength > 0
+            ? selectedEditSite.threePrimeTailLength
+            : undefined;
+        bindingKind =
+          selectedEditSite.bindingKind === "5prime_only"
+            ? "5prime_only"
+            : undefined;
         tmVal = Number(selectedEditSite.annealingTm.toFixed(1));
         tmFullVal = Number(selectedEditSite.fullTm.toFixed(1));
         gcPercentVal = Number(selectedEditSite.gcPercent.toFixed(1));
@@ -1144,10 +1213,21 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
           Math.max(0, cleanSeq.length - 6),
           editForm.originalTailLength
         );
-        const anneal = cleanSeq.slice(tailLength);
+        const origTail3 = Math.min(
+          Math.max(0, cleanSeq.length - tailLength - 6),
+          editForm.originalThreePrimeTailLength
+        );
+        threePrimeTailLength = origTail3 > 0 ? origTail3 : undefined;
+        bindingKind = editForm.originalBindingKind;
+        const anneal = cleanSeq.slice(
+          tailLength,
+          origTail3 > 0 ? cleanSeq.length - origTail3 : undefined
+        );
         const tmRes = calculateTm(anneal, { polymerase });
         const fullTmRes =
-          tailLength > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
+          tailLength > 0 || origTail3 > 0
+            ? calculateTm(cleanSeq, { polymerase })
+            : tmRes;
         tmVal = Number(tmRes.tm.toFixed(1));
         tmFullVal = Number(fullTmRes.tm.toFixed(1));
         gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
@@ -1167,21 +1247,51 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
       }
       tailLength = parsedTail;
       strand = editForm.strand;
-      const anneal = cleanSeq.slice(tailLength);
-      const coords = computeManualBindingCoords(
-        construct,
-        anneal,
-        strand,
-        editForm.originalStart
-      );
-      start = coords.start;
-      end = coords.end;
-      const tmRes = calculateTm(anneal, { polymerase });
-      const fullTmRes =
-        tailLength > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
-      tmVal = Number(tmRes.tm.toFixed(1));
-      tmFullVal = Number(fullTmRes.tm.toFixed(1));
-      gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
+      const isMetadataOnlyManual =
+        cleanSeq === editForm.originalSequence &&
+        strand === editForm.originalStrand &&
+        tailLength === editForm.originalTailLength;
+
+      if (isMetadataOnlyManual) {
+        start = editForm.originalStart;
+        end = editForm.originalEnd;
+        const origTail3 = Math.min(
+          Math.max(0, cleanSeq.length - tailLength - 6),
+          editForm.originalThreePrimeTailLength
+        );
+        threePrimeTailLength = origTail3 > 0 ? origTail3 : undefined;
+        bindingKind = editForm.originalBindingKind;
+        const anneal = cleanSeq.slice(
+          tailLength,
+          origTail3 > 0 ? cleanSeq.length - origTail3 : undefined
+        );
+        const tmRes = calculateTm(anneal, { polymerase });
+        const fullTmRes =
+          tailLength > 0 || origTail3 > 0
+            ? calculateTm(cleanSeq, { polymerase })
+            : tmRes;
+        tmVal = Number(tmRes.tm.toFixed(1));
+        tmFullVal = Number(fullTmRes.tm.toFixed(1));
+        gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
+      } else {
+        threePrimeTailLength = undefined;
+        bindingKind = undefined;
+        const anneal = cleanSeq.slice(tailLength);
+        const coords = computeManualBindingCoords(
+          construct,
+          anneal,
+          strand,
+          editForm.originalStart
+        );
+        start = coords.start;
+        end = coords.end;
+        const tmRes = calculateTm(anneal, { polymerase });
+        const fullTmRes =
+          tailLength > 0 ? calculateTm(cleanSeq, { polymerase }) : tmRes;
+        tmVal = Number(tmRes.tm.toFixed(1));
+        tmFullVal = Number(fullTmRes.tm.toFixed(1));
+        gcPercentVal = Number(tmRes.gcPercent.toFixed(1));
+      }
     }
 
     const trimmedNotes = editForm.notes.trim();
@@ -1195,6 +1305,8 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
             end,
             strand,
             tailLength: tailLength > 0 ? tailLength : undefined,
+            threePrimeTailLength,
+            bindingKind,
             tm: tmVal,
             tmFull: tmFullVal,
             gcPercent: gcPercentVal,
@@ -1467,11 +1579,11 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
               </div>
 
               {/* 2. Single isolated mismatch */}
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="hyb-allow-mm"
-                  className={`flex items-center gap-1.5 cursor-pointer ${p.textSecondary}`}
-                >
+              <label
+                htmlFor="hyb-allow-mm"
+                className={`flex items-center justify-between gap-2 cursor-pointer ${p.textSecondary}`}
+              >
+                <span className="flex items-center gap-1.5">
                   <input
                     id="hyb-allow-mm"
                     type="checkbox"
@@ -1485,7 +1597,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                     className="h-3.5 w-3.5 rounded accent-indigo-500 cursor-pointer"
                   />
                   <span>Allow a single isolated mismatch</span>
-                </label>
+                </span>
                 <span
                   className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
                     hybParams.allowSingleIsolatedMismatch
@@ -1495,7 +1607,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                 >
                   {hybParams.allowSingleIsolatedMismatch ? "Yes" : "No"}
                 </span>
-              </div>
+              </label>
 
               {/* 3. Require Tm */}
               <div className="flex items-center justify-between gap-2">
@@ -2196,6 +2308,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                             tabIndex={0}
                             onClick={() => onSelectRange(hit.start, hit.end)}
                             onKeyDown={(e) => {
+                              if (e.target !== e.currentTarget) return;
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
                                 onSelectRange(hit.start, hit.end);
@@ -2332,7 +2445,15 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
             {analyzedPrimers.map(({ primer, tmAnneal, tmFull, secondary }) => {
               const isExpanded = expandedId === primer.id;
               const isEditing = editForm?.id === primer.id;
-              const hasTail = (primer.tailLength ?? 0) > 0;
+              const tail5Len = Math.max(0, primer.tailLength ?? 0);
+              const tail3Len = Math.max(0, primer.threePrimeTailLength ?? 0);
+              const hasTail = tail5Len > 0;
+              const hasThreePrimeTail = tail3Len > 0;
+              const hasAnyTail = hasTail || hasThreePrimeTail;
+              const annealEndIdx = Math.max(
+                tail5Len,
+                primer.sequence.length - tail3Len
+              );
 
               return (
                 <div
@@ -2355,6 +2476,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                     isEditing
                       ? undefined
                       : (e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
                             onSelectRange(primer.start, primer.end);
@@ -2677,6 +2799,17 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                             <span className="truncate text-xs font-semibold">
                               {primer.name}
                             </span>
+                            {primer.bindingKind === "5prime_only" && (
+                              <span
+                                className={`shrink-0 rounded border px-1 py-0.5 font-mono text-[10px] leading-none font-medium ${
+                                  p.isDark
+                                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                                    : "border-amber-300 bg-amber-50 text-amber-900"
+                                }`}
+                              >
+                                5&prime;-only
+                              </span>
+                            )}
                             <span
                               className={`font-mono text-[11px] tabular-nums ${p.textMuted}`}
                             >
@@ -2687,20 +2820,33 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                           <div
                             className={`mt-1 truncate font-mono text-[11px] tracking-wide ${p.textSecondary}`}
                           >
-                            {hasTail ? (
+                            {hasAnyTail ? (
                               <>
-                                <span
-                                  className={
-                                    p.isDark
-                                      ? "text-indigo-300 font-semibold"
-                                      : "text-indigo-700 font-semibold"
-                                  }
-                                >
-                                  {primer.sequence.slice(0, primer.tailLength)}
-                                </span>
+                                {hasTail && (
+                                  <span
+                                    className={
+                                      p.isDark
+                                        ? "text-indigo-300 font-semibold"
+                                        : "text-indigo-700 font-semibold"
+                                    }
+                                  >
+                                    {primer.sequence.slice(0, tail5Len)}
+                                  </span>
+                                )}
                                 <span>
-                                  {primer.sequence.slice(primer.tailLength)}
+                                  {primer.sequence.slice(tail5Len, annealEndIdx)}
                                 </span>
+                                {hasThreePrimeTail && (
+                                  <span
+                                    className={
+                                      p.isDark
+                                        ? "text-amber-300 font-semibold"
+                                        : "text-amber-700 font-semibold"
+                                    }
+                                  >
+                                    {primer.sequence.slice(annealEndIdx)}
+                                  </span>
+                                )}
                               </>
                             ) : (
                               primer.sequence
@@ -2789,7 +2935,7 @@ export const PrimersPanel: React.FC<InspectorPanelProps> = ({
                           }`}
                         >
                           Tm {tmAnneal.tm.toFixed(1)}°C
-                          {hasTail ? ` (${tmFull.tm.toFixed(1)}°C full)` : ""}
+                          {hasAnyTail ? ` (${tmFull.tm.toFixed(1)}°C full)` : ""}
                         </span>
                         <span
                           className={`rounded px-1.5 py-0.5 ${p.badgeNeutral}`}

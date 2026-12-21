@@ -179,7 +179,7 @@ describe("CRISPR HDR Donor Template Designer (designHdrDonors)", () => {
     expect(editedLacI).toBe(expected);
   });
 
-  it("designs 33 bp HiBiT tag knock-in insertion in Richardson asymmetric ssODN (36/91) and dsDNA (300/300) formats", () => {
+  it("designs 33 bp HiBiT tag knock-in insertion in Richardson asymmetric ssODN (91/36) and dsDNA (300/300) formats", () => {
     // 33 bp HiBiT tag (VSGWRLFKKIS) inserted immediately before eGFP stop codon (bp 5847)
     const hibitDna = "GTGAGCGGCTGGCGGCTGTTCAAGAAGATTAGC";
     expect(hibitDna).toHaveLength(33);
@@ -200,19 +200,23 @@ describe("CRISPR HDR Donor Template Designer (designHdrDonors)", () => {
     expect(ssRes.newSequence).toBe(hibitDna);
     expect(ssRes.designs.length).toBeGreaterThan(0);
 
+    expect(new Set(ssRes.designs.map((d) => d.guide.strand))).toEqual(new Set([1, -1]));
     for (const d of ssRes.designs) {
       expect(d.donorFormat).toBe("ssODN");
-      // Richardson 2016 non-target strand: same strand as SpCas9 spacer
-      expect(d.donorStrand).toBe(d.guide.strand === 1 ? "sense" : "antisense");
-      // Richardson 2016 geometry: 36 nt PAM-distal (5' left arm) / 91 nt PAM-proximal (3' right arm)
-      expect(d.leftArmLength).toBe(36);
-      expect(d.rightArmLength).toBe(91);
+      // Complementing the Cas9 non-target strand places the PAM-proximal arm first.
+      expect(d.donorStrand).toBe(d.guide.strand === 1 ? "antisense" : "sense");
+      expect(d.leftArmLength).toBe(91);
+      expect(d.rightArmLength).toBe(36);
       expect(d.insertedOrEditedCore).toBe(
         d.donorStrand === "sense" ? hibitDna : reverseComplement(hibitDna, false),
       );
       expect(d.donorSequence).toBe(
         d.leftArmSequence + d.insertedOrEditedCore + d.rightArmSequence,
       );
+      const forward = d.guide.strand === 1
+        ? d.editedConstructSequence.slice(insertPos - 36, insertPos + 33 + 91)
+        : d.editedConstructSequence.slice(insertPos - 91, insertPos + 33 + 36);
+      expect(d.donorSequence).toBe(d.guide.strand === 1 ? reverseComplement(forward, false) : forward);
       expect(d.donorLength).toBe(36 + 33 + 91);
       expect(d.editedConstructSequence.length).toBe(
         PET28A_EGFP_CONSTRUCT.sequence.length + 33,
@@ -528,7 +532,7 @@ describe("CRISPR HDR Donor Template Designer (designHdrDonors)", () => {
     ).toBe(true);
   });
 
-  it("supports Cas12a (5'-PAM TTTV) with opposite non-target strand and cas12a_default cloning oligos", () => {
+  it("supports Cas12a (5'-PAM TTTV) with opposite donor strand and cas12a_default cloning oligos", () => {
     // Construct a sequence with both +1 (TTTC) and -1 (GAAA = RC of TTTC) Cas12a PAMs flanking bp 180
     const pad = "CGATCGATCGTAGCTAGCATCGATCGTAGCTAGCATCGATCGTAGCTAGCATCGATCGTAGC"; // 62 bp
     const prefix = (pad + pad + pad).slice(0, 155);
@@ -561,7 +565,7 @@ describe("CRISPR HDR Donor Template Designer (designHdrDonors)", () => {
 
     for (const d of res.designs) {
       expect(iupacMatches("TTTV", d.guide.pam)).toBe(true);
-      // 5'-PAM Cas12a non-target strand is opposite to spacer strand
+      // 5'-PAM Cas12a donor strand is opposite to spacer strand
       expect(d.donorStrand).toBe(d.guide.strand === 1 ? "antisense" : "sense");
       expect(d.leftArmLength).toBe(36);
       expect(d.rightArmLength).toBe(91);
@@ -572,65 +576,209 @@ describe("CRISPR HDR Donor Template Designer (designHdrDonors)", () => {
     }
   });
 
-  it("warns and sets region='none' when overlapping dual-frame CDS blocks all silent PAM/seed substitutions", () => {
-    // Construct a short locus where a +1 SpCas9 guide has PAM=TGG (Trp, invariant!) and seed=ATG ATG ATG (Met, invariant!)
-    // so neither PAM nor proximal seed has any synonymous substitution in frame 0.
-    const prefix = "GCTAGCTAGCGCTAGCTAGCGCTAGCTAGCGCTAGCTAGCGCTAGCTAGCGCTAGCTAGC"; // 60 bp
-    // Frame-0 CDS starting at 60:
-    // 12 bases before spacer, then 20 bp spacer ending with "ATGATGATG" (3 Met = invariant!), then "TGG" (Trp = invariant!)
-    // Spacer = "GACTACGTAGCT" (12 bp) + "ATGATGAT" (wait: let's align codons cleanly!)
-    // Codon-aligned: [60..72]=4 codons, [72..92]: let's start spacer at 71 so [72..90]=6 codons, [90..93]=TGG (PAM at 91..94 -> wait!)
-    // Easier: put PAM TGG at [90..93) (codon = TGG = Trp, single codon!).
-    // Then spacer is [70..90) (20 bp): last 9 bp [81..90) are 3 codons = ATG ATG ATG (Met, single codon each!).
-    //Wait: seed is positions 1..8 from PAM = [82..90), all inside ATG ATG ATG (positions 81..90)!
-    // Every base of [81..90) is ATG (Met, invariant!) and [90..93) is TGG (Trp, invariant!).
-    const cdsStart = 60;
-    const beforeSpacer = "GCTGCTGCCG"; // 10 bp -> [60..70)
-    // Wait: [60..72) is 12 bp = 4 codons. Spacer starts at 70:
-    // pos 70,71 = "GC" (completes codon 4: G,C + ?). Let's make [60..81) = 21 bp (7 codons)!
-    // 21 bp: 10 bp before spacer ("GCTGCTGCCG") + 11 bp inside spacer ("CTGCTGCTGCG") = 21 bp (multiple of 3!).
-    // Then [81..90) = "ATGATGATG" (9 bp = 3 Met codons, inside spacer [70..90)!).
-    // Wait: 11 + 9 = 20 bp spacer! Spacer = "CTGCTGCTGCGATGATGATG" (20 bp, GC=55%, no TTTT!).
-    // And PAM [90..93) = "TGG" (1 Trp codon!).
-    // Let's check positions [82..90) = seed 1..8:
-    // 89=G(ATG), 88=T(ATG), 87=A(ATG), 86=G(ATG), 85=T(ATG), 84=A(ATG), 83=G(ATG), 82=T(ATG) -> ALL 8 bases are in ATG codons (Met has ONLY 1 codon)!
-    // And PAM [90..93) = TGG (Trp has ONLY 1 codon)!
-    // Edit at pos 72 (far enough inside spacer, outside seed 1..8, 15 bp from cut at 87):
-    const cdsBody = "GCTGCTGCCG" + "CTGCTGCTGCGATGATGATG" + "TGG" + "GCTGCTGCTGCTGCTGCTGCTGCTGCTGCTGCTGCTGCTGCTTAG";
-    const suffix = "CGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGATCGAT";
-    const fullSeq = prefix + cdsBody + suffix;
+  // A single SpCas9 site at [70,90) with an invariant Trp PAM in frame 0.
+  const locus = "ACGT".repeat(15) + "GCT".repeat(10) + "TGG" + "GCT".repeat(25);
+  function cds(start: number, codonStart = 1): Construct["features"][number] {
+    return {
+      id: `cds-${start}`,
+      name: `CDS${start}`,
+      type: "CDS",
+      segments: [{ start, end: 150 }],
+      strand: 1,
+      color: "#22C55E",
+      translationTable: 1,
+      qualifiers: { codon_start: [String(codonStart)] },
+    };
+  }
 
-    const invariantConstruct = makeTestConstruct(fullSeq, {
-      features: [
-        {
-          id: "inv-cds",
-          name: "InvariantCDS",
-          type: "CDS",
-          segments: [{ start: cdsStart, end: cdsStart + cdsBody.length }],
-          strand: 1,
-          color: "#22C55E",
-          translationTable: 1,
-        },
-      ],
+  it("requires the same blocking mutation to be silent in both overlapping reading frames", () => {
+    const frames = [cds(60), cds(61)];
+    const design = (features: Construct["features"]) =>
+      designHdrDonors(makeTestConstruct(locus, { features }), {
+        editMode: "substitution", editPosition: 72, newSequence: "A",
+        designGenotypingPrimers: false,
+      }).designs.find((d) => d.guide.start === 70 && d.guide.strand === 1)!;
+
+    // Each frame permits a synonymous substitution on its own.
+    for (const frame of frames) {
+      expect(design([frame]).blockingMutation?.region).toMatch(/^(pam|seed)$/);
+    }
+    const both = design(frames);
+    expect(both.blockingMutation?.region).toBe("none");
+    expect(both.blockingMutation?.isSilent).toBe(false);
+    expect(both.warnings.some((w) => /No silent PAM/i.test(w))).toBe(true);
+  });
+
+  it.each([2, 3])("uses codon_start=%i for residue coordinates and silent blocking", (start) => {
+    const feature = cds(61 - start, start);
+    const construct = makeTestConstruct(locus, { features: [feature] });
+    const res = designHdrDonors(construct, {
+      editMode: "substitution", aaMutation: "A5T", designGenotypingPrimers: false,
     });
+    expect(res.editPosition).toBe(72);
+    expect(res.refSequence).toBe("G");
+    expect(res.newSequence).toBe("A");
+    const d = res.designs.find((d) => d.guide.start === 70)!;
+    expect(d.blockingMutation?.region).toBe("seed");
+    expect(d.blockingMutation?.proteinIdentityVerified).toBe(true);
+    const edited = { ...construct, sequence: d.editedConstructSequence };
+    const frame = start === 2 ? 1 : 2;
+    expect(translateFeature(edited, feature, { frame })).toBe("AAAATAAAAAW" + "A".repeat(19));
+  });
 
-    const res = designHdrDonors(invariantConstruct, {
-      editMode: "substitution",
-      editPosition: 72,
-      refLength: 1,
-      newSequence: "A", // G->A inside codon 5, outside seed 1..8 and PAM
-      casEnzyme: "SpCas9",
-      maxCutDistance: 20,
-      maxDesigns: 20,
+  it("does not verify an out-of-frame silent change to a phased Trp PAM", () => {
+    const feature = cds(59, 2);
+    const d = designHdrDonors(makeTestConstruct(locus, { features: [feature] }), {
+      editMode: "substitution", editPosition: 72, newSequence: "A",
+      designGenotypingPrimers: false,
+    }).designs[0];
+    expect(d.blockingMutation?.region).toBe("seed");
+    expect(d.editedConstructSequence.slice(90, 93)).toBe("TGG");
+    expect(d.blockingMutation?.codonChange).toMatch(/^GCT->GC[ACG]/);
+  });
+
+  it("rejects M1L when the selected leucine codon still initiates as M, and rejects V1H aliasing", () => {
+    for (const [aaMutation, message] of [["M1L", /start codon/i], ["V1H", /residue mismatch/i]] as const) {
+      const result = designHdrDonors(PET28A_EGFP_CONSTRUCT, {
+        editMode: "substitution", targetFeatureName: "eGFP", aaMutation,
+      });
+      expect(result.designs).toHaveLength(0);
+      expect(result.warnings[0]).toMatch(message);
+    }
+  });
+
+  it("does not convert an internal CTG to M at the first complete partial-CDS codon", () => {
+    const construct = makeTestConstruct(locus.slice(0, 60) + "CTG" + locus.slice(63), {
+      features: [cds(59, 2)],
     });
+    const result = designHdrDonors(construct, {
+      editMode: "substitution", aaMutation: "L1M", designGenotypingPrimers: false,
+    });
+    expect(result.editPosition).toBe(60);
+    expect(result.newSequence).toBe("A");
+    expect(result.designs.length).toBeGreaterThan(0);
+  });
 
-    const invGuide = res.designs.find(
-      (d) => d.guide.start === 70 && d.guide.strand === 1,
-    );
-    expect(invGuide).toBeDefined();
-    expect(invGuide!.blockingMutation?.region).toBe("none");
-    expect(invGuide!.blockingMutation?.isSilent).toBe(false);
-    expect(invGuide!.warnings.some((w) => /No silent PAM/i.test(w))).toBe(true);
+  it.each([0, 35])("replaces a complete circle from bp %i without retaining the original sequence", (editPosition) => {
+    const construct = makeTestConstruct(locus, { topology: "circular" });
+    const options = { editPosition, refLength: locus.length, designGenotypingPrimers: false };
+    const res = designHdrDonors(construct, {
+      ...options, editMode: "substitution", newSequence: "ATGC",
+    });
+    expect(res.designs.length).toBeGreaterThan(0);
+    for (const d of res.designs) {
+      expect(d.editedConstructSequence).toBe("ATGC");
+      expect(d.leftArmLength + d.rightArmLength).toBe(0);
+      expect(d.warnings.join(" ")).toMatch(/homology arm/i);
+    }
+    const deletion = designHdrDonors(construct, { ...options, editMode: "deletion" });
+    expect(deletion.designs).toHaveLength(0);
+    expect(deletion.warnings[0]).toMatch(/no sequence/i);
+  });
+
+  it.each(["insertion", "substitution"] as const)("rejects a non-ACGT %s without shortening it", (editMode) => {
+    for (const newSequence of ["ANG", "AU", "A G", "A-G"]) {
+      const result = designHdrDonors(makeTestConstruct(locus), {
+        editMode, editPosition: 80, newSequence,
+      });
+      expect(result.designs).toHaveLength(0);
+      expect(result.warnings[0]).toMatch(/newSequence.*A\/C\/G\/T/);
+    }
+  });
+
+  it("warns about the missing arm at a linear boundary", () => {
+    const res = designHdrDonors(makeTestConstruct(locus.slice(70)), {
+      editMode: "insertion", editPosition: 0, newSequence: "AC", donorStrand: "sense",
+    });
+    const d = res.designs[0];
+    expect(d.leftArmLength).toBe(0);
+    expect(d.rightArmLength).toBe(91);
+    expect(d.warnings.join(" ")).toMatch(/homology arm.*0 nt.*15 nt/i);
+  });
+
+  it.each([1, -1])("checks the actual PAM after inserting GG inside AGG on strand %i", (strand) => {
+    const fwd = locus.slice(0, 90) + "AGG" + locus.slice(93);
+    const seq = strand === 1 ? fwd : reverseComplement(fwd, false);
+    const result = designHdrDonors(makeTestConstruct(seq), {
+      editMode: "insertion", editPosition: strand === 1 ? 91 : seq.length - 91,
+      newSequence: strand === 1 ? "GG" : "CC", designGenotypingPrimers: false,
+    });
+    const d = result.designs.find((d) => d.guide.strand === strand && d.guide.pam === "AGG")!;
+    const edited = strand === 1 ? d.editedConstructSequence : reverseComplement(d.editedConstructSequence, false);
+    // Both required Gs are in the payload. Only a seed block can be claimed.
+    expect(edited.slice(90, 95)).toBe("AGGGG");
+    expect(d.blockingMutation?.region).toBe("seed");
+    expect(edited.slice(84, 90)).not.toBe(fwd.slice(84, 90));
+  });
+
+  it("reports a PAM block only when the retained G is actually changed after insertion", () => {
+    const d = designHdrDonors(makeTestConstruct(locus), {
+      editMode: "insertion", editPosition: 91, newSequence: "G", designGenotypingPrimers: false,
+    }).designs[0];
+    expect(d.blockingMutation?.region).toBe("pam");
+    expect(d.editedConstructSequence[91]).toBe("G");
+    expect(iupacMatches("NGG", d.editedConstructSequence.slice(90, 93))).toBe(false);
+  });
+
+  it("recognizes a genuine seed change next to a coding Trp PAM", () => {
+    const d = designHdrDonors(makeTestConstruct(locus, { features: [cds(90)] }), {
+      editMode: "insertion", editPosition: 87, newSequence: "A", designGenotypingPrimers: false,
+    }).designs[0];
+    expect(d.blockingMutation?.region).toBe("edit_disrupts_seed");
+    expect(d.editedConstructSequence).toBe(locus.slice(0, 87) + "A" + locus.slice(87));
+  });
+
+  it.each(["insertion", "deletion"] as const)("compares actual proximal bases after a homopolymer %s", (editMode) => {
+    const seq = locus.slice(0, 82) + "AAAAAAAA" + locus.slice(90);
+    const construct = makeTestConstruct(seq, { features: [cds(90)] });
+    const res = designHdrDonors(construct, {
+      editMode, editPosition: editMode === "insertion" ? 87 : 89,
+      ...(editMode === "insertion" ? { newSequence: "A" } : { refLength: 1 }),
+      designGenotypingPrimers: false,
+    });
+    const d = res.designs.find((d) => d.guide.start === 70)!;
+    expect(d.blockingMutation?.region).toBe("seed");
+    const junction = editMode === "insertion" ? 91 : 89;
+    expect(d.editedConstructSequence.slice(junction - 6, junction)).not.toBe("AAAAAA");
+    expect(d.editedConstructSequence.slice(junction, junction + 3)).toBe("TGG");
+  });
+
+  it.each([false, true])("drops a short-template pair covering a blocker (mirrored=%s)", (mirror) => {
+    const fwd = "ACGTACGTCCA" + "GACTACGTAGCTACGATCGA" + "ACGT".repeat(12);
+    const construct = makeTestConstruct(mirror ? reverseComplement(fwd, false) : fwd);
+    const options = { editMode: "insertion", editPosition: 39, newSequence: "A" } as const;
+    const unblocked = designHdrDonors(construct, { ...options, preventRecutting: false }).designs[0];
+    expect(unblocked.genotypingPrimers).toBeDefined();
+    const d = designHdrDonors(construct, options).designs[0];
+    expect(d.blockingMutation?.region).toBe("pam");
+    const pos = d.blockingMutation!.position;
+    expect(mirror ? fwd.length - 1 - pos : pos).toBeLessThan(18);
+    expect(d.genotypingPrimers).toBeUndefined();
+    expect(d.warnings.join(" ")).toMatch(/genotyping/i);
+  });
+
+  it("reports an EcoRI loss and gain at distinct positions but ignores downstream indel shifts", () => {
+    const seq = locus.slice(0, 70) + "GAATTCATGAATTC" + locus.slice(84);
+    const construct = makeTestConstruct(seq);
+    const options = { preventRecutting: false, designGenotypingPrimers: false, editPosition: 70 };
+    const moved = designHdrDonors(construct, {
+      ...options, editMode: "substitution", refLength: 8, newSequence: "ATGAATTC",
+    }).designs[0];
+    expect(moved.rflpChanges.filter((c) => c.site === "GAATTC")).toEqual([
+      expect.objectContaining({ change: "gained", position: 72 }),
+      expect.objectContaining({ change: "lost", position: 70 }),
+    ]);
+    const shifted = designHdrDonors(construct, {
+      ...options, editMode: "insertion", newSequence: "AC",
+    }).designs[0];
+    expect(shifted.rflpChanges.filter((c) => c.site === "GAATTC")).toEqual([]);
+
+    const deleted = designHdrDonors(construct, {
+      ...options, editMode: "deletion", refLength: 8,
+    }).designs[0];
+    expect(deleted.rflpChanges.filter((c) => c.site === "GAATTC")).toEqual([
+      expect.objectContaining({ change: "lost", position: 70 }),
+    ]);
   });
 
   it("gracefully handles non-DNA, too-short, and invalid inputs with clear warnings", () => {

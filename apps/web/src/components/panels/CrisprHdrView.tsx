@@ -17,7 +17,10 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  deleteRange,
   designHdrDonors,
+  insertSequence,
+  replaceRange,
   type CloningHistoryNode,
   type Construct,
   type Feature,
@@ -56,6 +59,7 @@ export interface CrisprHdrViewProps {
   selection: { start: number; end: number; wrapsOrigin?: boolean } | null;
   theme: "dark" | "light";
   prefill?: CrisprHdrPrefill | null;
+  onConsumePrefill?: () => void;
   onSelectRange: (start: number, end: number) => void;
   onAddPrimer: (primer: Primer) => void;
   onCreateConstruct?: (construct: Construct) => void;
@@ -211,37 +215,14 @@ function clampCoord(pos: number, seqLen: number, circular: boolean): number {
   return Math.max(0, Math.min(seqLen, pos));
 }
 
-function shiftFeaturesForHdrEdit(
-  features: Feature[],
-  editPos: number,
-  refLen: number,
-  newLen: number,
-  newSeqLen: number
-): Feature[] {
-  const delta = newLen - refLen;
-  if (delta === 0) {
-    return features.map((f) => ({
-      ...f,
-      segments: f.segments.map((s) => ({ ...s })),
-    }));
-  }
-  const editEnd = editPos + refLen;
-  const shiftPoint = (pt: number, isEnd: boolean): number => {
-    if (pt <= editPos) return Math.max(0, Math.min(newSeqLen, pt));
-    if (pt >= editEnd) return Math.max(0, Math.min(newSeqLen, pt + delta));
-    return Math.max(
-      0,
-      Math.min(newSeqLen, isEnd ? editPos + newLen : editPos)
-    );
-  };
-
-  return features.map((f) => ({
-    ...f,
-    segments: f.segments.map((seg) => ({
-      start: shiftPoint(seg.start, false),
-      end: shiftPoint(seg.end, true),
-    })),
-  }));
+function isSelectableCodingFeature(f: Feature): boolean {
+  return (
+    f.segments.length > 0 &&
+    (f.type === "CDS" ||
+      f.type === "reporter" ||
+      f.type === "resistance" ||
+      (f.type === "gene" && f.translationTable !== undefined))
+  );
 }
 
 function formatCodonChange(raw?: string): string {
@@ -358,16 +339,16 @@ function pickEgfpFeature(cdsFeatures: Feature[]): Feature | undefined {
   );
 }
 
-function pickPrimaryCdsName(cdsFeatures: Feature[]): string {
+function pickPrimaryCdsName(cdsFeatures: Feature[], seqLen: number): string {
   if (cdsFeatures.length === 0) return "";
   const gfp = pickEgfpFeature(cdsFeatures);
   if (gfp) return gfp.name;
   const reporter = cdsFeatures.find((f) => f.type === "reporter");
   if (reporter) return reporter.name;
   let best = cdsFeatures[0];
-  let bestLen = best.segments.reduce((sum, s) => sum + Math.abs(s.end - s.start), 0);
+  let bestLen = getFeatureSpan(best, seqLen).length;
   for (let i = 1; i < cdsFeatures.length; i++) {
-    const len = cdsFeatures[i].segments.reduce((sum, s) => sum + Math.abs(s.end - s.start), 0);
+    const len = getFeatureSpan(cdsFeatures[i], seqLen).length;
     if (len > bestLen) {
       best = cdsFeatures[i];
       bestLen = len;
@@ -381,6 +362,7 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
   selection,
   theme,
   prefill,
+  onConsumePrefill,
   onSelectRange,
   onAddPrimer,
   onCreateConstruct,
@@ -391,12 +373,7 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
   const isCircular = construct.topology === "circular";
 
   const cdsFeatures = useMemo(
-    () =>
-      construct.features.filter(
-        (f) =>
-          (f.type === "CDS" || f.type === "reporter" || f.type === "gene") &&
-          f.segments.length > 0
-      ),
+    () => construct.features.filter(isSelectableCodingFeature),
     [construct.features]
   );
 
@@ -408,7 +385,7 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
     cdsFeatures.length > 0 ? "aa" : "dna"
   );
   const [targetFeatureName, setTargetFeatureName] = useState<string>(
-    () => pickPrimaryCdsName(cdsFeatures)
+    () => pickPrimaryCdsName(cdsFeatures, seqLen)
   );
   const [aaMutation, setAaMutation] = useState<string>("");
 
@@ -463,6 +440,12 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
   const [copiedOligoId, setCopiedOligoId] = useState<string | null>(null);
   const [copiedPcrId, setCopiedPcrId] = useState<string | null>(null);
 
+  // Prevent mount-time selection sync from overwriting an incoming prefill
+  const skipNextSelectionSyncRef = useRef(false);
+  const selectionEffectMountedRef = useRef(false);
+  const onConsumePrefillRef = useRef(onConsumePrefill);
+  onConsumePrefillRef.current = onConsumePrefill;
+
   useEffect(() => {
     if (!prefill) return;
     setEditMode(prefill.editMode);
@@ -474,12 +457,22 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
       setAaMutation(prefill.aaMutation);
     } else if (prefill.editPosition !== undefined) {
       setSubMode("dna");
-      setDnaEditPos1(Math.max(1, Math.min(Math.max(1, seqLen), prefill.editPosition + 1)));
+      setDnaEditPos1(
+        Math.max(1, Math.min(Math.max(1, seqLen), prefill.editPosition + 1))
+      );
       setDnaRefLen(1);
       if (prefill.newSequence) {
         setDnaNewSeq(prefill.newSequence.toUpperCase());
       }
+    } else if (prefill.targetFeatureName) {
+      setSubMode("aa");
+      setTargetFeatureName(prefill.targetFeatureName);
+      setAaMutation("");
     }
+    if (!selectionEffectMountedRef.current) {
+      skipNextSelectionSyncRef.current = true;
+    }
+    onConsumePrefillRef.current?.();
   }, [prefill, seqLen]);
   const [addedDesignId, setAddedDesignId] = useState<{
     id: string;
@@ -498,12 +491,8 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
   useEffect(() => {
     if (prevConstructIdRef.current === construct.id) return;
     prevConstructIdRef.current = construct.id;
-    const nextCds = construct.features.filter(
-      (f) =>
-        (f.type === "CDS" || f.type === "reporter" || f.type === "gene") &&
-        f.segments.length > 0
-    );
-    const primaryName = pickPrimaryCdsName(nextCds);
+    const nextCds = construct.features.filter(isSelectableCodingFeature);
+    const primaryName = pickPrimaryCdsName(nextCds, construct.sequence.length);
     setTargetFeatureName(primaryName);
     setSubMode(primaryName ? "aa" : "dna");
     setAaMutation("");
@@ -529,30 +518,39 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
       targetFeatureName &&
       !cdsFeatures.some((f) => f.name === targetFeatureName)
     ) {
-      setTargetFeatureName(pickPrimaryCdsName(cdsFeatures));
+      setTargetFeatureName(pickPrimaryCdsName(cdsFeatures, seqLen));
     } else if (!targetFeatureName && cdsFeatures.length > 0) {
-      setTargetFeatureName(pickPrimaryCdsName(cdsFeatures));
+      setTargetFeatureName(pickPrimaryCdsName(cdsFeatures, seqLen));
     }
-  }, [cdsFeatures, targetFeatureName]);
+  }, [cdsFeatures, targetFeatureName, seqLen]);
 
   // Auto-populate DNA / Delete / Insertion coordinates from external map selection
   useEffect(() => {
-    if (!selection) return;
+    selectionEffectMountedRef.current = true;
+    const cleanup = () => {
+      selectionEffectMountedRef.current = false;
+    };
+    if (skipNextSelectionSyncRef.current) {
+      skipNextSelectionSyncRef.current = false;
+      return cleanup;
+    }
+    if (!selection) return cleanup;
     if (
       lastSelfSelectionRef.current &&
       lastSelfSelectionRef.current.start === selection.start &&
       lastSelfSelectionRef.current.end === selection.end
     ) {
       lastSelfSelectionRef.current = null;
-      return;
+      return cleanup;
     }
     const selLen = computeSelectionLength(selection, seqLen, construct.topology);
-    if (selLen <= 0) return;
+    if (selLen <= 0) return cleanup;
     setDeleteStart1(selection.start + 1);
     setDeleteLen(selLen);
     setDnaEditPos1(selection.start + 1);
     setDnaRefLen(selLen);
     setInsertPos1(selection.start + 1);
+    return cleanup;
   }, [
     selection?.start,
     selection?.end,
@@ -855,16 +853,36 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
     let addedCount = 0;
 
     // 1. Donor oligo / template
-    const donorStart = clampCoord(
-      res.editPosition - design.leftArmLength,
-      seqLen,
-      isCircular
-    );
-    const donorEnd = clampCoord(
-      res.editPosition + res.refSequence.length + design.rightArmLength,
-      seqLen,
-      isCircular
-    );
+    // design.leftArmLength / rightArmLength are in donor 5'->3' orientation;
+    // swap them for antisense donors to obtain genomic left/right arm lengths.
+    const genomicLeftArm =
+      design.donorStrand === "antisense"
+        ? design.rightArmLength
+        : design.leftArmLength;
+    const genomicRightArm =
+      design.donorStrand === "antisense"
+        ? design.leftArmLength
+        : design.rightArmLength;
+    const donorSpan =
+      genomicLeftArm + res.refSequence.length + genomicRightArm;
+    let donorStart: number;
+    let donorEnd: number;
+    if (donorSpan >= seqLen) {
+      donorStart = 0;
+      donorEnd = seqLen;
+    } else {
+      donorStart = clampCoord(
+        res.editPosition - genomicLeftArm,
+        seqLen,
+        isCircular
+      );
+      const rawDonorEnd =
+        res.editPosition + res.refSequence.length + genomicRightArm;
+      donorEnd =
+        isCircular && rawDonorEnd === seqLen
+          ? seqLen
+          : clampCoord(rawDonorEnd, seqLen, isCircular);
+    }
     const donorPrimer: Primer = {
       id: `hdr-donor-${design.id}-${now}`,
       name: `${prefix}_${design.donorFormat}_${design.donorLength}${design.donorFormat === "ssODN" ? "nt" : "bp"}`,
@@ -911,6 +929,9 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
         end: guide.end,
         strand: guide.strand === 1 ? -1 : 1,
         tailLength: revParts.prefix.length,
+        ...(revParts.suffix.length > 0
+          ? { threePrimeTailLength: revParts.suffix.length }
+          : {}),
         gcPercent: guide.gcPercent,
         color: "#0D9488",
         notes: `${guide.casEnzyme} HDR guide bottom oligo (${guide.cloningOligos.vector}; PAM ${guide.pam}; cut-to-edit ${design.cutToEditDistance} bp)`,
@@ -1010,24 +1031,44 @@ export const CrisprHdrView: React.FC<CrisprHdrViewProps> = ({
       },
     };
 
-    const editedFeatures = shiftFeaturesForHdrEdit(
-      construct.features,
-      res.editPosition,
-      res.refSequence.length,
-      res.newSequence.length,
-      newSeq.length
-    );
+    const refLen = res.refSequence.length;
+    const editStart = res.editPosition;
+    let shiftedConstruct: Construct;
+    if (res.editMode === "insertion" || refLen === 0) {
+      const pos =
+        isCircular && seqLen > 0
+          ? editStart === seqLen
+            ? seqLen
+            : ((editStart % seqLen) + seqLen) % seqLen
+          : Math.max(0, Math.min(seqLen, editStart));
+      shiftedConstruct = insertSequence(construct, pos, res.newSequence);
+    } else {
+      const wrapsOrigin = isCircular && seqLen > 0 && editStart + refLen > seqLen;
+      const rawEnd = wrapsOrigin
+        ? (((editStart + refLen) % seqLen) + seqLen) % seqLen
+        : editStart + refLen;
+      if (res.editMode === "deletion" || res.newSequence.length === 0) {
+        shiftedConstruct = wrapsOrigin
+          ? replaceRange(construct, editStart, rawEnd, "")
+          : deleteRange(construct, editStart, rawEnd);
+      } else {
+        shiftedConstruct = replaceRange(
+          construct,
+          editStart,
+          rawEnd,
+          res.newSequence
+        );
+      }
+    }
 
     const editedConstruct: Construct = {
-      ...construct,
+      ...shiftedConstruct,
       id: `construct-hdr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: editedName,
       description: `HDR-edited derivative of ${construct.name}: ${res.editSummary} (${design.guide.casEnzyme}, ${design.donorFormat}).`,
       sequence: newSeq,
-      features: editedFeatures,
-      primers: construct.primers.map((pr) => ({ ...pr })),
       alignments: [],
-      crisprGuides: [design.guide],
+      crisprGuides: [],
       history: [...construct.history, historyNode],
       metadata: {
         ...construct.metadata,

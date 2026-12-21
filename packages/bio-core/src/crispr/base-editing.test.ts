@@ -191,6 +191,19 @@ describe("editor windows, ranking and local specificity", () => {
     expect(r.candidates[0].guide.notes).toMatch(/3 local off-target/);
   });
 
+  it.each([
+    ["SaABE8e", "A", "G", true],
+    ["SaBE4", "C", "T", false],
+  ] as const)("audits position 12 in the %s window", (editorPreset, base, altBase, inCoreWindow) => {
+    const spacer = "TTTTT" + base + "TTTTT" + base + "T" + base + "TTTTTTT";
+    const [candidate] = designBaseEditing(linear(spacer + "TTGAAT"), {
+      mode: "dna_substitution", editPosition: 5, altBase, editorPreset,
+    }).candidates;
+    expect(candidate.bystanders.map((b) => [b.spacerPosition, b.inCoreWindow])).toEqual(
+      editorPreset === "SaABE8e" ? [[12, inCoreWindow], [14, false]] : [[12, inCoreWindow]],
+    );
+  });
+
   it("uses the SaCas9 spacer length, PAM and default vector", () => {
     const template = linear(cRich.slice(0, 20) + "A" + "TTGAAT");
     const [c] = designBaseEditing(template, { ...editC, editorPreset: "SaBE4" }).candidates;
@@ -201,6 +214,77 @@ describe("editor windows, ranking and local specificity", () => {
 });
 
 describe("iSTOP and CDS coordinate mapping", () => {
+  const startSite = "TTT" + "ATG" + "A" + "T".repeat(13) + "TGG";
+  const startFeature = { ...cds, translationTable: 11, segments: [{ start: 3, end: 21 }] };
+  const nearbyEdit = { mode: "dna_substitution", editPosition: 6, altBase: "G", editorPreset: "ABE8e" } as const;
+
+  it("treats the first complete ATG after codon_start=2 as an internal codon", () => {
+    const phased = {
+      ...startFeature, segments: [{ start: 2, end: 21 }], qualifiers: { codon_start: ["2"] },
+    };
+    const template = linear(startSite, [phased]);
+    const [candidate] = designBaseEditing(template, nearbyEdit).candidates;
+    expect(candidate.bystanders).toMatchObject([{ impact: "missense", aaChange: "M1V" }]);
+    expect(candidate.cleanEdit).toBe(false);
+    expect(designBaseEditing(template, {
+      mode: "aa_mutation", aaMutation: "M1V", editorPreset: "ABE8e",
+    }).candidates[0]).toMatchObject({ targetConstructPosition: 3, targetAaChange: "M1V" });
+  });
+
+  it.each([11, 2])("recognizes ATG and GTG initiation under table %i", (translationTable) => {
+    const template = linear(startSite, [{ ...startFeature, translationTable }]);
+    const result = designBaseEditing(template, {
+      mode: "aa_mutation", aaMutation: "M1V", editorPreset: "ABE8e",
+    });
+    expect(result.feasible).toBe(false);
+    expect(result.infeasibilityReason).toMatch(/ATG->GTG.*initiator/);
+    const [candidate] = designBaseEditing(template, nearbyEdit).candidates;
+    expect(candidate.bystanders).toMatchObject([{ impact: "silent", aaChange: "M1M" }]);
+    expect(designBaseEditing(template, { ...nearbyEdit, editPosition: 3 }).candidates[0].targetAaChange).toBe("M1M");
+  });
+
+  it("uses table 2 initiation for both ATC and ATT", () => {
+    const sequence = "TTT" + "ATC" + "C" + "T".repeat(13) + "TGG";
+    const template = linear(sequence, [{ ...startFeature, translationTable: 2 }]);
+    const [candidate] = designBaseEditing(template, { ...editC, editPosition: 6 }).candidates;
+    expect(candidate.bystanders).toMatchObject([{ impact: "silent", aaChange: "M1M" }]);
+  });
+
+  it("retains a more severe overlapping effect when initiation is preserved", () => {
+    const outer = { ...cds, id: "outer", name: "outer" };
+    const [candidate] = designBaseEditing(linear(startSite, [startFeature, outer]), nearbyEdit).candidates;
+    expect(candidate.bystanders).toMatchObject([{ featureName: "outer", impact: "missense", aaChange: "M2V" }]);
+  });
+
+  it.each(["GGG", "GGA"])("finds a table 2 stop from %s on the opposite strand", (codon) => {
+    const sequence = "CCA" + "T".repeat(14) + codon + "TTT";
+    const feature = { ...cds, segments: [{ start: 14, end: 23 }] };
+    const options = { mode: "knockout_stop", editorPreset: "BE4max" } as const;
+    const [candidate] = designBaseEditing(linear(sequence, [{ ...feature, translationTable: 2 }]), options).candidates;
+    expect(candidate).toMatchObject({ targetAaChange: "G2*", targetConstructPosition: 17, guide: { strand: -1 } });
+    expect(candidate.editedConstructSequence.slice(17, 20)).toBe("A" + codon.slice(1));
+    expect(designBaseEditing(linear(sequence, [feature]), options).feasible).toBe(false);
+  });
+
+  it("awards the stop bonus using the unrounded CDS position at both boundaries", () => {
+    function stopAt(residue: number, total: number) {
+      const sequence = "AAA".repeat(residue - 1) + "CAA" + "AAA".repeat(4) + "AATGGA"
+        + "AAA".repeat(total - residue - 6);
+      const feature = { ...cds, segments: [{ start: 0, end: sequence.length }] };
+      return designBaseEditing(linear(sequence, [feature]), {
+        mode: "knockout_stop", editorPreset: "BE4max",
+      }).candidates[0];
+    }
+    for (const [inside, outside, displayed] of [
+      [stopAt(6, 120), stopAt(6, 121), 5],
+      [stopAt(65, 100), stopAt(67, 103), 65],
+    ] as const) {
+      expect(inside.cdsPercentPosition).toBe(displayed);
+      expect(outside.cdsPercentPosition).toBe(displayed);
+      expect(inside.compositeScore - outside.compositeScore).toBeCloseTo(5);
+    }
+  });
+
   it("ranks and caps eGFP stops, reports CDS position and warns past 70%", () => {
     const options = { mode: "knockout_stop", targetFeatureName: "eGFP" } as const;
     const r = designBaseEditing(egfp, options);

@@ -83,20 +83,36 @@ test.describe("Primer Hybridization Parameters, Inline Editing, Sequence Renderi
     const box = await seqCanvas.boundingBox();
     expect(box).not.toBeNull();
 
+    const humanDblClick = async (x: number, y: number) => {
+      await page.mouse.move(x, y);
+      await page.mouse.down({ clickCount: 1 });
+      await page.mouse.up({ clickCount: 1 });
+      await page.waitForTimeout(150);
+      await page.mouse.down({ clickCount: 2 });
+      await page.mouse.up({ clickCount: 2 });
+    };
+
     await page.getByRole("tab", { name: /Features/i }).click();
     await expect(page.getByRole("tab", { name: /Features/i })).toHaveAttribute(
       "aria-selected",
       "true",
     );
-    await page.mouse.dblclick(box!.x + 150, box!.y + 558);
+    // Human-paced 150ms double-click on `eGFP_EcoRI_F` primer track
+    await humanDblClick(box!.x + 150, box!.y + 572);
     await expect(page.getByRole("tab", { name: /Primers/i })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     await expect(page.getByRole("button", { name: "Save Changes" })).toBeVisible();
 
-    // 6. Now double-click the `6xHis-eGFP` feature bar in row 1 (y + 92) -> switches to Features tab & opens Edit Feature form!
-    await page.mouse.dblclick(box!.x + 150, box!.y + 92);
+    // Cancel edit and double-click the SAME primer a second time (verifies monotonic inspectorFocus seq!)
+    await page.getByRole("button", { name: "Cancel editing eGFP_EcoRI_F" }).click();
+    await expect(page.getByRole("button", { name: "Save Changes" })).toBeHidden();
+    await humanDblClick(box!.x + 150, box!.y + 572);
+    await expect(page.getByRole("button", { name: "Save Changes" })).toBeVisible();
+
+    // 6. Now human-paced 150ms double-click on the `6xHis-eGFP` feature bar in row 1 (y + 92) -> switches to Features tab & opens Edit Feature form!
+    await humanDblClick(box!.x + 150, box!.y + 92);
     await expect(page.getByRole("tab", { name: /Features/i })).toHaveAttribute(
       "aria-selected",
       "true",

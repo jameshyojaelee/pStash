@@ -54,6 +54,7 @@ export interface CrisprBaseEditViewProps {
 }
 
 type BaseEditCloningVector =
+  | "auto"
   | "pX330_BbsI"
   | "lentiCRISPRv2_BsmBI"
   | "pX601_BsaI"
@@ -83,6 +84,7 @@ const CLONING_VECTOR_OPTIONS: ReadonlyArray<{
   id: BaseEditCloningVector;
   label: string;
 }> = [
+  { id: "auto", label: "Auto (Vector by Cas)" },
   { id: "pX330_BbsI", label: "pX330 (BbsI)" },
   { id: "lentiCRISPRv2_BsmBI", label: "lentiCRISPRv2 (BsmBI)" },
   { id: "pX601_BsaI", label: "pX601 (SaCas9 BsaI)" },
@@ -235,8 +237,11 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
   const cdsFeatures = useMemo<Feature[]>(() => {
     return construct.features.filter(
       (f) =>
-        (f.type === "CDS" || f.type === "reporter" || f.type === "gene") &&
-        f.segments.length > 0
+        f.segments.length > 0 &&
+        (f.type === "CDS" ||
+          f.type === "reporter" ||
+          f.type === "resistance" ||
+          (f.type === "gene" && f.translationTable !== undefined))
     );
   }, [construct.features]);
 
@@ -270,7 +275,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
   const [cleanOnly, setCleanOnly] = useState<boolean>(false);
   const [includePamRelaxed, setIncludePamRelaxed] = useState<boolean>(true);
   const [cloningVector, setCloningVector] =
-    useState<BaseEditCloningVector>("pX330_BbsI");
+    useState<BaseEditCloningVector>("auto");
 
   // UI feedback states
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -360,11 +365,13 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
     [refBaseAtPos, altBase]
   );
 
+  const normalizedAaMutation = aaMutation.trim().replace(/^p\./i, "");
+
   // Ready state check before running engine
   const canDesign = useMemo(() => {
     if (!isDnaConstruct(construct) || seqLen < 20) return false;
     if (mode === "aa_mutation") {
-      return Boolean(targetFeatureName && aaMutation.trim().length > 0);
+      return Boolean(targetFeatureName && normalizedAaMutation.length > 0);
     }
     if (mode === "knockout_stop") {
       return Boolean(targetFeatureName);
@@ -375,7 +382,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
     seqLen,
     mode,
     targetFeatureName,
-    aaMutation,
+    normalizedAaMutation,
     altBase,
     refBaseAtPos,
   ]);
@@ -391,11 +398,11 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
           mode === "aa_mutation" || mode === "knockout_stop"
             ? targetFeatureName
             : undefined,
-        aaMutation: mode === "aa_mutation" ? aaMutation.trim() : undefined,
+        aaMutation: mode === "aa_mutation" ? normalizedAaMutation : undefined,
         editPosition: mode === "dna_substitution" ? editPosition0 : undefined,
         altBase: mode === "dna_substitution" ? altBase : undefined,
         cleanOnly,
-        cloningVector,
+        cloningVector: cloningVector === "auto" ? undefined : cloningVector,
         maxDesigns: 15,
       });
     } catch (err) {
@@ -404,7 +411,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
         mode,
         requestedEditSummary:
           mode === "aa_mutation"
-            ? `${targetFeatureName} ${aaMutation.trim()}`
+            ? `${targetFeatureName} ${normalizedAaMutation}`
             : mode === "knockout_stop"
               ? `${targetFeatureName} iSTOP`
               : `bp ${parsedBp1} ${refBaseAtPos}→${altBase}`,
@@ -425,7 +432,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
     editorPreset,
     includePamRelaxed,
     targetFeatureName,
-    aaMutation,
+    normalizedAaMutation,
     editPosition0,
     altBase,
     cleanOnly,
@@ -446,9 +453,19 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
 
   const handleSelectEditorPreset = (next: BaseEditorPresetId) => {
     setEditorPreset(next);
-    if (isSaEditorPreset(next) && cloningVector === "pX330_BbsI") {
+    if (
+      isSaEditorPreset(next) &&
+      (cloningVector === "pX330_BbsI" ||
+        cloningVector === "lentiCRISPRv2_BsmBI")
+    ) {
       setCloningVector("pX601_BsaI");
-    } else if (!isSaEditorPreset(next) && cloningVector === "pX601_BsaI") {
+    } else if (next === "auto" && cloningVector === "pX601_BsaI") {
+      setCloningVector("auto");
+    } else if (
+      next !== "auto" &&
+      !isSaEditorPreset(next) &&
+      cloningVector === "pX601_BsaI"
+    ) {
       setCloningVector("pX330_BbsI");
     }
   };
@@ -478,7 +495,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
       onSwitchToHdr({
         editMode: "substitution",
         targetFeatureName: targetFeatureName || undefined,
-        aaMutation: aaMutation.trim() || undefined,
+        aaMutation: normalizedAaMutation || undefined,
       });
     } else if (mode === "dna_substitution") {
       onSwitchToHdr({
@@ -547,6 +564,9 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
         end: guide.end,
         strand: guide.strand === 1 ? -1 : 1,
         tailLength: revParts.prefix.length,
+        ...(revParts.suffix.length > 0
+          ? { threePrimeTailLength: revParts.suffix.length }
+          : {}),
         gcPercent: guide.gcPercent,
         color: candidate.editorClass === "CBE" ? "#0891B2" : "#7C3AED",
         notes: `${candidate.editorName} bottom oligo (${guide.cloningOligos.vector}; ${formatArrow(candidate.targetStrandEdit)}; purity ${Math.round(candidate.purityScore)}/100; RS2 ${guide.onTargetScore.toFixed(1)})`,
@@ -587,6 +607,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
       id: `construct-be-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: `${construct.name}_${safeTag}`,
       sequence: candidate.editedConstructSequence,
+      alignments: [],
       history: [
         ...construct.history,
         {
@@ -883,7 +904,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
                       type="button"
                       onClick={() => handleApplyDemoChip("Y66H")}
                       className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium cursor-pointer transition-colors ${
-                        aaMutation.trim().toUpperCase() === "Y66H" &&
+                        normalizedAaMutation.toUpperCase() === "Y66H" &&
                         targetFeatureName === egfpFeature.name
                           ? p.chipActive
                           : p.chipInactive
@@ -896,7 +917,7 @@ export const CrisprBaseEditView: React.FC<CrisprBaseEditViewProps> = ({
                       type="button"
                       onClick={() => handleApplyDemoChip("Q184*")}
                       className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium cursor-pointer transition-colors ${
-                        aaMutation.trim().toUpperCase() === "Q184*" &&
+                        normalizedAaMutation.toUpperCase() === "Q184*" &&
                         targetFeatureName === egfpFeature.name
                           ? p.chipActive
                           : p.chipInactive

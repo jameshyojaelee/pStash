@@ -229,6 +229,11 @@ interface HoverInfo {
   variant?: AlignmentVariant;
 }
 
+type LastClickTarget =
+  | { kind: "feature"; data: Feature; clientX: number; clientY: number; time: number }
+  | { kind: "primer"; data: Primer; clientX: number; clientY: number; time: number }
+  | { kind: "enzyme"; data: CutSite; clientX: number; clientY: number; time: number };
+
 export interface CdsInterval {
   feature: Feature;
   start: number;
@@ -566,6 +571,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       moved: false,
     });
     const hoverRef = useRef<HoverInfo | null>(null);
+    const lastClickTargetRef = useRef<LastClickTarget | null>(null);
     const scrollbarHoveredRef = useRef<boolean>(false);
     const lastHoverBpRef = useRef<number | null>(null);
     const activeSelectionRef = useRef<SequenceSelection | null>(selection);
@@ -855,16 +861,23 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       for (const pr of construct.primers) {
         const cleanSeq = pr.sequence.trim().toUpperCase();
         const tail = Math.max(0, Math.min(cleanSeq.length, pr.tailLength ?? 0));
+        const threePrimeTail = Math.max(
+          0,
+          Math.min(cleanSeq.length - tail, pr.threePrimeTailLength ?? 0)
+        );
+        const annealEndIdx =
+          threePrimeTail > 0 ? Math.max(tail, cleanSeq.length - threePrimeTail) : cleanSeq.length;
+        const bindingKind: PrimerBindingKind = pr.bindingKind ?? "3prime";
         pushBindingInstance({
           bindingId: pr.id,
           primer: pr,
           strand: pr.strand,
           bindingStart: pr.start,
           bindingEnd: pr.end,
-          rawAnneal5To3: cleanSeq.slice(tail),
+          rawAnneal5To3: cleanSeq.slice(tail, threePrimeTail > 0 ? annealEndIdx : undefined),
           raw5Overhang5To3: cleanSeq.slice(0, tail),
-          raw3Overhang5To3: "",
-          bindingKind: "3prime",
+          raw3Overhang5To3: threePrimeTail > 0 ? cleanSeq.slice(annealEndIdx) : "",
+          bindingKind,
           isSecondarySite: false,
           priority: 1,
           tm: pr.tm,
@@ -1073,7 +1086,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
       const primerY = cursorY + 3;
       const primerLaneCount = precomputedPrimers.laneCount;
-      const primerLaneH = 34;
+      const primerLaneH = 36;
       if (primerLaneCount > 0) {
         cursorY += 3 + primerLaneCount * primerLaneH;
       }
@@ -2277,8 +2290,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
               const x2 = bpToRowX(Math.max(sCol, eCol - 1)) + m.charWidth;
               const laneTop = rowTop + m.primerY + item.lane * m.primerLaneH;
               const labelY = laneTop + 5.5;
-              const baseY = laneTop + 21;
-              const lineY = laneTop + 29;
+              const baseY = laneTop + 23;
+              const lineY = laneTop + 31;
 
               const rawColor = pr.color || t.primerDefault;
               const isSecondary = Boolean(item.isSecondarySite);
@@ -2366,9 +2379,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
                 }
               }
 
-              // 8c. Elevated 3' overhang tail bases for 5'-only secondary binding sites
+              // 8c. Elevated 3' overhang tail bases (5'-only sites or 3'-tailed oligos)
               if (
-                isFivePrimeOnly &&
                 item.threePrimeTailLength > 0 &&
                 item.threePrimeOverhangBases &&
                 item.threePrimeOverhangBases.length > 0
@@ -2792,6 +2804,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       };
       pulseTargetRef.current = null;
       hoverRef.current = null;
+      lastClickTargetRef.current = null;
       scheduleRenderRef.current();
 
       return () => {
@@ -3257,56 +3270,89 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const drag = dragRef.current;
 
         if (drag.mode === "select" && drag.moved) {
+          lastClickTargetRef.current = null;
           emitThrottledSelection(activeSelectionRef.current, true);
         } else if (drag.mode === "select" && !drag.moved) {
-          const enz = hitTestRects(x, y, enzymeHitsRef.current, 1);
-          const feat = hitTestRects(x, y, featureHitsRef.current, 1);
-          const pr = hitTestRects(x, y, primerHitsRef.current, 2);
+          const prevTarget = lastClickTargetRef.current;
+          const nowTs = performance.now();
+          const isSecondClickOfDblClick =
+            prevTarget !== null &&
+            nowTs - prevTarget.time <= 650 &&
+            Math.hypot(e.clientX - prevTarget.clientX, e.clientY - prevTarget.clientY) <= 12;
+          if (!isSecondClickOfDblClick) {
+            const enz = hitTestRects(x, y, enzymeHitsRef.current, 1);
+            const feat = hitTestRects(x, y, featureHitsRef.current, 1);
+            const pr = hitTestRects(x, y, primerHitsRef.current, 2);
 
-          if (enz) {
-            propsRef.current.onCutSiteClick?.(enz.data);
-          } else if (feat) {
-            propsRef.current.onFeatureClick?.(feat.data);
-            const len = propsRef.current.seqLength;
-            if (propsRef.current.construct.topology === "circular") {
-              const span = getFeatureCircularSpan(feat.data, len);
-              if (span.length > 0) {
-                const sel: SequenceSelection = {
-                  start: span.start,
-                  end: span.end,
-                  wrapsOrigin: span.wrapsOrigin,
-                };
-                activeSelectionRef.current = sel;
-                emitThrottledSelection(sel, true);
+            if (enz) {
+              lastClickTargetRef.current = {
+                kind: "enzyme",
+                data: enz.data,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                time: nowTs,
+              };
+              propsRef.current.onCutSiteClick?.(enz.data);
+            } else if (feat) {
+              lastClickTargetRef.current = {
+                kind: "feature",
+                data: feat.data,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                time: nowTs,
+              };
+              propsRef.current.onFeatureClick?.(feat.data);
+              const len = propsRef.current.seqLength;
+              if (propsRef.current.construct.topology === "circular") {
+                const span = getFeatureCircularSpan(feat.data, len);
+                if (span.length > 0) {
+                  const sel: SequenceSelection = {
+                    start: span.start,
+                    end: span.end,
+                    wrapsOrigin: span.wrapsOrigin,
+                  };
+                  activeSelectionRef.current = sel;
+                  emitThrottledSelection(sel, true);
+                }
+              } else {
+                const spans = getLinearFeatureSpans(feat.data, len);
+                if (spans.length > 0) {
+                  const sel: SequenceSelection = {
+                    start: spans[0].start,
+                    end: spans[spans.length - 1].end,
+                    wrapsOrigin: false,
+                  };
+                  activeSelectionRef.current = sel;
+                  emitThrottledSelection(sel, true);
+                }
               }
+            } else if (pr) {
+              lastClickTargetRef.current = {
+                kind: "primer",
+                data: pr.data.primer,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                time: nowTs,
+              };
+              propsRef.current.onPrimerClick?.(pr.data.primer);
             } else {
-              const spans = getLinearFeatureSpans(feat.data, len);
-              if (spans.length > 0) {
-                const sel: SequenceSelection = {
-                  start: spans[0].start,
-                  end: spans[spans.length - 1].end,
-                  wrapsOrigin: false,
-                };
-                activeSelectionRef.current = sel;
-                emitThrottledSelection(sel, true);
+              lastClickTargetRef.current = null;
+              if (activeSelectionRef.current) {
+                activeSelectionRef.current = null;
+                emitThrottledSelection(null, true);
               }
-            }
-          } else if (pr) {
-            propsRef.current.onPrimerClick?.(pr.data.primer);
-          } else {
-            if (activeSelectionRef.current) {
-              activeSelectionRef.current = null;
-              emitThrottledSelection(null, true);
-            }
-            if (propsRef.current.directEditMode) {
-              const caretBp = pointToCaretBp(x, y);
-              selectionAnchorRef.current = caretBp;
-              selectionFocusRef.current = caretBp;
-              caretBlinkVisibleRef.current = true;
-              propsRef.current.onCursorChange?.(caretBp);
+              if (propsRef.current.directEditMode) {
+                const caretBp = pointToCaretBp(x, y);
+                selectionAnchorRef.current = caretBp;
+                selectionFocusRef.current = caretBp;
+                caretBlinkVisibleRef.current = true;
+                propsRef.current.onCursorChange?.(caretBp);
+              }
             }
           }
           canvas.focus({ preventScroll: true });
+        } else {
+          lastClickTargetRef.current = null;
         }
 
         drag.mode = "none";
@@ -3398,6 +3444,28 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     );
 
     const handleDoubleClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
+      const last = lastClickTargetRef.current;
+      lastClickTargetRef.current = null;
+      const now = performance.now();
+      const recentTarget =
+        last &&
+        now - last.time <= 650 &&
+        Math.hypot(e.clientX - last.clientX, e.clientY - last.clientY) <= 12
+          ? last
+          : null;
+
+      if (recentTarget) {
+        e.stopPropagation();
+        if (recentTarget.kind === "enzyme") {
+          propsRef.current.onCutSiteDoubleClick?.(recentTarget.data);
+        } else if (recentTarget.kind === "feature") {
+          propsRef.current.onFeatureDoubleClick?.(recentTarget.data);
+        } else if (recentTarget.kind === "primer") {
+          propsRef.current.onPrimerDoubleClick?.(recentTarget.data);
+        }
+        return;
+      }
+
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();

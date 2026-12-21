@@ -311,6 +311,58 @@ describe("Primer Hybridization Engine — findPrimerBindingSites", () => {
     ).toEqual([]);
   });
 
+  it("spends a single mismatch across the 5' seed and its extension", () => {
+    const seq = deterministicSeq(30, 441);
+    const primer = [...seq].map((base, i) => i === 7 || i === 22 ? mutateBase(base) : base).join("");
+    const sites = findPrimerBindingSites(makeConstruct(seq), primer, {
+      strand: 1, min3PrimeMatch: 31, min5PrimeMatch: 15, minTmC: 0,
+    });
+    expect(sites).toMatchObject([{
+      bindingKind: "5prime_only", start: 0, end: 22, threePrimeTailLength: 8,
+      mismatches: 1, mismatchOffsets: [7], mismatchConstructBps: [7],
+    }]);
+  });
+
+  it("stops before the second separated mismatch even if both are outside the seed", () => {
+    const seq = deterministicSeq(30, 442);
+    const primer = [...seq].map((base, i) => i === 4 || i === 17 ? mutateBase(base) : base).join("");
+    const sites = findPrimerBindingSites(makeConstruct(seq), primer, {
+      strand: 1, show5PrimeBindingSites: false, min3PrimeMatch: 10, minTmC: 0,
+    });
+    expect(sites).toMatchObject([{
+      start: 5, end: 30, tailLength: 5, mismatches: 1, mismatchOffsets: [12], mismatchConstructBps: [17],
+    }]);
+  });
+
+  it("retains an exact suffix when bridging a mismatch drops Tm below the threshold", () => {
+    const suffix = "GCGTCGAGCCGCGTCGAGCC";
+    const primer = "AAAT" + suffix;
+    const template = makeConstruct("AAAC" + suffix);
+    const minTmC = 75;
+    const tm = (s: string) => calculateTm(s, { polymerase: "q5" }).tm;
+    expect(tm(primer) - 85 / primer.length).toBeLessThan(minTmC);
+    expect(tm(suffix)).toBeGreaterThan(minTmC);
+    for (const threshold of [minTmC, 0]) {
+      const sites = findPrimerBindingSites(template, primer, {
+        strand: 1, show5PrimeBindingSites: false, min3PrimeMatch: 15,
+        allowSingleIsolatedMismatch: true, minTmC: threshold,
+      });
+      expect(sites).toMatchObject([{
+        start: 4, end: 24, annealingSequence: suffix, annealingTm: tm(suffix), tailLength: 4, mismatches: 0,
+      }]);
+    }
+  });
+
+  it("retains the qualifying 5' prefix when the mismatch extension falls below minTmC", () => {
+    const prefix = "GCGTCGAGCCGCGTCGAGCC";
+    const sites = findPrimerBindingSites(makeConstruct(prefix + "CAAA"), prefix + "TAAAG", {
+      strand: 1, min3PrimeMatch: 26, min5PrimeMatch: 15, minTmC: 75,
+    });
+    expect(sites).toMatchObject([{
+      bindingKind: "5prime_only", start: 0, end: 20, annealingSequence: prefix, threePrimeTailLength: 5, mismatches: 0,
+    }]);
+  });
+
   it("maps mismatchOffsets and mismatchConstructBps accurately on both +1 and -1 strands across circular origins", () => {
     const seq = PUC19_CONSTRUCT.sequence;
     const len = seq.length;
@@ -332,13 +384,13 @@ describe("Primer Hybridization Engine — findPrimerBindingSites", () => {
     expect(fwdHits).toHaveLength(1);
     expect(fwdHits[0]).toMatchObject({
       strand: 1,
-      start: len - 10,
+      start: len - 5,
       end: 12,
       wrapsOrigin: true,
-      tailLength: 0,
-      mismatches: 2,
-      mismatchOffsets: [4, 15],
-      mismatchConstructBps: [len - 6, 5],
+      tailLength: 5,
+      mismatches: 1,
+      mismatchOffsets: [10],
+      mismatchConstructBps: [5],
       bindingKind: "3prime",
     });
 
@@ -362,12 +414,12 @@ describe("Primer Hybridization Engine — findPrimerBindingSites", () => {
     expect(revHits[0]).toMatchObject({
       strand: -1,
       start: len - 12,
-      end: 10,
+      end: 4,
       wrapsOrigin: true,
-      tailLength: 0,
-      mismatches: 2,
-      mismatchOffsets: [5, 15],
-      mismatchConstructBps: [4, len - 6],
+      tailLength: 6,
+      mismatches: 1,
+      mismatchOffsets: [9],
+      mismatchConstructBps: [len - 6],
       bindingKind: "3prime",
     });
 

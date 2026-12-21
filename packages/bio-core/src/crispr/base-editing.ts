@@ -3,6 +3,7 @@ import {
   classifySingleSubstitution,
   indexCodingFeatures,
   type IndexedCodingFeature,
+  type SingleSubstitutionEffect,
 } from "../alignment/variant-classifier";
 import { gcContent, iupacMatches, reverseComplement } from "../sequence/iupac";
 import { getGeneticCode, translateDna } from "../sequence/translation";
@@ -148,7 +149,7 @@ export const BASE_EDITOR_PRESETS: Record<
     windowStart: 3,
     windowEnd: 9,
     fringeStart: 2,
-    fringeEnd: 10,
+    fringeEnd: 12,
     conversion: "C->T",
     description: "Compact AAV-compatible SaCas9 cytosine base editor (NNGRRT PAM).",
   },
@@ -161,9 +162,9 @@ export const BASE_EDITOR_PRESETS: Record<
     pamSide: "3_prime",
     spacerLength: 21,
     windowStart: 3,
-    windowEnd: 9,
+    windowEnd: 12,
     fringeStart: 2,
-    fringeEnd: 10,
+    fringeEnd: 14,
     conversion: "A->G",
     description: "Compact AAV-compatible SaCas9 adenine base editor (NNGRRT PAM).",
   },
@@ -190,6 +191,53 @@ type Target = (typeof TRANSITIONS)[keyof typeof TRANSITIONS] & {
 
 type Request = { summary: string; targets: Target[] } | { error: string; fallback?: boolean };
 
+// Only the first complete triplet needs local handling. The shared classifier
+// does not know whether a frame offset was removed from the indexed CDS.
+function classifyEdit(
+  construct: Construct,
+  pos: number,
+  alt: string,
+  coding: IndexedCodingFeature[],
+): SingleSubstitutionEffect {
+  if (!coding.some((cf) => (cf.constructToCds.get(pos) ?? 3) < 3)) {
+    return classifySingleSubstitution(construct, pos, alt, coding);
+  }
+
+  // Retain the most severe overlapping effect, breaking ties in index order.
+  const severity = { exact: 0, non_coding: 0, silent: 1, missense: 2, in_frame_indel: 3, nonsense: 4, frameshift: 5 };
+  let best: SingleSubstitutionEffect | undefined;
+  for (const cf of coding) {
+    const offset = cf.constructToCds.get(pos);
+    let effect: SingleSubstitutionEffect;
+    if (offset === undefined || offset >= 3 || cf.cdsSequence.length < 3) {
+      effect = classifySingleSubstitution(construct, pos, alt, [cf]);
+    } else {
+      const ref = cf.cdsSequence.slice(0, 3);
+      const base = cf.feature.strand === -1 ? reverseComplement(alt, false) : alt;
+      const mut = ref.slice(0, offset) + base + ref.slice(offset + 1);
+      const code = getGeneticCode(cf.translationTable);
+      const initiation = getFeatureCodonStartFrame(cf.feature) === 0;
+      const refStart = initiation && code.startCodons.has(ref);
+      const mutStart = initiation && code.startCodons.has(mut);
+      const featureName = cf.feature.name;
+      if (!code.startCodons.has(ref) && !code.startCodons.has(mut)) {
+        effect = classifySingleSubstitution(construct, pos, alt, [cf]);
+      } else if (refStart && !mutStart) {
+        effect = { featureName, impact: "frameshift", aaChange: "M1?" };
+      } else {
+        const refAa = refStart ? "M" : translateDna(ref, { table: cf.translationTable });
+        const mutAa = mutStart ? "M" : translateDna(mut, { table: cf.translationTable });
+        effect = {
+          featureName, aaChange: `${refAa}1${mutAa}`,
+          impact: refAa === mutAa ? "silent" : mutAa === "*" ? "nonsense" : "missense",
+        };
+      }
+    }
+    if (!best || severity[effect.impact] > severity[best.impact]) best = effect;
+  }
+  return best!;
+}
+
 function resolveTargets(
   construct: Construct,
   options: BaseEditingDesignOptions,
@@ -213,7 +261,7 @@ function resolveTargets(
         fallback: true,
       };
     }
-    const { aaChange } = classifySingleSubstitution(construct, pos, altBase, coding);
+    const { aaChange } = classifyEdit(construct, pos, altBase, coding);
     return { summary: `bp ${pos + 1} ${ref}->${altBase}`, targets: [{ ...edit, pos, aaChange }] };
   }
 
@@ -227,9 +275,10 @@ function resolveTargets(
   }
   const cds = byFeature.get(feature)!;
   const code = getGeneticCode(cds.translationTable);
+  const frame = getFeatureCodonStartFrame(feature);
   const protein = translateDna(cds.cdsSequence, {
     table: cds.translationTable,
-    convertStartCodonToM: getFeatureCodonStartFrame(feature) === 0,
+    convertStartCodonToM: frame === 0,
   });
   const knockout = options.mode === "knockout_stop";
   let first = 0;
@@ -263,24 +312,32 @@ function resolveTargets(
   // Each nucleotide has exactly one transition. Test all three neighbors against
   // this CDS's genetic code, including both independent G->A routes out of TGG.
   const targets: Target[] = [];
+  let preservedStart: string | undefined;
   for (let i = first; i < last; i++) {
     const codon = cds.cdsSequence.slice(3 * i, 3 * i + 3);
-    if (knockout && (protein[i] === "*" || !["CAA", "CAG", "CGA", "TGG"].includes(codon))) continue;
+    if (knockout && protein[i] === "*") continue;
     for (let offset = 0; offset < 3; offset++) {
       const codingEdit = transition(codon[offset]);
       if (!codingEdit || (knockout && codingEdit.editorClass !== "CBE")) continue;
       const mutated = codon.slice(0, offset) + codingEdit.alt + codon.slice(offset + 1);
-      if (code.codons[mutated] !== altAa) continue;
+      const isStart = i === 0 && frame === 0 && code.startCodons.has(mutated);
+      if (isStart && code.codons[mutated] === altAa && altAa !== "M") {
+        preservedStart = `${codon}->${mutated}`;
+      }
+      if ((isStart ? "M" : code.codons[mutated]) !== altAa) continue;
       const pos = cds.cdsToConstruct[3 * i + offset];
       // Complementation commutes with transition, so read the forward base directly.
       const edit = transition(sequence[pos])!;
       targets.push({
         ...edit, pos, aaChange: `${protein[i]}${i + 1}${altAa}`,
-        percent: knockout ? Math.round(1000 * (i + 1) / protein.length) / 10 : undefined,
+        percent: knockout ? ((i + 1) / protein.length) * 100 : undefined,
       });
     }
   }
   if (!targets.length) {
+    if (preservedStart) {
+      return { error: `${summary} is unavailable. ${preservedStart} encodes initiator M under translation table ${code.id}.` };
+    }
     const codon = cds.cdsSequence.slice(first * 3, first * 3 + 3);
     return {
       error: knockout
@@ -378,6 +435,10 @@ function cloningOligos(
   };
 }
 
+function displayPercent(percent: number): number {
+  return Math.round(percent * 10) / 10;
+}
+
 function auditWindow(
   construct: Construct,
   coding: IndexedCodingFeature[],
@@ -396,7 +457,7 @@ function auditWindow(
   for (let p = editor.fringeStart; p <= editor.fringeEnd; p++) {
     if (p === position || guide.spacer[p - 1] !== refBase) continue;
     const pos = mod(target.pos + guide.strand * (p - position), construct.sequence.length);
-    const effect = classifySingleSubstitution(construct, pos, target.alt, coding);
+    const effect = classifyEdit(construct, pos, target.alt, coding);
     const inCoreWindow = p >= editor.windowStart && p <= editor.windowEnd;
     let impact: BaseEditBystander["impact"];
     if (effect.impact === "silent" || effect.impact === "non_coding" ||
@@ -423,7 +484,7 @@ function auditWindow(
   }
   if (nonSilentBystanderCount) warnings.push(`${nonSilentBystanderCount} non-silent core bystander(s).`);
   if (target.percent !== undefined && target.percent > 70) {
-    warnings.push(`Late stop at ${target.percent}% of the CDS may retain protein function.`);
+    warnings.push(`Late stop at ${displayPercent(target.percent)}% of the CDS may retain protein function.`);
   }
   if (guide.notes) warnings.push(guide.notes);
   return {
@@ -588,7 +649,8 @@ export function designBaseEditing(
           casEnzyme: editor.casEnzyme, guide, windowStart: editor.windowStart, windowEnd: editor.windowEnd,
           targetSpacerPosition: p, targetConstructPosition: target.pos,
           targetStrandEdit: `${dna.sequence[target.pos]}->${target.alt}`,
-          targetAaChange: target.aaChange, cdsPercentPosition: target.percent,
+          targetAaChange: target.aaChange,
+          cdsPercentPosition: target.percent === undefined ? undefined : displayPercent(target.percent),
           ...audit, compositeScore,
         });
       }

@@ -872,6 +872,55 @@ function writeDocsNow(state: WorkbenchState): { ok: boolean; error: string | nul
   }
 }
 
+let nextInspectorFocusSeq = 0;
+
+function sanitizePrimerHybridization(
+  raw?: Partial<PrimerHybridizationParams> | null,
+): PrimerHybridizationParams {
+  const num = (
+    v: unknown,
+    min: number,
+    max: number,
+    fallback: number,
+    round = false,
+  ): number => {
+    if (typeof v !== "number" || !Number.isFinite(v)) return fallback;
+    const n = round ? Math.round(v) : v;
+    return Math.min(max, Math.max(min, n));
+  };
+  return {
+    min3PrimeMatch: num(
+      raw?.min3PrimeMatch,
+      6,
+      30,
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch,
+      true,
+    ),
+    allowSingleIsolatedMismatch:
+      typeof raw?.allowSingleIsolatedMismatch === "boolean"
+        ? raw.allowSingleIsolatedMismatch
+        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.allowSingleIsolatedMismatch,
+    minTmC: num(
+      raw?.minTmC,
+      0,
+      85,
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC,
+      false,
+    ),
+    show5PrimeBindingSites:
+      typeof raw?.show5PrimeBindingSites === "boolean"
+        ? raw.show5PrimeBindingSites
+        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.show5PrimeBindingSites,
+    min5PrimeMatch: num(
+      raw?.min5PrimeMatch,
+      6,
+      40,
+      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch,
+      true,
+    ),
+  };
+}
+
 function writePrefsNow(state: WorkbenchState): void {
   if (typeof window === "undefined") return;
   try {
@@ -1675,34 +1724,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     persistedPrefs.defaultPolymerase === "q5"
       ? persistedPrefs.defaultPolymerase
       : "q5",
-  primerHybridization: {
-    min3PrimeMatch: clampNumber(
-      persistedPrefs.primerHybridization?.min3PrimeMatch,
-      6,
-      30,
-      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch,
-    ),
-    allowSingleIsolatedMismatch:
-      typeof persistedPrefs.primerHybridization?.allowSingleIsolatedMismatch === "boolean"
-        ? persistedPrefs.primerHybridization.allowSingleIsolatedMismatch
-        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.allowSingleIsolatedMismatch,
-    minTmC: clampNumber(
-      persistedPrefs.primerHybridization?.minTmC,
-      0,
-      85,
-      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC,
-    ),
-    show5PrimeBindingSites:
-      typeof persistedPrefs.primerHybridization?.show5PrimeBindingSites === "boolean"
-        ? persistedPrefs.primerHybridization.show5PrimeBindingSites
-        : DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.show5PrimeBindingSites,
-    min5PrimeMatch: clampNumber(
-      persistedPrefs.primerHybridization?.min5PrimeMatch,
-      6,
-      40,
-      DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch,
-    ),
-  },
+  primerHybridization: sanitizePrimerHybridization(
+    persistedPrefs.primerHybridization,
+  ),
   inspectorFocus: null,
   activeEnzymes: initialActiveEnzymes,
   sequenceTracks: { ...DEFAULT_SEQUENCE_TRACKS },
@@ -2092,29 +2116,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setPrimerHybridization: (next) => {
-    const sanitized: PrimerHybridizationParams = {
-      min3PrimeMatch: clampNumber(
-        Math.round(next.min3PrimeMatch),
-        6,
-        30,
-        DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min3PrimeMatch,
-      ),
-      allowSingleIsolatedMismatch: Boolean(next.allowSingleIsolatedMismatch),
-      minTmC: clampNumber(
-        next.minTmC,
-        0,
-        85,
-        DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.minTmC,
-      ),
-      show5PrimeBindingSites: Boolean(next.show5PrimeBindingSites),
-      min5PrimeMatch: clampNumber(
-        Math.round(next.min5PrimeMatch),
-        6,
-        40,
-        DEFAULT_PRIMER_HYBRIDIZATION_PARAMS.min5PrimeMatch,
-      ),
-    };
-    set({ primerHybridization: sanitized });
+    set({ primerHybridization: sanitizePrimerHybridization(next) });
     writePrefsNow(get());
   },
 
@@ -2125,11 +2127,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         : req.kind === "primer"
           ? "primers"
           : "enzymes";
-    const nextSeq = (get().inspectorFocus?.seq ?? 0) + 1;
+    nextInspectorFocusSeq += 1;
     set({
       rightInspectorOpen: true,
       rightInspectorTab: tab,
-      inspectorFocus: { ...req, seq: nextSeq },
+      inspectorFocus: { ...req, seq: nextInspectorFocusSeq },
     });
     writePrefsNow(get());
   },
@@ -4770,6 +4772,9 @@ if (typeof window !== "undefined") {
               ? prefs.colorBlindSafe
               : prev.colorBlindSafe,
           defaultPolymerase: prefs.defaultPolymerase ?? prev.defaultPolymerase,
+          primerHybridization: prefs.primerHybridization
+            ? sanitizePrimerHybridization(prefs.primerHybridization)
+            : prev.primerHybridization,
           viewMode: prefs.viewMode ?? prev.viewMode,
           mapMode: prefs.mapMode ?? prev.mapMode,
         }));

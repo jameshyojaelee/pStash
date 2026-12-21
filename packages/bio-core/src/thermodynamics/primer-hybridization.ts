@@ -78,82 +78,33 @@ function computeMismatchDetails(
   return { mismatchOffsets, mismatchConstructBps };
 }
 
-function hasConsecutiveMismatches(offsets: readonly number[]): boolean {
-  for (let i = 1; i < offsets.length; i++) {
-    if (offsets[i] === offsets[i - 1] + 1) return true;
-  }
-  return false;
-}
-
-/**
- * Walk along an array of boolean match flags starting from a seed boundary,
- * extending across matches and optionally bridging isolated single-base mismatches
- * only when:
- *   (a) the mismatch is not adjacent to a previous mismatch, AND
- *   (b) it is followed by at least 3 consecutive matching bases.
- *
- * Returns the number of extra bases extended beyond the seed (always ending on a match
- * whenever > 0).
- */
-function extendAcrossMatchFlags(
-  matchFlags: readonly boolean[],
+// Match flags run outward from the seed. Keep the exact endpoint as well as
+// any bridged endpoint, since the mismatch penalty can lower the longer site's Tm.
+function extensionLengths(
+  flags: readonly boolean[],
   seedBoundaryMatched: boolean,
-  allowSingleIsolatedMismatch: boolean,
-): number {
-  if (!seedBoundaryMatched) {
-    // A mismatch right at the seed boundary can only be bridged if isolated and followed
-    // by at least 3 consecutive matching bases (same rule as internal mismatches), so
-    // 1-2 random base matches inside a non-annealing overhang are never swallowed.
-    if (
-      !allowSingleIsolatedMismatch ||
-      matchFlags.length < 3 ||
-      !matchFlags[0] ||
-      !matchFlags[1] ||
-      !matchFlags[2]
-    ) {
-      return 0;
-    }
+  remainingMismatches: number,
+): number[] {
+  const first = flags.indexOf(false);
+  const exact = first < 0 ? flags.length : first;
+  // A mismatched seed boundary must become internal with three flanking matches.
+  if (!seedBoundaryMatched && exact < 3) return [];
+  if (remainingMismatches <= 0 || first < 0 ||
+      !flags[first + 1] || !flags[first + 2] || !flags[first + 3]) {
+    return [exact];
   }
-
-  let prevWasMismatch = !seedBoundaryMatched;
-  let extra = 0;
-
-  for (let k = 0; k < matchFlags.length; k++) {
-    if (matchFlags[k]) {
-      prevWasMismatch = false;
-      extra = k + 1;
-    } else {
-      if (!allowSingleIsolatedMismatch || prevWasMismatch) {
-        break;
-      }
-      // Require at least 3 consecutive matching bases beyond the mismatch
-      // so random base matches inside a non-annealing tail are never swallowed.
-      if (
-        k + 3 >= matchFlags.length ||
-        !matchFlags[k + 1] ||
-        !matchFlags[k + 2] ||
-        !matchFlags[k + 3]
-      ) {
-        break;
-      }
-      prevWasMismatch = true;
-    }
-  }
-
-  return extra;
+  const second = flags.indexOf(false, first + 4);
+  return [exact, second < 0 ? flags.length : second];
 }
 
 function isBetterCandidate(
   candidate: PrimerBindingSite,
   existing: PrimerBindingSite,
 ): boolean {
-  if (candidate.mismatches !== existing.mismatches) {
-    return candidate.mismatches < existing.mismatches;
+  if (candidate.annealingTm !== existing.annealingTm) {
+    return candidate.annealingTm > existing.annealingTm;
   }
-  if (candidate.annealingSequence.length !== existing.annealingSequence.length) {
-    return candidate.annealingSequence.length > existing.annealingSequence.length;
-  }
-  return candidate.annealingTm > existing.annealingTm;
+  return candidate.annealingSequence.length > existing.annealingSequence.length;
 }
 
 /**
@@ -241,6 +192,61 @@ export function findPrimerBindingSites(
     return cachedFullTm;
   };
 
+  const mismatchBudget = allowSingleIsolatedMismatch ? 1 : 0;
+
+  function bestAtSeed(
+    kind: PrimerBindingKind,
+    seedStart: number,
+    seedStrand: 1 | -1,
+    seedLen: number,
+    extensions: readonly number[],
+  ): PrimerBindingSite | undefined {
+    const primary = kind === "3prime";
+    const extendsLeft = primary === (seedStrand === 1);
+    let best: PrimerBindingSite | undefined;
+    for (const extra of extensions) {
+      const annealLen = seedLen + extra;
+      const tail = oligoLen - annealLen;
+      if (!primary && tail === 0) continue;
+      const annealingSequence = primary ? fullSeq.slice(tail) : fullSeq.slice(0, annealLen);
+      const rawStart = extendsLeft ? seedStart - extra : seedStart;
+      const start = isCircular ? mod(rawStart, seqLen) : rawStart;
+      const wrapsOrigin = start + annealLen > seqLen;
+      const end = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
+      const { mismatchOffsets, mismatchConstructBps } = computeMismatchDetails(
+        seq, isCircular, annealingSequence, start, seedStrand,
+      );
+      const mismatches = mismatchOffsets.length;
+      if (mismatches > mismatchBudget || mismatchOffsets.includes(0) ||
+          mismatchOffsets.includes(annealLen - 1)) continue;
+
+      const baseTm = calculateTm(annealingSequence, { polymerase });
+      const mismatchPenaltyC = (mismatches * 85) / Math.max(10, annealLen);
+      const annealingTm = Math.max(0, round2(baseTm.tm - mismatchPenaltyC));
+      if (annealingTm < minTmC) continue;
+
+      const candidate: PrimerBindingSite = {
+        sequence: fullSeq,
+        annealingSequence,
+        strand: seedStrand,
+        start,
+        end,
+        wrapsOrigin,
+        tailLength: primary ? tail : 0,
+        threePrimeTailLength: primary ? 0 : tail,
+        mismatches,
+        mismatchOffsets,
+        mismatchConstructBps,
+        annealingTm,
+        fullTm: tail > 0 ? getFullTm() : baseTm.tm,
+        gcPercent: baseTm.gcPercent,
+        bindingKind: kind,
+      };
+      if (!best || isBetterCandidate(candidate, best)) best = candidate;
+    }
+    return best;
+  }
+
   // --- Pass 1: Primary 3'-end binding sites (`bindingKind: "3prime"`) ---
   const best3PrimeByAnchor = new Map<string, PrimerBindingSite>();
 
@@ -254,7 +260,7 @@ export function findPrimerBindingSites(
       {
         mode: "iupac",
         strand,
-        maxMismatches: allowSingleIsolatedMismatch ? 1 : 0,
+        maxMismatches: mismatchBudget,
         allowOverlaps: true,
         includePalindromicReverse: true,
       },
@@ -297,110 +303,13 @@ export function findPrimerBindingSites(
         prefixFlags.push(iupacMatchesBase(oligoBase, templateStrandBase));
       }
 
-      const extra5Prime = extendAcrossMatchFlags(
-        prefixFlags,
-        seedFirstMatched,
-        allowSingleIsolatedMismatch,
+      const candidate = bestAtSeed(
+        "3prime", m.start, m.strand, seedLen,
+        extensionLengths(prefixFlags, seedFirstMatched, mismatchBudget - seedMm),
       );
-
-      let annealLen = seedLen + extra5Prime;
-
-      // Trim 5'-most base(s) if mismatch so the 5'-most annealed base is always a match
-      if (extra5Prime === 0 && !seedFirstMatched) {
-        let trimIdx = 0;
-        while (
-          trimIdx < seedLen &&
-          !iupacMatchesBase(seedSeq[trimIdx], m.matchedSequence[trimIdx])
-        ) {
-          trimIdx++;
-        }
-        annealLen -= trimIdx;
-      }
-
-      if (annealLen < min3PrimeMatch) {
-        continue;
-      }
-
-      const tailLength = oligoLen - annealLen;
-      const annealingSequence = fullSeq.slice(tailLength);
-      const netExtra5Prime = annealLen - seedLen;
-
-      let start: number;
-      let end: number;
-      let wrapsOrigin: boolean;
-
-      if (m.strand === 1) {
-        const rawStart = m.start - netExtra5Prime;
-        start = isCircular ? mod(rawStart, seqLen) : rawStart;
-        wrapsOrigin = start + annealLen > seqLen;
-        end = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
-      } else {
-        start = m.start;
-        wrapsOrigin = start + annealLen > seqLen;
-        end = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
-      }
-
-      const { mismatchOffsets, mismatchConstructBps } = computeMismatchDetails(
-        seq,
-        isCircular,
-        annealingSequence,
-        start,
-        m.strand,
-      );
-      const mismatches = mismatchOffsets.length;
-
-      if (!allowSingleIsolatedMismatch && mismatches > 0) {
-        continue;
-      }
-      if (mismatches > 0 && hasConsecutiveMismatches(mismatchOffsets)) {
-        continue;
-      }
-      // 3'-terminal and 5'-terminal bases of annealed region must match
-      if (
-        mismatchOffsets.includes(0) ||
-        mismatchOffsets.includes(annealLen - 1)
-      ) {
-        continue;
-      }
-
-      const baseTm = calculateTm(annealingSequence, { polymerase });
-      const fullTm = tailLength > 0 ? getFullTm() : baseTm.tm;
-      const mismatchPenaltyC =
-        mismatches > 0
-          ? (mismatches * 85) / Math.max(10, annealingSequence.length)
-          : 0;
-      const annealingTm = Math.max(0, round2(baseTm.tm - mismatchPenaltyC));
-
-      if (annealingTm < minTmC) {
-        continue;
-      }
-
-      const anchor3Prime =
-        m.strand === 1
-          ? isCircular
-            ? mod(start + annealLen - 1, seqLen)
-            : start + annealLen - 1
-          : start;
-      const anchorKey = `${m.strand}:${anchor3Prime}`;
-
-      const candidate: PrimerBindingSite = {
-        sequence: fullSeq,
-        annealingSequence,
-        strand: m.strand,
-        start,
-        end,
-        wrapsOrigin,
-        tailLength,
-        threePrimeTailLength: 0,
-        mismatches,
-        mismatchOffsets,
-        mismatchConstructBps,
-        annealingTm,
-        fullTm,
-        gcPercent: baseTm.gcPercent,
-        bindingKind: "3prime",
-      };
-
+      if (!candidate) continue;
+      const anchor = m.strand === 1 ? m.start + seedLen - 1 : m.start;
+      const anchorKey = `${m.strand}:${isCircular ? mod(anchor, seqLen) : anchor}`;
       const prev = best3PrimeByAnchor.get(anchorKey);
       if (!prev || isBetterCandidate(candidate, prev)) {
         best3PrimeByAnchor.set(anchorKey, candidate);
@@ -449,7 +358,7 @@ export function findPrimerBindingSites(
       {
         mode: "iupac",
         strand,
-        maxMismatches: allowSingleIsolatedMismatch ? 1 : 0,
+        maxMismatches: mismatchBudget,
         allowOverlaps: true,
         includePalindromicReverse: true,
       },
@@ -492,118 +401,15 @@ export function findPrimerBindingSites(
         suffixFlags.push(iupacMatchesBase(oligoBase, templateStrandBase));
       }
 
-      const extra3Prime = extendAcrossMatchFlags(
-        suffixFlags,
-        seedLastMatched,
-        allowSingleIsolatedMismatch,
+      const anchor = m.strand === 1 ? m.start : m.start + seedLen5 - 1;
+      const fivePrimeKey = `${m.strand}:${isCircular ? mod(anchor, seqLen) : anchor}`;
+      if (threePrime5EndKeys.has(fivePrimeKey)) continue;
+
+      const candidate = bestAtSeed(
+        "5prime_only", m.start, m.strand, seedLen5,
+        extensionLengths(suffixFlags, seedLastMatched, mismatchBudget - seedMm),
       );
-
-      let annealLen = seedLen5 + extra3Prime;
-
-      // Trim trailing mismatch(es) so the 3'-most annealed base is always a match
-      if (extra3Prime === 0 && !seedLastMatched) {
-        let trimIdx = seedLen5 - 1;
-        while (
-          trimIdx >= 0 &&
-          !iupacMatchesBase(seedSeq5[trimIdx], m.matchedSequence[trimIdx])
-        ) {
-          trimIdx--;
-        }
-        annealLen = trimIdx + 1;
-      }
-
-      if (annealLen < min5PrimeMatch) {
-        continue;
-      }
-
-      const threePrimeTailLength = oligoLen - annealLen;
-      // Must NOT reach the 3' end of the primer (strictly secondary non-3'-matched site)
-      if (threePrimeTailLength <= 0) {
-        continue;
-      }
-
-      const netExtra3Prime = annealLen - seedLen5;
-      let start: number;
-      let end: number;
-      let wrapsOrigin: boolean;
-
-      if (m.strand === 1) {
-        start = m.start;
-        wrapsOrigin = start + annealLen > seqLen;
-        end = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
-      } else {
-        const rawStart = m.start - netExtra3Prime;
-        start = isCircular ? mod(rawStart, seqLen) : rawStart;
-        wrapsOrigin = start + annealLen > seqLen;
-        end = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
-      }
-
-      const fivePrimeCoord =
-        m.strand === 1
-          ? start
-          : isCircular
-            ? mod(start + annealLen - 1, seqLen)
-            : start + annealLen - 1;
-      const fivePrimeKey = `${m.strand}:${fivePrimeCoord}`;
-
-      // Skip if overlapping an already-found 3'-anchored binding site on the same strand at the same 5'-end
-      if (threePrime5EndKeys.has(fivePrimeKey)) {
-        continue;
-      }
-
-      const annealingSequence = fullSeq.slice(0, annealLen);
-      const { mismatchOffsets, mismatchConstructBps } = computeMismatchDetails(
-        seq,
-        isCircular,
-        annealingSequence,
-        start,
-        m.strand,
-      );
-      const mismatches = mismatchOffsets.length;
-
-      if (!allowSingleIsolatedMismatch && mismatches > 0) {
-        continue;
-      }
-      if (mismatches > 0 && hasConsecutiveMismatches(mismatchOffsets)) {
-        continue;
-      }
-      if (
-        mismatchOffsets.includes(0) ||
-        mismatchOffsets.includes(annealLen - 1)
-      ) {
-        continue;
-      }
-
-      const baseTm = calculateTm(annealingSequence, { polymerase });
-      const fullTm = getFullTm();
-      const mismatchPenaltyC =
-        mismatches > 0
-          ? (mismatches * 85) / Math.max(10, annealingSequence.length)
-          : 0;
-      const annealingTm = Math.max(0, round2(baseTm.tm - mismatchPenaltyC));
-
-      if (annealingTm < minTmC) {
-        continue;
-      }
-
-      const candidate: PrimerBindingSite = {
-        sequence: fullSeq,
-        annealingSequence,
-        strand: m.strand,
-        start,
-        end,
-        wrapsOrigin,
-        tailLength: 0,
-        threePrimeTailLength,
-        mismatches,
-        mismatchOffsets,
-        mismatchConstructBps,
-        annealingTm,
-        fullTm,
-        gcPercent: baseTm.gcPercent,
-        bindingKind: "5prime_only",
-      };
-
+      if (!candidate) continue;
       const prev = best5PrimeByAnchor.get(fivePrimeKey);
       if (!prev || isBetterCandidate(candidate, prev)) {
         best5PrimeByAnchor.set(fivePrimeKey, candidate);
