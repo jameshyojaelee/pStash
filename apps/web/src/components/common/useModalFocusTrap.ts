@@ -36,6 +36,8 @@ export interface UseModalFocusTrapOptions {
   initialFocusRef?: RefObject<HTMLElement | null>;
   /** Whether Escape closes the modal (defaults to true). */
   closeOnEscape?: boolean;
+  /** A nested dialog temporarily owns focus. Keep the outer dialog's return target. */
+  paused?: boolean;
 }
 
 /**
@@ -53,6 +55,8 @@ export function useModalFocusTrap(
   options: UseModalFocusTrapOptions = {},
 ): void {
   const { initialFocusRef, closeOnEscape = true } = options;
+  const pausedRef = useRef(options.paused);
+  pausedRef.current = options.paused;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -66,7 +70,7 @@ export function useModalFocusTrap(
     // without stealing focus if the user already focused a control inside the dialog.
     const focusTimer = window.setTimeout(() => {
       const container = containerRef.current;
-      if (!container) return;
+      if (!container || pausedRef.current) return;
       const active = document.activeElement;
       if (active && container.contains(active) && active !== container) {
         return;
@@ -82,7 +86,7 @@ export function useModalFocusTrap(
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const container = containerRef.current;
-      if (!container) return;
+      if (!container || pausedRef.current) return;
 
       if (closeOnEscape && e.key === "Escape") {
         e.preventDefault();

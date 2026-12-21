@@ -71,3 +71,22 @@ test("dialog boundaries skip unavailable controls and leave interior Tab navigat
   await page.keyboard.press("Tab");
   await expect(first).toBeFocused();
 });
+
+test("cancelling a nested confirmation restores its trigger, then the settings opener", async ({ page }) => {
+  const opener = page.getByRole("button", { name: "Options" });
+  await opener.press("Enter");
+  const reset = page.getByRole("button", { name: "Reset", exact: true });
+  await reset.press("Enter");
+  const child = page.getByRole("dialog", { name: "Reset options?" });
+  await expect(child).toBeVisible();
+  await child.getByRole("button", { name: "Cancel" }).press("Enter");
+  await expect(child).toBeHidden();
+  await expect(reset).toBeFocused();
+  await reset.press("Enter");
+  await expect(child).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(child).toBeHidden();
+  await expect(reset).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(opener).toBeFocused();
+});
