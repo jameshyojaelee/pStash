@@ -13,6 +13,8 @@
   <a href="docs/AGENT_INTEGRATION.md"><img src="https://img.shields.io/badge/MCP-54%20Tools-059669?style=flat-square" alt="54-Tool MCP Server" /></a>
 </p>
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/jameshyojaelee-pstash-nwqdk9?v=2f085a6ec629d51b4ce8c044812c7359)](https://m8ven.ai/mcp/jameshyojaelee-pstash-nwqdk9?s=readme)
+
 <br />
 
 <p>
