@@ -1313,6 +1313,8 @@ export interface WorkbenchState {
   quickStartDismissed: boolean;
   shortcutsOpen: boolean;
   scientificValidationOpen: boolean;
+  guideOpen: boolean;
+  guideChapterId: string | null;
   wizardState: WizardState;
 
   // AI-native & Lab Integrations state
@@ -1401,6 +1403,8 @@ export interface WorkbenchState {
   dismissQuickStart: () => void;
   setShortcutsOpen: (open: boolean) => void;
   setScientificValidationOpen: (open: boolean) => void;
+  openGuide: (chapterId?: string | null) => void;
+  closeGuide: () => void;
   openWizard: (tab?: WizardTab, subMode?: WizardSubMode) => void;
   closeWizard: () => void;
   checkForUpdates: (options?: {
@@ -1712,6 +1716,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   quickStartDismissed: initialQuickStartDismissed,
   shortcutsOpen: false,
   scientificValidationOpen: false,
+  guideOpen: false,
+  guideChapterId: null,
   wizardState: { isOpen: false, tab: "golden_gate" },
 
   updateAutoCheck: initialUpdateState.autoCheck,
@@ -2100,6 +2106,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setShortcutsOpen: (shortcutsOpen) => set({ shortcutsOpen }),
   setScientificValidationOpen: (scientificValidationOpen) =>
     set({ scientificValidationOpen }),
+  openGuide: (chapterId) =>
+    set((state) => ({
+      guideOpen: true,
+      guideChapterId:
+        chapterId !== undefined ? chapterId : state.guideChapterId,
+    })),
+  closeGuide: () => set({ guideOpen: false }),
   openWizard: (tab, subMode) =>
     set((state) => ({
       wizardState: {

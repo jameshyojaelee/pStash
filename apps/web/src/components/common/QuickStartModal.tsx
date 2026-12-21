@@ -2,6 +2,7 @@ import React, { useId, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   Command,
   Compass,
@@ -24,6 +25,7 @@ export interface QuickStartModalProps {
   onTryCommandPalette: () => void;
   onTryBioConsole: () => void;
   onOpenScientificValidation?: () => void;
+  onOpenGuide?: () => void;
 }
 
 export const QuickStartModal: React.FC<QuickStartModalProps> = ({
@@ -35,6 +37,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
   onTryCommandPalette,
   onTryBioConsole,
   onOpenScientificValidation,
+  onOpenGuide,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -277,6 +280,23 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
             >
               Skip tour
             </button>
+            {onOpenGuide && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose(true);
+                  onOpenGuide();
+                }}
+                className={`text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  isDark
+                    ? "text-violet-300 hover:text-violet-200"
+                    : "text-violet-700 hover:text-violet-800"
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                Guide Book
+              </button>
+            )}
             {onOpenScientificValidation && (
               <button
                 type="button"

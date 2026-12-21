@@ -53,7 +53,7 @@ jobs:
             throw new Error("CF_WEB_ANALYTICS_TOKEN must be a 16-64 character hex token");
           }
           const beacon = `    <script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "${token}"}'></script>\n  </head>`;
-          for (const file of ["apps/web/dist/index.html", "apps/web/dist/download/index.html"]) {
+          for (const file of ["apps/web/dist/index.html", "apps/web/dist/download/index.html", "apps/web/dist/guide/index.html"]) {
             if (!fs.existsSync(file)) continue;
             const html = fs.readFileSync(file, "utf8");
             if (html.includes("static.cloudflareinsights.com/beacon.min.js")) continue;

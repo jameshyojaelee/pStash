@@ -140,6 +140,7 @@ a {
 }
 
 .theme-btn,
+.guide-link,
 .nav-link {
   display: inline-flex;
   align-items: center;
@@ -156,6 +157,7 @@ a {
 }
 
 .theme-btn:hover,
+.guide-link:hover,
 .nav-link:hover {
   color: var(--ink);
   border-color: var(--soft);

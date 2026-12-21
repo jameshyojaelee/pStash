@@ -151,6 +151,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const setNewConstructOpen = useWorkbenchStore((s) => s.setNewConstructOpen);
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
+  const openGuide = useWorkbenchStore((s) => s.openGuide);
   const openWave1Tools = useWorkbenchStore((s) => s.openWave1Tools);
   const openWave2Studio = useWorkbenchStore((s) => s.openWave2Studio);
   const setCampaignBoardOpen = useWorkbenchStore((s) => s.setCampaignBoardOpen);
@@ -751,6 +752,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
+        id: "action-guide-book",
+        group: "Actions",
+        title: "Open pStash User Guide Book (Offline Handbook)",
+        subtitle: "8-chapter searchable guide: cloning, verification, CRISPR, LIMS, MCP & PDF cheat sheet",
+        icon: <BookOpen className={`w-4 h-4 ${isDark ? "text-violet-400" : "text-violet-700"}`} />,
+        keywords: "guide book handbook manual docs documentation tutorial help pdf cheat sheet",
+        onSelect: () => {
+          setOpen(false);
+          openGuide();
+        },
+      },
+      {
         id: "action-shortcuts",
         group: "Actions",
         title: "Keyboard Shortcuts & Gestures Cheat Sheet",
@@ -970,6 +983,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setNewConstructOpen,
     setShortcutsOpen,
     setQuickStartOpen,
+    openGuide,
     setCampaignBoardOpen,
     setOrderPlannerOpen,
     setCollabModalOpen,

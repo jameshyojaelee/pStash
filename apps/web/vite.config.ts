@@ -11,6 +11,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, "index.html"),
         download: path.resolve(__dirname, "download/index.html"),
+        guide: path.resolve(__dirname, "guide/index.html"),
       },
     },
   },

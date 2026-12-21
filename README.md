@@ -145,6 +145,6 @@ npm run typecheck && npm test
 
 ---
 
-**Docs:** [Changelog](CHANGELOG.md) · [File Formats](docs/FORMAT_SPEC.md) · [AI Agents & MCP](docs/AGENT_INTEGRATION.md) · [Migrating from SnapGene / Benchling](docs/MIGRATION_GUIDE.md) · **License:** [MIT](LICENSE)
+**Docs:** [User Guide Book](https://jameshyojaelee.github.io/pStash/guide/) · [Changelog](CHANGELOG.md) · [File Formats](docs/FORMAT_SPEC.md) · [AI Agents & MCP](docs/AGENT_INTEGRATION.md) · [Migrating from SnapGene / Benchling](docs/MIGRATION_GUIDE.md) · **License:** [MIT](LICENSE)
 
 *All third-party product names, file formats, and trademarks (including SnapGene, Benchling, Geneious, NEB, Thermo Fisher, IDT, and Twist) are the property of their respective owners. pStash is an independent open-source project and is not affiliated with or endorsed by them.*

@@ -127,6 +127,7 @@ export const TitleBar: React.FC = () => {
   const setScientificValidationOpen = useWorkbenchStore(
     (s) => s.setScientificValidationOpen,
   );
+  const openGuide = useWorkbenchStore((s) => s.openGuide);
   const copyToClipboard = useWorkbenchStore((s) => s.copyToClipboard);
   const addToast = useWorkbenchStore((s) => s.addToast);
   const openWizard = useWorkbenchStore((s) => s.openWizard);
@@ -1195,6 +1196,33 @@ export const TitleBar: React.FC = () => {
                   : "bg-white border-slate-200 text-slate-900"
               }`}
             >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setHelpMenuOpen(false);
+                  openGuide();
+                }}
+                className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                  isDark
+                    ? "text-slate-200 hover:bg-indigo-500/20"
+                    : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <BookOpen className="w-3.5 h-3.5 text-violet-400" />
+                  <span>User Guide Book</span>
+                </span>
+                <span
+                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                    isDark
+                      ? "bg-violet-500/20 text-violet-300"
+                      : "bg-violet-100 text-violet-700"
+                  }`}
+                >
+                  8 ch
+                </span>
+              </button>
               <button
                 type="button"
                 role="menuitem"

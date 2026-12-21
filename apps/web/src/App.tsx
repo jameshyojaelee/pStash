@@ -30,6 +30,7 @@ import {
 } from "./components/ai";
 import { SplitNotebookView } from "./components/eln";
 import { ReadOnlyEmbedViewer } from "./components/embed";
+import { GuideBookModal } from "./guide/GuideBookModal";
 import { isStrictOffline, syncOfflinePreference, useStrictOffline } from "./lib/offline";
 import { buildUiContextSnapshot } from "./lib/ai-client";
 import { applyPStashDeepLink } from "./lib/deep-link-nav";
@@ -117,6 +118,11 @@ export function App() {
   const setScientificValidationOpen = useWorkbenchStore(
     (s) => s.setScientificValidationOpen,
   );
+  const guideOpen = useWorkbenchStore((s) => s.guideOpen);
+  const guideChapterId = useWorkbenchStore((s) => s.guideChapterId);
+  const openGuide = useWorkbenchStore((s) => s.openGuide);
+  const closeGuide = useWorkbenchStore((s) => s.closeGuide);
+  const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
   const limsOpen = useWorkbenchStore((s) => s.limsOpen);
   const limsSelectedEntityId = useWorkbenchStore((s) => s.limsSelectedEntityId);
   const persistenceStatus = useWorkbenchStore((s) => s.persistenceStatus);
@@ -554,6 +560,7 @@ export function App() {
         store.quickStartOpen ||
         store.shortcutsOpen ||
         store.scientificValidationOpen ||
+        store.guideOpen ||
         store.limsOpen ||
         Boolean(store.activeProposalId) ||
         store.wave1ToolsOpen ||
@@ -838,6 +845,7 @@ export function App() {
         store.quickStartOpen ||
         store.shortcutsOpen ||
         store.scientificValidationOpen ||
+        store.guideOpen ||
         store.limsOpen ||
         Boolean(store.activeProposalId) ||
         store.wave1ToolsOpen ||
@@ -1596,6 +1604,18 @@ export function App() {
           dismissQuickStart();
           setScientificValidationOpen(true);
         }}
+        onOpenGuide={() => {
+          dismissQuickStart();
+          openGuide("quickstart");
+        }}
+      />
+
+      <GuideBookModal
+        isOpen={guideOpen}
+        theme={theme}
+        initialChapterId={guideChapterId}
+        onToggleTheme={toggleTheme}
+        onClose={closeGuide}
       />
 
       <ScientificValidationModal
