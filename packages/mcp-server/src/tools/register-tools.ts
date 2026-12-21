@@ -1,5 +1,5 @@
 /**
- * Registration of all 54 typed, Zod-validated pStash MCP tools.
+ * Registration of all 56 typed, Zod-validated pStash MCP tools.
  *
  * Every tool wraps deterministic `@pstash/bio-core` algorithms, reads/writes
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
@@ -51,7 +51,9 @@ import {
   createBaseConstruct,
   createBioProposal,
   deleteRange,
+  designBaseEditing,
   designCrisprGuides,
+  designHdrDonors,
   designMutagenesis,
   designPcrPrimers,
   designPrimeEditing,
@@ -196,6 +198,8 @@ export const ALL_TOOL_NAMES = [
   "notion_sync_database",
   "order_export_vendor_sheet",
   "order_plan_experiment",
+  "crispr_design_hdr",
+  "crispr_design_base_editing",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -212,6 +216,19 @@ const CasEnzymeEnum = z.enum([
   "RfxCas13d",
   "LwaCas13a",
   "PspCas13b",
+]);
+const HdrCasEnzymeEnum = z.enum(["SpCas9", "SaCas9", "Cas12a", "SpRY", "xCas9"]);
+const BaseEditorPresetEnum = z.enum([
+  "auto",
+  "BE4max",
+  "YE1-BE4max",
+  "ABE8e",
+  "CBE-SpG",
+  "ABE-SpG",
+  "CBE-SpRY",
+  "ABE8e-SpRY",
+  "SaBE4",
+  "SaABE8e",
 ]);
 
 const KNOWN_DNA_LADDER_IDS = [
@@ -4104,6 +4121,147 @@ export function registerAllTools(
         });
       } catch (err) {
         if (err instanceof VendorOrderError) return errResult(new Error(`${err.message}${err.issues.length ? `: ${err.issues.join("; ")}` : ""}`));
+        return errResult(err);
+      }
+    },
+  );
+
+  // 55. crispr_design_hdr
+  server.registerTool(
+    "crispr_design_hdr",
+    {
+      title: "Design CRISPR HDR Donor Templates (ssODN / dsDNA + Silent PAM Blocking)",
+      description:
+        "Design ranked CRISPR HDR repair donors (asymmetric Richardson 36/91 or symmetric ssODN and dsDNA homology arms) with automatic silent PAM/seed blocking mutations, RFLP screening sites, and flanking genotyping PCR primers.",
+      inputSchema: {
+        construct: z.string(),
+        editMode: z.enum(["substitution", "insertion", "deletion"]),
+        editPosition: z.number().int().min(0).optional(),
+        refLength: z.number().int().min(0).optional(),
+        newSequence: z.string().optional(),
+        targetFeatureName: z.string().optional(),
+        aaMutation: z.string().optional(),
+        casEnzyme: HdrCasEnzymeEnum.optional().default("SpCas9"),
+        donorFormat: z.enum(["ssODN", "dsDNA"]).optional().default("ssODN"),
+        armSymmetry: z.enum(["asymmetric", "symmetric"]).optional().default("asymmetric"),
+        donorStrand: z.enum(["auto", "sense", "antisense"]).optional().default("auto"),
+        leftArmLength: z.number().int().min(10).optional(),
+        rightArmLength: z.number().int().min(10).optional(),
+        preventRecutting: z.boolean().optional().default(true),
+        organism: OrganismEnum.optional().default("human"),
+        maxCutDistance: z.number().int().min(0).max(500).optional().default(35),
+        cloningVector: z
+          .enum([
+            "pX330_BbsI",
+            "lentiCRISPRv2_BsmBI",
+            "cas12a_default",
+            "pX601_BsaI",
+            "pY010_BsmBI",
+            "none",
+          ])
+          .optional(),
+        designGenotypingPrimers: z.boolean().optional().default(true),
+        maxDesigns: z.number().int().min(1).max(100).optional().default(8),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "crispr_design_hdr");
+        if (args.editPosition !== undefined) {
+          const maxPos =
+            args.editMode === "insertion"
+              ? construct.sequence.length
+              : construct.sequence.length - 1;
+          if (
+            construct.sequence.length === 0 ||
+            args.editPosition < 0 ||
+            args.editPosition > maxPos
+          ) {
+            throw new Error(
+              `editPosition ${args.editPosition} is out of bounds for construct "${construct.name}" of length ${construct.sequence.length} bp (valid range: 0..${Math.max(0, maxPos)}).`,
+            );
+          }
+        }
+        const result = designHdrDonors(construct, {
+          editMode: args.editMode,
+          editPosition: args.editPosition,
+          refLength: args.refLength,
+          newSequence: args.newSequence,
+          targetFeatureName: args.targetFeatureName,
+          aaMutation: args.aaMutation,
+          casEnzyme: args.casEnzyme,
+          donorFormat: args.donorFormat,
+          armSymmetry: args.armSymmetry,
+          donorStrand: args.donorStrand,
+          leftArmLength: args.leftArmLength,
+          rightArmLength: args.rightArmLength,
+          preventRecutting: args.preventRecutting,
+          organism: args.organism as TargetOrganism,
+          maxCutDistance: args.maxCutDistance,
+          cloningVector: args.cloningVector,
+          designGenotypingPrimers: args.designGenotypingPrimers,
+          maxDesigns: args.maxDesigns,
+        });
+        return okResult({ ok: true, ...result });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 56. crispr_design_base_editing
+  server.registerTool(
+    "crispr_design_base_editing",
+    {
+      title: "Design Mutation-First CRISPR Base Editing (CBE / ABE / iSTOP)",
+      description:
+        "Design ranked CBE (C->T), ABE (A->G), and iSTOP premature stop-codon knockout base editing guides across canonical NGG (BE4max, YE1-BE4max, ABE8e, SaBE4, SaABE8e) and PAM-relaxed (SpG, SpRY) editors with bystander purity scoring.",
+      inputSchema: {
+        construct: z.string(),
+        mode: z.enum(["aa_mutation", "dna_substitution", "knockout_stop"]),
+        editorPreset: BaseEditorPresetEnum.optional().default("auto"),
+        includePamRelaxed: z.boolean().optional().default(true),
+        targetFeatureName: z.string().optional(),
+        aaMutation: z.string().optional(),
+        editPosition: z.number().int().min(0).optional(),
+        altBase: z.enum(["A", "C", "G", "T"]).optional(),
+        cleanOnly: z.boolean().optional().default(false),
+        cloningVector: z
+          .enum(["pX330_BbsI", "lentiCRISPRv2_BsmBI", "pX601_BsaI", "none"])
+          .optional(),
+        maxDesigns: z.number().int().min(1).max(100).optional().default(15),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "crispr_design_base_editing");
+        if (args.editPosition !== undefined) {
+          if (
+            construct.sequence.length === 0 ||
+            args.editPosition < 0 ||
+            args.editPosition >= construct.sequence.length
+          ) {
+            throw new Error(
+              `editPosition ${args.editPosition} is out of bounds for construct "${construct.name}" of length ${construct.sequence.length} bp (valid range: 0..${Math.max(0, construct.sequence.length - 1)}).`,
+            );
+          }
+        }
+        const result = designBaseEditing(construct, {
+          mode: args.mode,
+          editorPreset: args.editorPreset,
+          includePamRelaxed: args.includePamRelaxed,
+          targetFeatureName: args.targetFeatureName,
+          aaMutation: args.aaMutation,
+          editPosition: args.editPosition,
+          altBase: args.altBase,
+          cleanOnly: args.cleanOnly,
+          cloningVector: args.cloningVector,
+          maxDesigns: args.maxDesigns,
+        });
+        return okResult({ ok: true, ...result });
+      } catch (err) {
         return errResult(err);
       }
     },

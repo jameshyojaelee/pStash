@@ -52,6 +52,10 @@ import {
   NonDnaGuard,
   SCIENTIFIC_HELP,
 } from "./MetricHelpPopover";
+import { CrisprHdrView, type CrisprHdrPrefill } from "./CrisprHdrView";
+import { CrisprBaseEditView } from "./CrisprBaseEditView";
+
+type CrisprDesignerTab = "guides" | "hdr" | "base_edit";
 
 const CAS_LIST: CasEnzymeType[] = [
   "SpCas9",
@@ -167,10 +171,14 @@ export const CrisprPanel: React.FC<
   onSelectRange,
   onUpdateConstruct,
   onAddPrimer,
+  onCreateConstruct,
   onLogToTodaysNote,
 }) => {
   const offline = useStrictOffline();
   const p = getPanelPalette(theme);
+
+  const [designerTab, setDesignerTab] = useState<CrisprDesignerTab>("guides");
+  const [hdrPrefill, setHdrPrefill] = useState<CrisprHdrPrefill | null>(null);
 
   const [casEnzyme, setCasEnzyme] = useState<CasEnzymeType>(() =>
     construct.moleculeType === "RNA" ? "RfxCas13d" : "SpCas9"
@@ -815,8 +823,70 @@ export const CrisprPanel: React.FC<
 
   return (
     <div className={`flex h-full flex-col ${p.root}`}>
-      {/* Header & Designer Controls */}
-      <div className={`border-b ${p.border} px-3 py-2.5 space-y-2`}>
+      {/* Mode Switcher: KO / Guides · HDR Donor · Base Edit */}
+      <div
+        role="tablist"
+        aria-label="CRISPR design workflow"
+        className={`grid grid-cols-3 gap-1 border-b ${p.border} px-2.5 py-2 shrink-0`}
+      >
+        {(
+          [
+            { id: "guides", label: "KO / Guides" },
+            { id: "hdr", label: "HDR Donor" },
+            { id: "base_edit", label: "Base Edit" },
+          ] as const
+        ).map((tab) => {
+          const active = designerTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setDesignerTab(tab.id)}
+              className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                active ? p.chipActive : p.chipInactive
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {designerTab === "hdr" ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <CrisprHdrView
+            construct={construct}
+            selection={selection}
+            theme={theme}
+            prefill={hdrPrefill}
+            onSelectRange={onSelectRange}
+            onAddPrimer={onAddPrimer}
+            onCreateConstruct={onCreateConstruct}
+            onLogToTodaysNote={onLogToTodaysNote}
+          />
+        </div>
+      ) : designerTab === "base_edit" ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <CrisprBaseEditView
+            construct={construct}
+            selection={selection}
+            theme={theme}
+            onSelectRange={onSelectRange}
+            onAddPrimer={onAddPrimer}
+            onCreateConstruct={onCreateConstruct}
+            onLogToTodaysNote={onLogToTodaysNote}
+            onSwitchToHdr={(prefill) => {
+              setHdrPrefill({ ...prefill, nonce: Date.now() });
+              setDesignerTab("hdr");
+            }}
+          />
+        </div>
+      ) : (
+        <>
+          {/* Header & Designer Controls */}
+          <div className={`border-b ${p.border} px-3 py-2.5 space-y-2`}>
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <Crosshair
@@ -1864,6 +1934,8 @@ export const CrisprPanel: React.FC<
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 };

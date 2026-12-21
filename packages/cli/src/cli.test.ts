@@ -20,7 +20,7 @@ import {
   writeGenBank,
   writeSnapGene,
 } from "@pstash/bio-core";
-import { runNotionSync } from "./index";
+import { runCli, runNotionSync } from "./index";
 
 const CLI_BIN = path.resolve(__dirname, "../dist/index.js");
 
@@ -1591,5 +1591,233 @@ describe("@pstash/cli E2E", () => {
     expect(() => publishOrderRunDirectory(link, { "a.csv": "1" })).toThrow(/symlink/);
     expect(() => publishOrderRunDirectory(path.join(base, "user-notes.txt"), { "a.csv": "1" })).toThrow(/not a directory/);
     expect(runCliCmd(["order", "plan", spec, "--out", link, "--json"]).status).toBe(1);
+  });
+
+  it("Batch 2: supports stdin (-), order -o short flag, domesticate multi-enzyme JSON, and corrupt .dna diagnostics", () => {
+    // 1. stdin (`-`) via inspect
+    const fastaInput = ">StdinPlasmid\nATGCATGCATGCATGCATGCATGCATGCATGC\n";
+    const stdinRes = spawnSync(process.execPath, [CLI_BIN, "inspect", "-", "--json"], {
+      input: fastaInput,
+      encoding: "utf8",
+      env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" },
+    });
+    expect(stdinRes.status, stdinRes.stderr).toBe(0);
+    const stdinJson = JSON.parse(stdinRes.stdout) as { ok: boolean; name: string; length: number };
+    expect(stdinJson.ok).toBe(true);
+    expect(stdinJson.name).toBe("StdinPlasmid");
+    expect(stdinJson.length).toBe(32);
+
+    // 2. order export `-o` short flag
+    const batchDir = fs.mkdtempSync(path.join(tmpDir, "batch2-"));
+    const primersCsv = path.join(batchDir, "primers.csv");
+    const outCsv = path.join(batchDir, "out_idt.csv");
+    fs.writeFileSync(primersCsv, "Name,Sequence\np1,ATGCATGCATGCATGCATGC\n", "utf8");
+    const orderJson = runCliJson<{ ok: boolean; written: string[] }>([
+      "order",
+      "export",
+      primersCsv,
+      "--format",
+      "idt_bulk_csv",
+      "-o",
+      outCsv,
+      "--json",
+    ]);
+    expect(orderJson.ok).toBe(true);
+    expect(fs.existsSync(outCsv)).toBe(true);
+
+    // 3. domesticate multi-enzyme `--json` reports all enzymes
+    const domJson = runCliJson<{ ok: boolean; enzyme: string; enzymes: string[] }>([
+      "domesticate",
+      insertBsaIPath,
+      "-e",
+      "BsaI,BsmBI",
+      "--json",
+    ]);
+    expect(domJson.ok).toBe(true);
+    expect(domJson.enzymes).toEqual(["BsaI", "BsmBI"]);
+
+    // 4. migrate corrupt .dna surfaces failed >= 1 and diagnostic
+    const corruptSrc = path.join(batchDir, "snapgene-corrupt");
+    fs.mkdirSync(corruptSrc, { recursive: true });
+    fs.writeFileSync(path.join(corruptSrc, "bad.dna"), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+    const migVault = path.join(batchDir, "mig-vault");
+    const migJson = runCliJson<{
+      ok: boolean;
+      counts: { constructs: { imported: number; failed: number } };
+      diagnostics: Array<{ level: string; code: string; file?: string }>;
+    }>(["migrate", "--from", "snapgene", corruptSrc, "--vault", migVault, "--dry-run", "--json"], 1);
+    expect(migJson.ok).toBe(false);
+    expect(migJson.counts.constructs.failed).toBeGreaterThanOrEqual(1);
+    expect(migJson.diagnostics.some((d) => d.level === "error" && d.code === "PARSE_ERROR")).toBe(true);
+  });
+
+  it("Batch 2 P2: inspect fails non-zero on truncated .gb and non-IUPAC .fa; convert preserves RNA moleculeType across FASTA and GFF3", async () => {
+    const p2Dir = fs.mkdtempSync(path.join(tmpDir, "batch2-p2-"));
+    const truncatedGb = path.join(p2Dir, "truncated.gb");
+    const nonIupacFa = path.join(p2Dir, "non_iupac.fa");
+    const rnaGb = path.join(p2Dir, "sars_rna.gb");
+    const rnaFa = path.join(p2Dir, "sars_rna.fasta");
+    const rnaGff = path.join(p2Dir, "sars_rna.gff3");
+
+    fs.writeFileSync(truncatedGb, "LOCUS       BROKEN 50 bp DNA linear SYN 01-JAN-2026\nFEATURES\n", "utf8");
+    fs.writeFileSync(nonIupacFa, ">BadSeq\nACGT12345$$$@@@\n", "utf8");
+    fs.writeFileSync(
+      rnaGb,
+      [
+        "LOCUS       SARS_MINI                24 bp ss-RNA     linear   VRL 01-JAN-2026",
+        "DEFINITION  Synthetic viral RNA using GenBank T alphabet.",
+        "FEATURES             Location/Qualifiers",
+        "     CDS             1..24",
+        '                     /gene="orf1"',
+        "ORIGIN",
+        "        1 atgcatgcat gcatgcatgc atga",
+        "//",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const runInProc = async (args: string[]): Promise<{ exitCode: number; out: string }> => {
+      const chunks: string[] = [];
+      const origStdoutWrite = process.stdout.write.bind(process.stdout);
+      const origLog = console.log;
+      const origErr = console.error;
+      const prevCode = process.exitCode;
+      process.exitCode = 0;
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stdout.write;
+      console.log = (...a: unknown[]) => chunks.push(`${a.map(String).join(" ")}\n`);
+      console.error = (...a: unknown[]) => chunks.push(`${a.map(String).join(" ")}\n`);
+      try {
+        await runCli(["node", "pstash", ...args]);
+        return { exitCode: Number(process.exitCode ?? 0), out: chunks.join("") };
+      } finally {
+        process.stdout.write = origStdoutWrite;
+        console.log = origLog;
+        console.error = origErr;
+        process.exitCode = prevCode;
+      }
+    };
+
+    const truncRes = await runInProc(["inspect", truncatedGb, "--json"]);
+    expect(truncRes.exitCode).toBe(1);
+    expect(JSON.parse(truncRes.out).ok).toBe(false);
+
+    const badFaRes = await runInProc(["inspect", nonIupacFa, "--json"]);
+    expect(badFaRes.exitCode).toBe(1);
+    expect(JSON.parse(badFaRes.out).ok).toBe(false);
+
+    // Convert RNA GenBank -> FASTA & GFF3 and re-inspect: moleculeType stays "RNA"
+    const convFa = await runInProc(["convert", rnaGb, "-o", rnaFa, "--json"]);
+    expect(convFa.exitCode).toBe(0);
+    expect(JSON.parse(convFa.out).moleculeType).toBe("RNA");
+    const inspFa = await runInProc(["inspect", rnaFa, "--json"]);
+    expect(inspFa.exitCode).toBe(0);
+    expect(JSON.parse(inspFa.out).moleculeType).toBe("RNA");
+
+    const convGff = await runInProc(["convert", rnaGb, "-o", rnaGff, "--json"]);
+    expect(convGff.exitCode).toBe(0);
+    const inspGff = await runInProc(["inspect", rnaGff, "--json"]);
+    expect(inspGff.exitCode).toBe(0);
+    expect(JSON.parse(inspGff.out).moleculeType).toBe("RNA");
+  });
+
+  it("runs crispr-hdr and crispr-base-edit in strict --json and human modes", () => {
+    const hdrJson = runCliJson<{
+      ok: boolean;
+      editMode: string;
+      donorFormat: string;
+      designs: Array<{ donorSequence: string; donorLength: number; cutToEditDistance: number }>;
+    }>([
+      "crispr-hdr",
+      egfpPath,
+      "--feature",
+      "eGFP",
+      "--mutation",
+      "Y66H",
+      "--format",
+      "ssODN",
+      "--top",
+      "3",
+      "--json",
+    ]);
+    expect(hdrJson.ok).toBe(true);
+    expect(hdrJson.editMode).toBe("substitution");
+    expect(hdrJson.donorFormat).toBe("ssODN");
+    expect(hdrJson.designs.length).toBeGreaterThan(0);
+    expect(hdrJson.designs[0].donorSequence.length).toBeGreaterThan(80);
+
+    const hdrHuman = runCliCmd([
+      "crispr-hdr",
+      egfpPath,
+      "--feature",
+      "eGFP",
+      "--mutation",
+      "Y66H",
+      "--top",
+      "2",
+    ]);
+    expect(hdrHuman.status, hdrHuman.stderr).toBe(0);
+    expect(hdrHuman.stdout).toContain("CRISPR HDR Donors");
+
+    const baseJson = runCliJson<{
+      ok: boolean;
+      mode: string;
+      feasible: boolean;
+      candidates: Array<{ editorId: string; guide: { spacer: string } }>;
+    }>([
+      "crispr-base-edit",
+      egfpPath,
+      "--mode",
+      "knockout_stop",
+      "--feature",
+      "eGFP",
+      "--top",
+      "5",
+      "--json",
+    ]);
+    expect(baseJson.ok).toBe(true);
+    expect(baseJson.mode).toBe("knockout_stop");
+    expect(baseJson.feasible).toBe(true);
+    expect(baseJson.candidates.length).toBeGreaterThan(0);
+
+    const baseHuman = runCliCmd([
+      "crispr-base-edit",
+      egfpPath,
+      "--mode",
+      "knockout_stop",
+      "--feature",
+      "eGFP",
+      "--top",
+      "3",
+    ]);
+    expect(baseHuman.status, baseHuman.stderr).toBe(0);
+    expect(baseHuman.stdout).toContain("CRISPR Base Editing");
+
+    // Validation errors fail non-zero with strict JSON
+    const badHdrPos = runCliJson<{ ok: boolean; error: string }>(
+      ["crispr-hdr", egfpPath, "--pos", "999999", "--seq", "G", "--json"],
+      1,
+    );
+    expect(badHdrPos.ok).toBe(false);
+    expect(badHdrPos.error).toMatch(/out of bounds/i);
+
+    const badBaseAlt = runCliJson<{ ok: boolean; error: string }>(
+      [
+        "crispr-base-edit",
+        egfpPath,
+        "--mode",
+        "dna_substitution",
+        "--pos",
+        "10",
+        "--alt",
+        "Z",
+        "--json",
+      ],
+      1,
+    );
+    expect(badBaseAlt.ok).toBe(false);
+    expect(badBaseAlt.error).toMatch(/--alt/i);
   });
 });

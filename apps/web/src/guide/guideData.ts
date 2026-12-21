@@ -528,6 +528,20 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
       "spcas9",
       "cas12a",
       "cas13",
+      "hdr",
+      "ssodn",
+      "dsdna",
+      "pam blocking",
+      "rflp",
+      "richardson",
+      "base editing",
+      "istop",
+      "be4max",
+      "ye1-be4max",
+      "abe8e",
+      "spg",
+      "spry",
+      "bystander",
       "prime editing",
       "epegrna",
       "doench",
@@ -573,22 +587,24 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
       },
       {
         id: "crispr-codon-synthesis",
-        title: "CRISPR gRNA Designer, Prime Editing & Codon Optimization",
+        title: "CRISPR gRNAs, HDR Donors, Base Editing & Codon Optimization",
         blocks: [
           {
             type: "paragraph",
-            text: "Open the **CRISPR** tab in the Right Inspector to score guides across DNA nucleases (**SpCas9**, **SaCas9**, **Cas12a**, **SpRY**, **xCas9**) and RNA-targeting Cas13 (**RfxCas13d / CasRx**, **LwaCas13a**, **PspCas13b**), complete with Doench RS2 on-target scores, MIT/CFD specificity, CBE/ABE base-editing windows, and ready-to-order cloning oligos.",
+            text: "Open the **CRISPR** tab in the Right Inspector to score guides across DNA nucleases (**SpCas9**, **SaCas9**, **Cas12a**, **SpRY**, **xCas9**) and RNA-targeting Cas13 (**RfxCas13d / CasRx**, **LwaCas13a**, **PspCas13b**), design **HDR donor templates** (`ssODN` / `dsDNA`), or run **Mutation-First Base Editing & iSTOP Knockout** alongside Doench RS2 on-target scores, MIT/CFD specificity, and ready-to-order cloning oligos.",
           },
           {
             type: "figure",
             src: "crispr-designer.webp",
             alt: "pStash CRISPR gRNA Designer showing SpCas9 guide ranking, Doench RS2 score, MIT/CFD specificity, off-targets, and cloning oligos",
             caption:
-              "CRISPR Designer with Doench RS2 on-target ranking, local/whole-genome off-target screening, base-editing windows, and 1-click cloning oligo generation.",
+              "CRISPR Designer with Doench RS2 on-target ranking, local/whole-genome off-target screening, HDR donors, base-editing purity, and 1-click cloning oligo generation.",
           },
           {
             type: "bullets",
             items: [
+              "**HDR Donor Designer (`pstash crispr-hdr` / `crispr_design_hdr`):** Generates asymmetric Richardson (`36 / 91 nt`) or symmetric `ssODN` donors and `dsDNA` homology arms for substitutions, insertions, deletions, or codon-aware AA mutations (`Y66H`) — complete with automatic **silent PAM/seed blocking** mutations to prevent Cas recutting, **RFLP** diagnostic screening sites, and flanking **genotyping PCR primers**.",
+              "**Mutation-First Base Editing & iSTOP KO (`pstash crispr-base-edit` / `crispr_design_base_editing`):** Ranks CBE (`BE4max`, `YE1-BE4max`), ABE (`ABE8e`), `SaCas9` (`SaBE4`, `SaABE8e`), and PAM-relaxed `SpG`/`SpRY` guides for AA mutations, DNA substitutions, or **iSTOP** premature stop-codon knockouts, displaying a per-position **bystander purity strip** and recommending HDR/Prime Editing whenever a transversion is infeasible.",
               "**Whole-Genome Off-Target Index:** Pair the CRISPR panel with pStash's Rust 2-bit packed 4-mer seed-partition index (`packages/crispr-index` + `packages/genome-api`) for fast local whole-genome off-target screening.",
               "**Codon Optimization (`Codon` tab):** Optimize any CDS for `ecoli`, `human`, `mouse`, `yeast`, `cho`, or `insect` while avoiding forbidden restriction sites (`BsaI`, `BsmBI`, `EcoRI`, etc.) and asserting 100% amino-acid identity.",
               "**Synthesis QC (`Studios → Synthesis QC`):** Screen inserts for repeats, homopolymers, extreme GC windows, and terminal hairpins (`0–100` complexity score) with vendor manufacturability verdicts and automatic sequence fixes.",
@@ -753,12 +769,12 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
   {
     id: "ai-cli-mcp",
     number: "06",
-    title: "AI Agents, CLI & 54-Tool MCP Server",
+    title: "AI Agents, CLI & 56-Tool MCP Server",
     shortTitle: "AI, CLI & MCP",
     subtitle:
-      "Connect Claude Code, Claude Desktop/Cowork, Codex, Antigravity, or ChatGPT Work to pStash's deterministic Bio-Compiler, 54 MCP tools, and live canvas bridge.",
+      "Connect Claude Code, Claude Desktop/Cowork, Codex, Antigravity, or ChatGPT Work to pStash's deterministic Bio-Compiler, 56 MCP tools, and live canvas bridge.",
     readTime: "6 min",
-    badge: "54 MCP tools",
+    badge: "56 MCP tools",
     keywords: [
       "ai",
       "copilot",
@@ -767,6 +783,10 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
       "bio-diff",
       "mcp",
       "cli",
+      "crispr_design_hdr",
+      "crispr_design_base_editing",
+      "crispr-hdr",
+      "crispr-base-edit",
       "claude code",
       "claude desktop",
       "cowork",
@@ -813,7 +833,7 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
             type: "code",
             title: "Build once and wire all local AI agents",
             lang: "bash",
-            code: `# 1. Build & link CLI + 54-tool MCP server from the pStash repo
+            code: `# 1. Build & link CLI + 56-tool MCP server from the pStash repo
 npm install && npm run build:mcp && npm run build:cli
 npm link --workspace=@pstash/mcp-server && npm link --workspace=@pstash/cli
 
@@ -849,8 +869,8 @@ pstash init-agent --dir ~/LabVault`,
         ],
       },
       {
-        id: "live-bridge-and-54-tools",
-        title: "Live Canvas Bridge & 54-Tool MCP Map",
+        id: "live-bridge-and-56-tools",
+        title: "Live Canvas Bridge & 56-Tool MCP Map",
         blocks: [
           {
             type: "paragraph",
@@ -869,9 +889,9 @@ pstash init-agent --dir ~/LabVault`,
                 ],
               },
               {
-                title: "QC, Orders, LIMS & Live UI (28 tools)",
+                title: "QC, Orders, LIMS & Live UI (30 tools)",
                 points: [
-                  "**Verification, CRISPR & Migration (8):** Sanger `.ab1`, Sanger contigs, Nanopore/Plasmidsaurus, Cas9/12a/13 & Prime Editing, codon-opt, semantic diff, vault migrate.",
+                  "**Verification, CRISPR & Migration (10):** Sanger `.ab1`, Sanger contigs, Nanopore/Plasmidsaurus, Cas9/12a/13, HDR Donor Designer (`crispr_design_hdr`), Base Editing & iSTOP (`crispr_design_base_editing`), Prime Editing, codon-opt, semantic diff, vault migrate.",
                   "**Orders & LIMS (6):** IDT/Twist vendor sheets, full experiment order planning, LIMS registry, freezer/plate locate, Echo/Opentrons/ZPL worklists.",
                   "**Live UI, Bio-Compiler, DBs & Assays (14):** active canvas context, focus/callout, Bio-Compiler diagnose/propose, cloning composer, Notion/Google sync, public DB fetch, local BLAST, synthesis screen, RNA MFE, plate assays.",
                 ],
@@ -1103,6 +1123,8 @@ pstash clone goldengate vector.dna insert_dom.pstash.json -e BsaI -o out.dna --p
 pstash clone gibson vector.dna part1.gb part2.gb -o out.pstash.json --json
 pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.dna --json
 pstash crispr pET28a-eGFP.dna --cas SpCas9 --feature eGFP --top 10 --json
+pstash crispr-hdr pET28a-eGFP.dna --feature eGFP --mutation Y66H --format ssODN --json
+pstash crispr-base-edit pET28a-eGFP.dna --mode knockout_stop --feature eGFP --clean-only --json
 
 # Verify Sanger .ab1 / Plasmidsaurus Nanopore & diff constructs
 pstash verify pET28a-eBFP.dna clone1_fwd.ab1 clone1_rev.ab1 --json

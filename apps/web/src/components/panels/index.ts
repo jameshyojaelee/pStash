@@ -9,6 +9,8 @@ export { EnzymesPanel, type EnzymesPanelProps } from "./EnzymesPanel";
 export { PrimersPanel } from "./PrimersPanel";
 export { VerificationPanel } from "./VerificationPanel";
 export { CrisprPanel } from "./CrisprPanel";
+export { CrisprHdrView, type CrisprHdrViewProps, type CrisprHdrPrefill } from "./CrisprHdrView";
+export { CrisprBaseEditView, type CrisprBaseEditViewProps } from "./CrisprBaseEditView";
 export { CodonOptPanel } from "./CodonOptPanel";
 export { AgaroseGelPanel, type AgaroseGelPanelProps } from "./AgaroseGelPanel";
 export { HistoryDagPanel } from "./HistoryDagPanel";

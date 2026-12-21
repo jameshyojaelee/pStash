@@ -89,5 +89,13 @@ describe("pStash Guide Book data & search", () => {
     const shortcutHits = searchGuide("keyboard shortcuts revcomp");
     expect(shortcutHits.length).toBeGreaterThan(0);
     expect(shortcutHits[0].chapterId).toBe("cheatsheet");
+
+    const hdrHits = searchGuide("hdr ssodn pam blocking");
+    expect(hdrHits.length).toBeGreaterThan(0);
+    expect(hdrHits[0].chapterId).toBe("verification-crispr");
+
+    const baseEditHits = searchGuide("istop base editing bystander");
+    expect(baseEditHits.length).toBeGreaterThan(0);
+    expect(baseEditHits[0].chapterId).toBe("verification-crispr");
   });
 });

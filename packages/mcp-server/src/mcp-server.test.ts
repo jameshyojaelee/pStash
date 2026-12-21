@@ -223,14 +223,16 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 54 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(54);
+  it("registers all 56 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(56);
     expect(mcpInstance.sync.connectTimeoutMs).toBe(5000);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(54);
+    expect(names).toHaveLength(56);
     expect(names).toContain("notion_sync_database");
+    expect(names).toContain("crispr_design_hdr");
+    expect(names).toContain("crispr_design_base_editing");
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();
@@ -521,6 +523,66 @@ describe("@pstash/mcp-server E2E", () => {
     );
     expect(blast.ok).toBe(true);
     expect(blast.hits.length).toBeGreaterThan(0);
+
+    // 55. crispr_design_hdr (eGFP Y66H ssODN donor) + bounds check
+    const hdr = await callJsonTool<{
+      ok: boolean;
+      editMode: string;
+      donorFormat: string;
+      designs: Array<{ donorSequence: string; donorLength: number }>;
+    }>(client, "crispr_design_hdr", {
+      construct: "pET28a-eGFP",
+      editMode: "substitution",
+      targetFeatureName: "eGFP",
+      aaMutation: "Y66H",
+      donorFormat: "ssODN",
+      armSymmetry: "asymmetric",
+      maxDesigns: 3,
+    });
+    expect(hdr.ok).toBe(true);
+    expect(hdr.editMode).toBe("substitution");
+    expect(hdr.donorFormat).toBe("ssODN");
+    expect(hdr.designs.length).toBeGreaterThan(0);
+    expect(hdr.designs[0].donorSequence.length).toBeGreaterThan(80);
+
+    const hdrOutOfBounds = await client.callTool({
+      name: "crispr_design_hdr",
+      arguments: {
+        construct: "pET28a-eGFP",
+        editMode: "substitution",
+        editPosition: 999999,
+        newSequence: "G",
+      },
+    });
+    expect(hdrOutOfBounds.isError).toBe(true);
+
+    // 56. crispr_design_base_editing (iSTOP knockout on eGFP) + bounds check
+    const baseEdit = await callJsonTool<{
+      ok: boolean;
+      mode: string;
+      feasible: boolean;
+      candidates: Array<{ editorId: string; guide: { spacer: string } }>;
+    }>(client, "crispr_design_base_editing", {
+      construct: "pET28a-eGFP",
+      mode: "knockout_stop",
+      targetFeatureName: "eGFP",
+      maxDesigns: 5,
+    });
+    expect(baseEdit.ok).toBe(true);
+    expect(baseEdit.mode).toBe("knockout_stop");
+    expect(baseEdit.feasible).toBe(true);
+    expect(baseEdit.candidates.length).toBeGreaterThan(0);
+
+    const baseOutOfBounds = await client.callTool({
+      name: "crispr_design_base_editing",
+      arguments: {
+        construct: "pET28a-eGFP",
+        mode: "dna_substitution",
+        editPosition: 999999,
+        altBase: "T",
+      },
+    });
+    expect(baseOutOfBounds.isError).toBe(true);
   });
 
   it("creates, lists, fetches, edits, searches, auto-annotates, and exports constructs", async () => {
