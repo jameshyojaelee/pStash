@@ -96,7 +96,9 @@ export const LimsWorkspaceModal: React.FC<LimsWorkspaceModalProps> = ({
   } | null>(null);
   const [importCount, setImportCount] = useState(0);
 
-  useModalFocusTrap(isOpen, dialogRef, onClose);
+  useModalFocusTrap(isOpen, dialogRef, onClose, {
+    paused: Boolean(pendingImport),
+  });
 
   useEffect(() => {
     if (isOpen) {
