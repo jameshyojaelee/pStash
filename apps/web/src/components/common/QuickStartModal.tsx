@@ -13,7 +13,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { formatShortcut } from "./platform";
+import { formatShortcut, isOsiMobileHost } from "./platform";
 import { useModalFocusTrap } from "./useModalFocusTrap";
 
 export interface QuickStartModalProps {
@@ -47,7 +47,8 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
 
   if (!isOpen) return null;
 
-  const steps = [
+  const touch = isOsiMobileHost();
+  const desktopSteps = [
     {
       title: "1. Explore Synchronized Map & Sequence",
       subtitle: "Instant Tm, GC%, translation & frame-safe base edits",
@@ -100,6 +101,40 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
     },
   ];
 
+  // Same four steps, reworded for the iOS/iPadOS host: gestures instead of keyboard
+  // shortcuts, and no Bio Console because the host does not include it
+  const touchCopy: Array<Partial<(typeof desktopSteps)[number]>> = [
+    {
+      body: "Tap a feature or drag along the plasmid map or sequence to select a region. The bar below the map shows live Q5/Phusion Tm, GC%, amino-acid translation, and frame-safe CDS editing with automatic frameshift guardrails.",
+      tip: "Pinch to zoom, move two fingers to pan, and touch and hold for more actions. To search for DNA motifs, peptides, features, or enzymes, open Seq and tap Find.",
+    },
+    {
+      body: "Open the ⋯ menu and tap Cloning Studio to design multi-part Gibson/HiFi assemblies, Golden Gate reactions with overhang fidelity scoring and silent Type IIS domestication, codon-aware SDM (e.g. eGFP Y66H), or 96-well combinatorial libraries, complete with IDT primer sheets.",
+      tip: "Select any region and tap SDM or Feature in the bar below the map to jump directly into mutagenesis or annotation.",
+    },
+    {
+      body: "Tap the folder button in the top bar to open .dna, .gb, .ape, .fasta, or .ab1 Sanger files from the Files app. Use the Migration Wizard to preview and import your existing plasmids, custom features, enzyme sets, oligos, and lab notes locally.",
+      tip: "Opening .ab1 trace files automatically aligns them against the active plasmid and opens the Verification chromatogram inspector.",
+    },
+    {
+      title: "4. Search, Studios & Exports",
+      subtitle: "Everything else is in the ⋯ menu",
+      icon: <Command className="w-5 h-5" />,
+      body: "Open the ⋯ menu and tap Search & Commands to jump to any coordinate, feature, or enzyme, or to fetch from NCBI/Addgene. The same menu has the Lab Notebook, Scientific Studios, LIMS, Bio-AI, and every export format.",
+      tip: "Re-open this tour any time from the ? button in the top bar.",
+      cta: {
+        label: "Open Search & Commands",
+        action: () => {
+          onClose(true);
+          onTryCommandPalette();
+        },
+      },
+    },
+  ];
+  const steps = touch
+    ? desktopSteps.map((s, idx) => ({ ...s, ...touchCopy[idx] }))
+    : desktopSteps;
+
   const current = steps[step] ?? steps[0];
 
   return (
@@ -119,13 +154,13 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
           isDark
             ? "bg-[#12151E] border-white/[0.14] text-slate-100"
             : "bg-white border-slate-200 text-slate-900"
-        }`}
+        }${touch ? " max-h-full flex flex-col" : ""}`}
       >
         {/* Header */}
         <div
           className={`px-5 py-3.5 border-b flex items-center justify-between ${
             isDark ? "border-white/[0.08]" : "border-slate-200"
-          }`}
+          }${touch ? " shrink-0" : ""}`}
         >
           <div className="flex items-center gap-2.5">
             <div
@@ -191,7 +226,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-5 space-y-3.5">
+        <div className={`p-5 space-y-3.5${touch ? " min-h-0 overflow-y-auto" : ""}`}>
           <div className="flex items-start gap-3">
             <div
               className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
@@ -239,7 +274,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
                 <Command className="w-3.5 h-3.5" />
                 {current.cta.label}
               </button>
-              {step === 3 && (
+              {step === 3 && !touch && (
                 <button
                   type="button"
                   onClick={() => {
@@ -266,21 +301,25 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
             isDark
               ? "bg-[#0E1118] border-white/[0.08]"
               : "bg-slate-50 border-slate-200"
-          }`}
+          }${touch ? " shrink-0" : ""}`}
         >
           <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => onClose(true)}
-              className={`text-xs font-medium cursor-pointer ${
-                isDark
-                  ? "text-slate-400 hover:text-slate-200"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Skip tour
-            </button>
-            {onOpenGuide && (
+            {/* On touch this row must fit a 320px phone, so it sheds links that the ? menu
+                also offers, and Skip once "Start Cloning" is showing */}
+            {!(touch && step === steps.length - 1) && (
+              <button
+                type="button"
+                onClick={() => onClose(true)}
+                className={`text-xs font-medium cursor-pointer ${
+                  isDark
+                    ? "text-slate-400 hover:text-slate-200"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Skip tour
+              </button>
+            )}
+            {onOpenGuide && !(touch && step > 0) && (
               <button
                 type="button"
                 onClick={() => {
@@ -297,7 +336,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
                 Guide Book
               </button>
             )}
-            {onOpenScientificValidation && (
+            {onOpenScientificValidation && !touch && (
               <button
                 type="button"
                 onClick={() => {

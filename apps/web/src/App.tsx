@@ -4,9 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
-  FolderOpen,
   Info,
-  Layers,
   PanelLeft,
   PanelRight,
   RefreshCw,
@@ -23,7 +21,7 @@ import {
   useWorkbenchStore,
 } from "./store/workbench-store";
 import { useConstructCutSites } from "./workers/useBioWorker";
-import { SelectionHud, SplitWorkbench, TitleBar } from "./components/layout";
+import { OsiViewModeSwitch, SelectionHud, SplitWorkbench, TitleBar } from "./components/layout";
 import { CommandPalette } from "./components/command";
 import { TerminalDrawer } from "./components/terminal";
 import { MigrationWizardModal, SettingsModal } from "./components/settings";
@@ -1696,7 +1694,7 @@ export function App() {
             paddingLeft: "max(var(--osi-safe-left, env(safe-area-inset-left, 0px)), 8px)",
             paddingRight: "max(var(--osi-safe-right, env(safe-area-inset-right, 0px)), 8px)",
           }}
-          className={`shrink-0 pt-1 border-t grid grid-cols-4 gap-1 select-none z-30 ${
+          className={`shrink-0 pt-1 border-t grid grid-cols-[1fr_minmax(0,3fr)_1fr] gap-2 select-none z-30 ${
             isDark
               ? "bg-[#10131C]/95 border-white/[0.09] text-slate-200"
               : "bg-[#F8FAFC]/95 border-slate-200 text-slate-800"
@@ -1722,31 +1720,12 @@ export function App() {
             <span>Library</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              void osiPlatform.triggerHaptic("selection");
+          <OsiViewModeSwitch
+            onSwitch={() => {
               setLeftSidebarOpen(false);
               setRightInspectorOpen(false);
-              setViewMode(
-                viewMode === "map"
-                  ? "sequence"
-                  : viewMode === "sequence"
-                    ? "split"
-                    : "map",
-              );
             }}
-            className="osi-touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
-          >
-            <Layers className="w-4 h-4" />
-            <span>
-              {viewMode === "map"
-                ? "Map"
-                : viewMode === "sequence"
-                  ? "Seq"
-                  : "Map+Seq"}
-            </span>
-          </button>
+          />
 
           <button
             type="button"
@@ -1766,18 +1745,6 @@ export function App() {
           >
             <PanelRight className="w-4 h-4" />
             <span>Inspector</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              void osiPlatform.triggerHaptic("light");
-              void handlePickMobileFiles();
-            }}
-            className="osi-touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
-          >
-            <FolderOpen className="w-4 h-4" />
-            <span>Open</span>
           </button>
         </nav>
       )}

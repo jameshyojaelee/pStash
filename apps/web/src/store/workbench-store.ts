@@ -103,7 +103,7 @@ import {
   resolveUiScale,
 } from "../canvas";
 import { isStrictOffline } from "../lib/offline";
-import { getTauriInvoke } from "../components/common/platform";
+import { getTauriInvoke, isOsiMobileHost } from "../components/common/platform";
 import {
   MAX_BENCH_GEL_BROWSER_BYTES,
   buildNoteSlug,
@@ -1663,6 +1663,20 @@ const initialTheme: ThemeMode = persistedPrefs.theme === "light" ? "light" : "da
 const initialFontPreset: FontPreset = resolveFontPreset(persistedPrefs.fontPreset);
 const initialUiScale: UiScale = resolveUiScale(persistedPrefs.uiScale);
 const initialQuickStartDismissed = Boolean(persistedPrefs.quickStartDismissed);
+const osiMobileHost = isOsiMobileHost();
+
+/**
+ * The iOS/iPadOS host opens on the plasmid map, not the desktop split view. Phones also treat
+ * a saved "split" as "map": older builds saved it as the default without ever showing a split.
+ */
+function resolveInitialViewMode(saved: ViewMode | undefined): ViewMode {
+  const isPhone = osiMobileHost && window.innerWidth < 640;
+  if (saved === "split" && isPhone) return "map";
+  if (saved === "map" || saved === "sequence" || saved === "split" || saved === "notebook") {
+    return saved;
+  }
+  return osiMobileHost ? "map" : "split";
+}
 applyThemeClass(initialTheme);
 applyFontPreset(initialFontPreset);
 applyUiScale(initialUiScale);
@@ -1692,13 +1706,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   hoverBp: null,
   pendingScrollBp: null,
 
-  viewMode:
-    persistedPrefs.viewMode === "map" ||
-    persistedPrefs.viewMode === "sequence" ||
-    persistedPrefs.viewMode === "split" ||
-    persistedPrefs.viewMode === "notebook"
-      ? persistedPrefs.viewMode
-      : "split",
+  viewMode: resolveInitialViewMode(persistedPrefs.viewMode),
   mapMode: persistedPrefs.mapMode === "linear" ? "linear" : "circular",
   theme: initialTheme,
   fontPreset: initialFontPreset,
@@ -1772,7 +1780,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   limsSelectedEntityId: null,
   findBarOpen: false,
   newConstructOpen: false,
-  quickStartOpen: !initialQuickStartDismissed && persistedDocs === null,
+  // In the iOS host the tour stays closed until opened from the ? menu
+  quickStartOpen: !osiMobileHost && !initialQuickStartDismissed && persistedDocs === null,
   quickStartDismissed: initialQuickStartDismissed,
   shortcutsOpen: false,
   scientificValidationOpen: false,

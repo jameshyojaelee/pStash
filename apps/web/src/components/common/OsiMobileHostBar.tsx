@@ -344,16 +344,17 @@ export const OsiMobileHostBar: React.FC<OsiMobileHostBarProps> = ({
           <span className="text-xs font-bold tracking-tight shrink-0">
             pStash
           </span>
+          {/* Phones have no room for the name here; the construct strip below shows it */}
           {activeConstruct && (
             <>
               <span
                 aria-hidden="true"
-                className={isDark ? "text-slate-600" : "text-slate-400"}
+                className={`max-sm:hidden ${isDark ? "text-slate-600" : "text-slate-400"}`}
               >
                 /
               </span>
               <span
-                className={`text-xs font-medium truncate max-w-[140px] sm:max-w-[240px] ${
+                className={`max-sm:hidden text-xs font-medium truncate max-w-[240px] ${
                   isDark ? "text-slate-300" : "text-slate-600"
                 }`}
                 title={activeConstruct.name}

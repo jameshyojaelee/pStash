@@ -394,14 +394,14 @@ export function initOsiMobileDocument(slug = "pstash"): void {
 }
 
 /**
- * Format a keyboard shortcut using platform-native modifier glyphs (`⌘`/`⌥`/`⇧` on macOS,
- * `Ctrl+`/`Alt+`/`Shift+` on Windows & Linux).
+ * Format a keyboard shortcut using platform-native modifier glyphs (`⌘`/`⌥`/`⇧` on macOS and
+ * iPad hardware keyboards, `Ctrl+`/`Alt+`/`Shift+` on Windows & Linux).
  */
 export function formatShortcut(
   key: string,
   mods: { mod?: boolean; shift?: boolean; alt?: boolean; ctrl?: boolean } = {},
 ): string {
-  const mac = isMacPlatform();
+  const mac = isMacPlatform() || isIosPlatform();
   const parts: string[] = [];
   if (mods.ctrl) parts.push(mac ? "⌃" : "Ctrl");
   if (mods.alt) parts.push(mac ? "⌥" : "Alt");

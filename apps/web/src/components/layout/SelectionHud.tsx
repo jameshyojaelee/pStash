@@ -36,7 +36,7 @@ import {
   getSequenceClipboardSnapshot,
   matchesClipboardSequence,
 } from "../../lib/sequence-clipboard";
-import { formatShortcut } from "../common";
+import { formatShortcut, isOsiMobileHost } from "../common";
 
 export interface SelectionHudProps {
   construct: Construct | null;
@@ -1027,20 +1027,22 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
                     <div className={`my-1 h-px ${isDark ? "bg-white/10" : "bg-slate-200"}`} />
                   </>
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    setTerminalOpen(!terminalOpen);
-                  }}
-                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
-                    isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
-                  }`}
-                >
-                  <Terminal className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
-                  <span>Bio Console ({formatShortcut("`", { ctrl: true })})</span>
-                </button>
+                {!isOsiMobileHost() && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      setTerminalOpen(!terminalOpen);
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer ${
+                      isDark ? "hover:bg-white/10 text-slate-200" : "hover:bg-slate-100 text-slate-800"
+                    }`}
+                  >
+                    <Terminal className={`w-3.5 h-3.5 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />
+                    <span>Bio Console ({formatShortcut("`", { ctrl: true })})</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1144,19 +1146,22 @@ export const SelectionHud: React.FC<SelectionHudProps> = ({ construct }) => {
           </span>
         )}
 
-        <button
-          type="button"
-          onClick={() => setTerminalOpen(!terminalOpen)}
-          className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
-            isDark ? "hover:text-cyan-300" : "hover:text-indigo-700"
-          }`}
-        >
-          <Terminal className="w-3 h-3" />
-          <span className="font-sans">Bio Console</span>
-          <kbd className="text-[11px] opacity-75">
-            {formatShortcut("`", { ctrl: true })}
-          </kbd>
-        </button>
+        {/* The iOS host never mounts the Bio Console drawer */}
+        {!isOsiMobileHost() && (
+          <button
+            type="button"
+            onClick={() => setTerminalOpen(!terminalOpen)}
+            className={`inline-flex items-center gap-1 transition-colors cursor-pointer ${
+              isDark ? "hover:text-cyan-300" : "hover:text-indigo-700"
+            }`}
+          >
+            <Terminal className="w-3 h-3" />
+            <span className="font-sans">Bio Console</span>
+            <kbd className="text-[11px] opacity-75">
+              {formatShortcut("`", { ctrl: true })}
+            </kbd>
+          </button>
+        )}
 
         <button
           type="button"

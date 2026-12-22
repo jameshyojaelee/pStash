@@ -59,7 +59,7 @@ import {
   type FindMode,
   searchConstructMatches,
 } from "./find-matches";
-import { ContextMenu, type ContextMenuItem } from "../common";
+import { ContextMenu, type ContextMenuItem, isOsiMobileHost } from "../common";
 
 export interface SplitWorkbenchProps {
   construct: Construct | null;
@@ -171,7 +171,10 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
 
   const clampedRatio = clampRatioToMinPane(splitRatio, containerWidth);
   const canFitSplit = containerWidth >= 560;
-  const effectiveViewMode = viewMode === "split" && !canFitSplit ? "map" : viewMode;
+  // Too narrow for side-by-side panes: the iOS host stacks them, other shells fall back to Map
+  const stackSplit = viewMode === "split" && !canFitSplit && isOsiMobileHost();
+  const effectiveViewMode =
+    viewMode === "split" && !canFitSplit && !stackSplit ? "map" : viewMode;
   const showMap = effectiveViewMode === "map" || effectiveViewMode === "split";
   const showSeq = effectiveViewMode === "sequence" || effectiveViewMode === "split";
 
@@ -891,7 +894,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       ref={containerRef}
       className={`flex-1 min-h-0 min-w-0 flex relative overflow-hidden ${
         draggingSplit ? "select-none cursor-col-resize" : ""
-      } ${isDark ? "bg-[#0B0D12]" : "bg-white"}`}
+      } ${isDark ? "bg-[#0B0D12]" : "bg-white"}${stackSplit ? " flex-col" : ""}`}
     >
       {/* Floating Cmd+F Inline Sequence Find Bar */}
       {findBarOpen && (
@@ -1084,9 +1087,11 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       {showMap && (
         <div
           style={
-            effectiveViewMode === "split"
-              ? { width: `${clampedRatio * 100}%` }
-              : { width: "100%" }
+            stackSplit
+              ? { width: "100%", height: "50%" }
+              : effectiveViewMode === "split"
+                ? { width: `${clampedRatio * 100}%` }
+                : { width: "100%" }
           }
           className="h-full min-w-0 relative flex flex-col overflow-hidden"
           onContextMenu={(e) => {
@@ -1366,7 +1371,7 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       )}
 
       {/* Draggable & Keyboard-Accessible Split Divider with visible center grip pill */}
-      {effectiveViewMode === "split" && (
+      {effectiveViewMode === "split" && !stackSplit && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -1420,11 +1425,15 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       {showSeq && (
         <div
           style={
-            effectiveViewMode === "split"
-              ? { width: `${(1 - clampedRatio) * 100}%` }
-              : { width: "100%" }
+            stackSplit
+              ? { width: "100%", height: "50%" }
+              : effectiveViewMode === "split"
+                ? { width: `${(1 - clampedRatio) * 100}%` }
+                : { width: "100%" }
           }
-          className="h-full min-w-0 flex flex-col overflow-hidden"
+          className={`h-full min-w-0 flex flex-col overflow-hidden${
+            stackSplit ? ` border-t ${isDark ? "border-white/[0.08]" : "border-slate-300"}` : ""
+          }`}
           onContextMenu={(e) => {
             e.preventDefault();
             setCanvasMenu({ x: e.clientX, y: e.clientY, hit: null, source: "sequence" });
