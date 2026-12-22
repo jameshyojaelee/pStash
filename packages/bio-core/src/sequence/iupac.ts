@@ -157,20 +157,68 @@ export interface IupacRegexOptions {
   rna?: boolean;
   /** Anchor regex to full string with ^...$. Default: false. */
   wholeSequence?: boolean;
+  /**
+   * Match IUPAC ambiguity codes and U/T interchangeably in target sequences
+   * (consistent with `iupacMatchesBase`). Default: false.
+   */
+  matchAmbiguousTargets?: boolean;
+}
+
+const ALL_IUPAC_CHARS = "ACGTURYSWKMBDHVN";
+const AMBIGUOUS_TARGET_CLASS_CACHE: Record<string, string> = {};
+
+function getAmbiguousTargetClass(patternCharUpper: string): string {
+  const cached = AMBIGUOUS_TARGET_CLASS_CACHE[patternCharUpper];
+  if (cached !== undefined) return cached;
+  let matched = "";
+  for (let i = 0; i < ALL_IUPAC_CHARS.length; i++) {
+    const t = ALL_IUPAC_CHARS[i];
+    if (iupacMatchesBase(patternCharUpper, t)) {
+      matched += t;
+    }
+  }
+  const cls = matched.length === 1 ? matched : `[${matched}]`;
+  AMBIGUOUS_TARGET_CLASS_CACHE[patternCharUpper] = cls;
+  return cls;
+}
+
+/**
+ * Determine whether a construct's sequence should use RNA uracil (`U`) alphabet.
+ * Preserves thymine (`T`) on NCBI GenBank cDNA-encoded RNA records (`moleculeType: "RNA"`
+ * whose sequence uses `T` and contains no `U`), while returning `true` for native `U`-RNA
+ * and empty RNA constructs.
+ */
+export function usesUracilAlphabet(construct: {
+  moleculeType?: MoleculeType;
+  sequence: string;
+}): boolean {
+  if (construct.moleculeType !== "RNA") return false;
+  const hasT = /[Tt]/.test(construct.sequence);
+  const hasU = /[Uu]/.test(construct.sequence);
+  return hasU || !hasT;
 }
 
 /**
  * Convert an IUPAC nucleic acid motif string into a JavaScript RegExp.
  */
 export function iupacToRegex(pattern: string, options: IupacRegexOptions = {}): RegExp {
-  const { flags = "i", rna = false, wholeSequence = false } = options;
+  const {
+    flags = "i",
+    rna = false,
+    wholeSequence = false,
+    matchAmbiguousTargets = false,
+  } = options;
   const table = rna ? IUPAC_RNA_CODES : IUPAC_DNA_CODES;
   let source = "";
   for (const ch of pattern.trim()) {
     const upper = ch.toUpperCase();
     const bases = table[upper];
     if (bases) {
-      source += bases.length === 1 ? bases : `[${bases}]`;
+      if (matchAmbiguousTargets) {
+        source += getAmbiguousTargetClass(upper);
+      } else {
+        source += bases.length === 1 ? bases : `[${bases}]`;
+      }
     } else if (/[.*+?^${}()|[\]\\]/.test(ch)) {
       source += `\\${ch}`;
     } else {

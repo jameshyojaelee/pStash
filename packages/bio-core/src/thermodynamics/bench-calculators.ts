@@ -56,7 +56,19 @@ const AVOGADRO = 6.02214076e23;
  * Exact molar-ratio mass & pipetting recipe calculator for Gibson, Golden Gate, and Ligation.
  */
 export function calculateCloningMix(input: CloningMixInput): CloningMixResult {
+  if (!Number.isFinite(input.vectorLengthBp) || input.vectorLengthBp <= 0) {
+    throw new RangeError("vectorLengthBp must be a positive finite number.");
+  }
+  if (!Number.isFinite(input.vectorMassNg) || input.vectorMassNg < 0) {
+    throw new RangeError("vectorMassNg must be a non-negative finite number.");
+  }
+  if (!Number.isFinite(input.vectorConcentrationNgUl) || input.vectorConcentrationNgUl <= 0) {
+    throw new RangeError("vectorConcentrationNgUl must be a positive finite number.");
+  }
   const totalVol = input.totalReactionVolumeUl ?? 20;
+  if (!Number.isFinite(totalVol) || totalVol <= 0) {
+    throw new RangeError("totalReactionVolumeUl must be a positive finite number.");
+  }
   const rxns = Math.max(1, Math.floor(input.reactionCount ?? 1));
   const scale = input.includeTenPercentOverage && rxns > 1 ? rxns * 1.1 : rxns;
   const warnings: string[] = [];
@@ -68,6 +80,12 @@ export function calculateCloningMix(input: CloningMixInput): CloningMixResult {
   const vectorPmol = (input.vectorMassNg * 1000) / vectorMw;
   const vectorVol = input.vectorMassNg / Math.max(0.01, input.vectorConcentrationNgUl);
 
+  const vectorWarn =
+    vectorVol < 0.5
+      ? "Volume < 0.5 µL — dilute vector 1:10 for accurate pipetting"
+      : undefined;
+  if (vectorWarn) warnings.push(`${input.vectorName}: ${vectorWarn}`);
+
   const lines: CloningMixLine[] = [
     {
       reagent: `Vector: ${input.vectorName} (${input.vectorLengthBp.toLocaleString()} bp)`,
@@ -75,7 +93,7 @@ export function calculateCloningMix(input: CloningMixInput): CloningMixResult {
       pmol: round4(vectorPmol),
       volumePerRxnUl: round2(vectorVol),
       totalMasterMixUl: round2(vectorVol * scale),
-      warning: vectorVol < 0.5 ? "Volume < 0.5 µL — dilute vector 1:10 for accurate pipetting" : undefined,
+      warning: vectorWarn,
     },
   ];
 
@@ -83,6 +101,15 @@ export function calculateCloningMix(input: CloningMixInput): CloningMixResult {
   let usedVol = vectorVol;
 
   for (const ins of input.inserts) {
+    if (!Number.isFinite(ins.lengthBp) || ins.lengthBp <= 0) {
+      throw new RangeError(`Insert "${ins.name}" lengthBp must be a positive finite number.`);
+    }
+    if (!Number.isFinite(ins.concentrationNgUl) || ins.concentrationNgUl <= 0) {
+      throw new RangeError(`Insert "${ins.name}" concentrationNgUl must be a positive finite number.`);
+    }
+    if (!Number.isFinite(ins.molarRatio) || ins.molarRatio < 0) {
+      throw new RangeError(`Insert "${ins.name}" molarRatio must be a non-negative finite number.`);
+    }
     const insPmol = vectorPmol * ins.molarRatio;
     const insNg = (insPmol * dsDnaMw(ins.lengthBp)) / 1000;
     const insVol = insNg / Math.max(0.01, ins.concentrationNgUl);
@@ -193,12 +220,19 @@ export function convertNucleicAcidUnits(params: {
   value: number;
   unit: "ng_per_ul" | "nM";
 }): NucleicAcidConversionResult {
+  if (!Number.isFinite(params.lengthNt) || params.lengthNt <= 0) {
+    throw new RangeError("lengthNt must be a positive finite number.");
+  }
+  if (!Number.isFinite(params.value) || params.value < 0) {
+    throw new RangeError("value must be a non-negative finite number.");
+  }
   const len = Math.max(1, params.lengthNt);
+  // Unmodified 5'-OH / 3'-OH synthetic ssDNA MW matches computeOligoMolecularWeight in tm.ts (mean 308.95 - 61.96 Da)
   const mw =
     params.molecule === "dsDNA"
       ? len * 617.96 + 36.04
       : params.molecule === "ssDNA"
-        ? len * 308.97 + 18.02
+        ? Math.max(1, len * 308.95 - 61.96)
         : len * 321.47 + 18.02;
 
   // 1 ng/µL = 1e6 / MW_Da nM
@@ -240,8 +274,25 @@ export function calculateOligoResuspension(
   workingStockUm = 10,
   workingTotalUl = 100,
 ): OligoResuspensionResult {
+  if (!Number.isFinite(yieldNmol) || yieldNmol < 0) {
+    throw new RangeError("yieldNmol must be a non-negative finite number.");
+  }
+  if (!Number.isFinite(targetStockUm) || targetStockUm <= 0) {
+    throw new RangeError("targetStockUm must be a positive finite number.");
+  }
+  if (!Number.isFinite(workingStockUm) || workingStockUm < 0) {
+    throw new RangeError("workingStockUm must be a non-negative finite number.");
+  }
+  if (!Number.isFinite(workingTotalUl) || workingTotalUl < 0) {
+    throw new RangeError("workingTotalUl must be a non-negative finite number.");
+  }
+  if (workingStockUm > targetStockUm) {
+    throw new RangeError(
+      `workingStockUm (${workingStockUm} µM) cannot exceed targetStockUm (${targetStockUm} µM).`,
+    );
+  }
   // 1 nmol in 10 µL = 100 µM -> volume (µL) = (nmol * 1000) / µM
-  const bufferToAddUl = (Math.max(0, yieldNmol) * 1000) / Math.max(0.1, targetStockUm);
+  const bufferToAddUl = (yieldNmol * 1000) / Math.max(0.1, targetStockUm);
   const transferUl = (workingTotalUl * workingStockUm) / Math.max(0.1, targetStockUm);
   return {
     yieldNmol,
@@ -304,21 +355,39 @@ export type CommercialVendor = "idt" | "twist" | "genscript" | "azenta" | "eurof
 
 /**
  * Format primer / gene fragment orders into commercial vendor upload CSV/TSV templates.
+ * Applies spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`) and strips
+ * control/delimiter characters (`\t`, `\r`, `\n`) in TSV exports.
  */
 export function exportCommercialVendorOrder(
   entries: ReadonlyArray<PrimerOrderEntry>,
   vendor: CommercialVendor,
 ): { fileName: string; mimeType: string; content: string } {
-  const csvEsc = (v: string) =>
-    v.includes(",") || v.includes('"') || v.includes("\n")
-      ? `"${v.replace(/"/g, '""')}"`
-      : v;
+  const neutralizeCell = (raw: string): string => {
+    const trimmedLeading = raw.replace(/^[\s"']+/, "");
+    if (/^[=+\-@\t\r]/.test(raw) || /^[=+\-@]/.test(trimmedLeading)) {
+      return `'${raw}`;
+    }
+    return raw;
+  };
+  const csvEsc = (v: string) => {
+    const safe = neutralizeCell(v);
+    return safe.includes(",") || safe.includes('"') || safe.includes("\n") || safe.includes("\r")
+      ? `"${safe.replace(/"/g, '""')}"`
+      : safe;
+  };
+  const tsvEsc = (v: string) =>
+    neutralizeCell(v.replace(/[\t\r\n]+/g, " "));
 
   if (vendor === "idt") {
     const lines = ["Name,Sequence,Scale,Purification"];
     for (const e of entries) {
       lines.push(
-        [csvEsc(e.name), e.sequence.toUpperCase(), e.scale, e.purification].join(","),
+        [
+          csvEsc(e.name),
+          csvEsc(e.sequence.toUpperCase()),
+          csvEsc(e.scale),
+          csvEsc(e.purification),
+        ].join(","),
       );
     }
     return { fileName: "pstash_idt_order.csv", mimeType: "text/csv", content: lines.join("\n") };
@@ -327,7 +396,9 @@ export function exportCommercialVendorOrder(
   if (vendor === "twist") {
     const lines = ["Name,Sequence,Notes"];
     for (const e of entries) {
-      lines.push([csvEsc(e.name), e.sequence.toUpperCase(), csvEsc(e.notes ?? "")].join(","));
+      lines.push(
+        [csvEsc(e.name), csvEsc(e.sequence.toUpperCase()), csvEsc(e.notes ?? "")].join(","),
+      );
     }
     return { fileName: "pstash_twist_order.csv", mimeType: "text/csv", content: lines.join("\n") };
   }
@@ -336,7 +407,13 @@ export function exportCommercialVendorOrder(
     const lines = ["Oligo Name,Sequence (5'-3'),Scale,Purification,Notes"];
     for (const e of entries) {
       lines.push(
-        [csvEsc(e.name), e.sequence.toUpperCase(), e.scale, e.purification, csvEsc(e.notes ?? "")].join(","),
+        [
+          csvEsc(e.name),
+          csvEsc(e.sequence.toUpperCase()),
+          csvEsc(e.scale),
+          csvEsc(e.purification),
+          csvEsc(e.notes ?? ""),
+        ].join(","),
       );
     }
     return {
@@ -349,7 +426,9 @@ export function exportCommercialVendorOrder(
   // Azenta / Eurofins tab-delimited bulk paste
   const lines = ["Name\tSequence\tScale\tPurification"];
   for (const e of entries) {
-    lines.push(`${e.name}\t${e.sequence.toUpperCase()}\t${e.scale}\t${e.purification}`);
+    lines.push(
+      `${tsvEsc(e.name)}\t${tsvEsc(e.sequence.toUpperCase())}\t${tsvEsc(e.scale)}\t${tsvEsc(e.purification)}`,
+    );
   }
   return {
     fileName: `pstash_${vendor}_order.tsv`,

@@ -92,6 +92,13 @@ html[data-ui-scale="large"] {
   --cg-dur-med: 190ms;
   --cg-dur-slow: 250ms;
 
+  /* OSI iOS / iPadOS Safe-Area & Touch Ergonomics Tokens */
+  --osi-safe-top: env(safe-area-inset-top, 0px);
+  --osi-safe-right: env(safe-area-inset-right, 0px);
+  --osi-safe-bottom: env(safe-area-inset-bottom, 0px);
+  --osi-safe-left: env(safe-area-inset-left, 0px);
+  --osi-touch-min: 44px;
+
   color-scheme: dark;
 }
 
@@ -122,6 +129,7 @@ html.light {
   body,
   #root {
     height: 100%;
+    min-height: 100dvh;
     width: 100%;
     margin: 0;
     padding: 0;
@@ -423,4 +431,43 @@ html.light {
 
 :where(html) .text-\[13px\] {
   font-size: var(--cg-fs-13);
+}
+
+/* OpenScienceInfra iOS / iPadOS Mobile Host Safe-Area & Touch Ergonomics */
+html.osi-mobile-host,
+body.osi-mobile-host {
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.osi-safe-top {
+  padding-top: var(--osi-safe-top, env(safe-area-inset-top, 0px));
+}
+
+.osi-safe-bottom {
+  padding-bottom: var(--osi-safe-bottom, env(safe-area-inset-bottom, 0px));
+}
+
+.osi-safe-x {
+  padding-left: var(--osi-safe-left, env(safe-area-inset-left, 0px));
+  padding-right: var(--osi-safe-right, env(safe-area-inset-right, 0px));
+}
+
+html.osi-mobile-host .osi-desktop-only {
+  display: none !important;
+}
+
+@media (pointer: coarse) {
+  .osi-touch-target,
+  html.osi-mobile-host header button,
+  html.osi-mobile-host [role="tab"],
+  html.osi-mobile-host [role="menuitem"],
+  html.osi-mobile-host nav button {
+    min-height: var(--osi-touch-min, 44px);
+    min-width: var(--osi-touch-min, 44px);
+  }
 }

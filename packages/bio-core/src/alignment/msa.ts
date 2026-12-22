@@ -132,34 +132,73 @@ function normalizeSeq(seq: string): string {
   return seq.toUpperCase().replace(/\s+/g, "").replace(/-/g, "");
 }
 
-function columnPairScore(
-  rowsA: string[],
-  colA: number,
-  rowsB: string[],
-  colB: number,
+interface ColumnProfile {
+  chars: string[];
+  weights: number[];
+}
+
+function buildColumnProfiles(rows: string[], length: number): ColumnProfile[] {
+  const nRows = rows.length;
+  const invN = nRows > 0 ? 1 / nRows : 0;
+  const profiles: ColumnProfile[] = new Array(length);
+  for (let col = 0; col < length; col++) {
+    const chars: string[] = [];
+    const counts: number[] = [];
+    for (let r = 0; r < nRows; r++) {
+      const ch = rows[r][col];
+      let found = -1;
+      for (let k = 0; k < chars.length; k++) {
+        if (chars[k] === ch) {
+          found = k;
+          break;
+        }
+      }
+      if (found === -1) {
+        chars.push(ch);
+        counts.push(1);
+      } else {
+        counts[found]++;
+      }
+    }
+    const weights = new Array<number>(counts.length);
+    for (let k = 0; k < counts.length; k++) {
+      weights[k] = counts[k] * invN;
+    }
+    profiles[col] = { chars, weights };
+  }
+  return profiles;
+}
+
+function columnProfilePairScore(
+  colA: ColumnProfile,
+  colB: ColumnProfile,
   scorePair: PairScoreFn,
   gapExtendPenalty: number,
 ): number {
+  const charsA = colA.chars;
+  const weightsA = colA.weights;
+  const charsB = colB.chars;
+  const weightsB = colB.weights;
+  const kA = charsA.length;
+  const kB = charsB.length;
   let sum = 0;
-  let pairs = 0;
-  const nA = rowsA.length;
-  const nB = rowsB.length;
 
-  for (let a = 0; a < nA; a++) {
-    const chA = rowsA[a][colA];
-    for (let b = 0; b < nB; b++) {
-      const chB = rowsB[b][colB];
-      pairs++;
+  for (let a = 0; a < kA; a++) {
+    const chA = charsA[a];
+    const wA = weightsA[a];
+    for (let b = 0; b < kB; b++) {
+      const chB = charsB[b];
+      const w = wA * weightsB[b];
       if (chA === "-" && chB === "-") {
-        sum += 0;
+        continue;
       } else if (chA === "-" || chB === "-") {
-        sum -= gapExtendPenalty;
+        sum -= w * gapExtendPenalty;
       } else {
-        sum += scorePair(chA, chB);
+        sum += w * scorePair(chA, chB);
       }
     }
   }
-  return pairs > 0 ? sum / pairs : 0;
+  return sum;
 }
 
 /**
@@ -175,6 +214,8 @@ function alignProfiles(
   const lenA = profA.length;
   const lenB = profB.length;
   const cols = lenB + 1;
+  const colProfsA = buildColumnProfiles(profA.rows, lenA);
+  const colProfsB = buildColumnProfiles(profB.rows, lenB);
 
   let prevM = new Float64Array(cols).fill(NEG_INF);
   let prevD = new Float64Array(cols).fill(NEG_INF);
@@ -243,11 +284,9 @@ function alignProfiles(
         mSrc = SRC_I;
       }
 
-      const sub = columnPairScore(
-        profA.rows,
-        i - 1,
-        profB.rows,
-        j - 1,
+      const sub = columnProfilePairScore(
+        colProfsA[i - 1],
+        colProfsB[j - 1],
         scorePair,
         gapExtend,
       );

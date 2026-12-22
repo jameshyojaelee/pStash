@@ -46,21 +46,37 @@ export interface ParsedLocation {
   strand: Strand;
   /** Present only when `join(complement(...),...)` mixes `+1` and `-1` segment strands. */
   segmentStrands?: (1 | -1)[];
+  /** Present only when any segment references a remote accession (e.g. `U18269.1:82..128`). */
+  segmentAccessions?: (string | undefined)[];
+  /** Present only when location uses `order(...)` or `bond(...)` instead of `join(...)`. */
+  operator?: "order" | "bond";
+  /** Present only when any segment carries `<` and/or `>` partial fuzzy flags. */
+  segmentPartials?: string[];
 }
 
-function resolveOneOfBound(token: string, pick: "min" | "max"): string {
-  const m = /^([<>]?)one-of\(([^)]+)\)$/i.exec(token);
-  if (!m) return token;
-  const nums = m[2]
-    .split(",")
-    .map((part) => {
-      const cleanPart = part.includes(":") ? part.slice(part.lastIndexOf(":") + 1) : part;
-      return parseInt(cleanPart.replace(/^[<>]/, ""), 10);
-    })
-    .filter((n) => !Number.isNaN(n));
-  if (nums.length === 0) return token;
-  const chosen = pick === "min" ? Math.min(...nums) : Math.max(...nums);
-  return `${m[1]}${chosen}`;
+function resolveFuzzyBound(token: string, pick: "min" | "max"): string {
+  const oneOf = /^([<>]?)one-of\(([^)]+)\)$/i.exec(token);
+  if (oneOf) {
+    const nums = oneOf[2]
+      .split(",")
+      .map((part) => {
+        const cleanPart = part.includes(":") ? part.slice(part.lastIndexOf(":") + 1) : part;
+        return parseInt(cleanPart.replace(/^[<>]/, ""), 10);
+      })
+      .filter((n) => !Number.isNaN(n));
+    if (nums.length === 0) return token;
+    const chosen = pick === "min" ? Math.min(...nums) : Math.max(...nums);
+    return `${oneOf[1]}${chosen}`;
+  }
+  // INSDC 3.4.2.1 range-of-positions fuzzy bound: `(a.b)`
+  const rangePos = /^([<>]?)\((\d+)\.(\d+)\)$/.exec(token);
+  if (rangePos) {
+    const a = parseInt(rangePos[2], 10);
+    const b = parseInt(rangePos[3], 10);
+    const chosen = pick === "min" ? Math.min(a, b) : Math.max(a, b);
+    return `${rangePos[1]}${chosen}`;
+  }
+  return token;
 }
 
 /**
@@ -75,21 +91,46 @@ export function parseGenBankLocation(
   const loc = locationRaw.replace(/\s+/g, "");
   const segments: FeatureSegment[] = [];
   const segmentStrands: (1 | -1)[] = [];
+  const segmentAccessions: (string | undefined)[] = [];
+  const segmentPartials: string[] = [];
+  let outerOperator: "order" | "bond" | undefined;
 
-  const pushRange = (s1Raw: number, e1Raw: number, currentStrand: 1 | -1) => {
+  const pushRange = (
+    s1Raw: number,
+    e1Raw: number,
+    currentStrand: 1 | -1,
+    remoteAcc?: string,
+    leftPartial = "",
+    rightPartial = ""
+  ) => {
     if (s1Raw <= 0 && e1Raw <= 0) {
       segments.push({ start: 0, end: 0 });
       segmentStrands.push(currentStrand);
+      segmentAccessions.push(remoteAcc);
+      segmentPartials.push(`${leftPartial}${rightPartial}`);
       return;
     }
     let s1 = s1Raw;
     let e1 = e1Raw;
     if (s1 <= 0) s1 = 1;
     if (e1 <= 0) e1 = 1;
-    const pushed = normalizeOneBasedRange(s1, e1, seqLen, circular);
-    for (const seg of pushed) {
-      segments.push(seg);
+    // Do not clamp remote accession coordinates against the local sequence length
+    const effectiveLen = remoteAcc ? 0 : seqLen;
+    const effectiveCirc = remoteAcc ? false : circular;
+    const pushed = normalizeOneBasedRange(s1, e1, effectiveLen, effectiveCirc);
+    for (let i = 0; i < pushed.length; i++) {
+      segments.push(pushed[i]);
       segmentStrands.push(currentStrand);
+      segmentAccessions.push(remoteAcc);
+      if (pushed.length === 1) {
+        segmentPartials.push(`${leftPartial}${rightPartial}`);
+      } else if (i === 0) {
+        segmentPartials.push(leftPartial);
+      } else if (i === pushed.length - 1) {
+        segmentPartials.push(rightPartial);
+      } else {
+        segmentPartials.push("");
+      }
     }
   };
 
@@ -100,9 +141,15 @@ export function parseGenBankLocation(
       return;
     }
     if (
-      (expr.startsWith("join(") || expr.startsWith("order(")) &&
+      (expr.startsWith("join(") ||
+        expr.startsWith("order(") ||
+        expr.startsWith("bond(")) &&
       expr.endsWith(")")
     ) {
+      if (!outerOperator) {
+        if (expr.startsWith("order(")) outerOperator = "order";
+        else if (expr.startsWith("bond(")) outerOperator = "bond";
+      }
       const openIdx = expr.indexOf("(");
       const inner = expr.slice(openIdx + 1, -1);
       const parts = splitTopLevelCommas(inner);
@@ -125,61 +172,86 @@ export function parseGenBankLocation(
         segments.splice(beforeLen, reversed.length, ...reversed);
         const reversedStrands = segmentStrands.slice(beforeLen).reverse();
         segmentStrands.splice(beforeLen, reversedStrands.length, ...reversedStrands);
+        const reversedAccs = segmentAccessions.slice(beforeLen).reverse();
+        segmentAccessions.splice(beforeLen, reversedAccs.length, ...reversedAccs);
+        const reversedPartials = segmentPartials.slice(beforeLen).reverse();
+        segmentPartials.splice(beforeLen, reversedPartials.length, ...reversedPartials);
       }
       return;
     }
 
-    // Range: <100..>200, one-of(1888,1901)..2200, -2..492, or remote U18269.1:82..>128
+    // Range: <100..>200, (100.105)..200, one-of(1888,1901)..2200, -2..492, or remote U18269.1:82..>128
     const dotIdx = expr.indexOf("..");
     if (dotIdx !== -1) {
       const rawLeft = expr.slice(0, dotIdx);
       const rawRight = expr.slice(dotIdx + 2);
-      const leftClean = rawLeft.includes(":")
-        ? rawLeft.slice(rawLeft.lastIndexOf(":") + 1)
-        : rawLeft;
-      const rightClean = rawRight.includes(":")
-        ? rawRight.slice(rawRight.lastIndexOf(":") + 1)
-        : rawRight;
-      const leftResolved = resolveOneOfBound(leftClean, "min");
-      const rightResolved = resolveOneOfBound(rightClean, "max");
-      const leftMatch = /^[<>]?(-?\d+)$/.exec(leftResolved);
-      const rightMatch = /^[<>]?(-?\d+)$/.exec(rightResolved);
+      const leftColon = rawLeft.lastIndexOf(":");
+      const rightColon = rawRight.lastIndexOf(":");
+      const remoteAcc =
+        leftColon !== -1
+          ? rawLeft.slice(0, leftColon)
+          : rightColon !== -1
+            ? rawRight.slice(0, rightColon)
+            : undefined;
+      const leftClean = leftColon !== -1 ? rawLeft.slice(leftColon + 1) : rawLeft;
+      const rightClean = rightColon !== -1 ? rawRight.slice(rightColon + 1) : rawRight;
+      const leftResolved = resolveFuzzyBound(leftClean, "min");
+      const rightResolved = resolveFuzzyBound(rightClean, "max");
+      const leftMatch = /^([<>]?)(-?\d+)$/.exec(leftResolved);
+      const rightMatch = /^([<>]?)(-?\d+)$/.exec(rightResolved);
       if (leftMatch && rightMatch) {
-        const s1 = parseInt(leftMatch[1], 10);
-        const e1 = parseInt(rightMatch[1], 10);
-        pushRange(s1, e1, currentStrand);
+        const leftPartial = leftMatch[1] === "<" ? "<" : "";
+        const rightPartial = rightMatch[1] === ">" ? ">" : "";
+        const s1 = parseInt(leftMatch[2], 10);
+        const e1 = parseInt(rightMatch[2], 10);
+        pushRange(s1, e1, currentStrand, remoteAcc, leftPartial, rightPartial);
         return;
       }
     }
 
-    // Strip accession prefix if remote non-range location (e.g. J00194.1:100)
-    const clean = expr.includes(":") ? expr.slice(expr.lastIndexOf(":") + 1) : expr;
+    // Capture remote accession prefix if present (e.g. J00194.1:100)
+    const colonIdx = expr.lastIndexOf(":");
+    const remoteAcc = colonIdx !== -1 ? expr.slice(0, colonIdx) : undefined;
+    const clean = colonIdx !== -1 ? expr.slice(colonIdx + 1) : expr;
+
+    // INSDC 3.4.2.1 uncertain single-base range: `a.b` (e.g. `102.110`)
+    const singleDotMatch = /^(\d+)\.(\d+)$/.exec(clean);
+    if (singleDotMatch) {
+      const s1 = parseInt(singleDotMatch[1], 10);
+      const e1 = parseInt(singleDotMatch[2], 10);
+      pushRange(Math.min(s1, e1), Math.max(s1, e1), currentStrand, remoteAcc);
+      return;
+    }
 
     // Between bases: 42^43
     const caretMatch = /^(-?\d+)\^(-?\d+)$/.exec(clean);
     if (caretMatch) {
       const rawPos = Math.max(0, parseInt(caretMatch[1], 10));
-      const pos = seqLen > 0 ? Math.min(rawPos, seqLen) : rawPos;
+      const pos = !remoteAcc && seqLen > 0 ? Math.min(rawPos, seqLen) : rawPos;
       segments.push({ start: pos, end: pos });
       segmentStrands.push(currentStrand);
+      segmentAccessions.push(remoteAcc);
+      segmentPartials.push("");
       return;
     }
 
-    // Single base or standalone one-of(a,b): 42 or <1 or -2
-    const singleResolved = resolveOneOfBound(clean, "min");
-    const singleMatch = /^[<>]?(-?\d+)$/.exec(singleResolved);
+    // Single base or standalone one-of(a,b) / (a.b): 42 or <1 or -2
+    const singleResolved = resolveFuzzyBound(clean, "min");
+    const singleMatch = /^([<>]?)(-?\d+)$/.exec(singleResolved);
     if (singleMatch) {
-      const p1 = parseInt(singleMatch[1], 10);
+      const p1 = parseInt(singleMatch[2], 10);
       if (p1 <= 0) {
         segments.push({ start: 0, end: 0 });
       } else {
         const rawStart = Math.max(0, p1 - 1);
         const rawEnd = Math.max(0, p1);
-        const start = seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
-        const end = seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
+        const start = !remoteAcc && seqLen > 0 ? Math.min(rawStart, seqLen) : rawStart;
+        const end = !remoteAcc && seqLen > 0 ? Math.min(rawEnd, seqLen) : rawEnd;
         segments.push({ start: Math.min(start, end), end });
       }
       segmentStrands.push(currentStrand);
+      segmentAccessions.push(remoteAcc);
+      segmentPartials.push(singleMatch[1] || "");
     }
   }
 
@@ -215,10 +287,15 @@ export function parseGenBankLocation(
     mixedStrands = segmentStrands;
   }
 
+  const hasRemoteAcc = segmentAccessions.some((a) => Boolean(a));
+  const hasPartials = segmentPartials.some((p) => p.length > 0);
   return {
     segments,
     strand,
     ...(mixedStrands ? { segmentStrands: mixedStrands } : {}),
+    ...(hasRemoteAcc ? { segmentAccessions } : {}),
+    ...(outerOperator ? { operator: outerOperator } : {}),
+    ...(hasPartials ? { segmentPartials } : {}),
   };
 }
 
@@ -245,7 +322,10 @@ export function formatGenBankLocation(
   strand: Strand,
   seqLen = 0,
   topology: Topology = "linear",
-  segmentStrands?: (1 | -1)[]
+  segmentStrands?: (1 | -1)[],
+  segmentAccessions?: (string | undefined)[],
+  locOperator?: "join" | "order" | "bond",
+  segmentPartials?: string[]
 ): string {
   const validSegs = segments.length > 0 ? segments : [{ start: 0, end: 0 }];
   const useMixedStrands =
@@ -253,14 +333,29 @@ export function formatGenBankLocation(
     segmentStrands.length === validSegs.length &&
     segmentStrands.includes(1) &&
     segmentStrands.includes(-1);
+  const hasRemoteAccs =
+    segmentAccessions !== undefined &&
+    segmentAccessions.length === validSegs.length;
+  const hasPartials =
+    segmentPartials !== undefined &&
+    segmentPartials.length === validSegs.length;
   const formattedSegs: string[] = [];
 
   for (let idx = 0; idx < validSegs.length; idx++) {
     const seg = validSegs[idx];
-    const wrapPart = (locText: string): string =>
-      useMixedStrands && segmentStrands![idx] === -1
-        ? `complement(${locText})`
-        : locText;
+    const partial = hasPartials ? (segmentPartials![idx] ?? "") : "";
+    const leftP = partial.includes("<") ? "<" : "";
+    const rightP = partial.includes(">") ? ">" : "";
+    const remotePrefix =
+      hasRemoteAccs && segmentAccessions![idx]
+        ? `${segmentAccessions![idx]}:`
+        : "";
+    const wrapPart = (locText: string): string => {
+      const withAcc = `${remotePrefix}${locText}`;
+      return useMixedStrands && segmentStrands![idx] === -1
+        ? `complement(${withAcc})`
+        : withAcc;
+    };
 
     if (seg.start > seg.end) {
       // Explicit circular origin-wrapping segment (e.g. { start: 25, end: 5 } on circular seqLen=30)
@@ -268,14 +363,14 @@ export function formatGenBankLocation(
         const start1 = seg.start + 1;
         if (start1 <= seqLen) {
           formattedSegs.push(
-            wrapPart(start1 === seqLen ? `${seqLen}` : `${start1}..${seqLen}`)
+            wrapPart(start1 === seqLen ? `${leftP}${seqLen}` : `${leftP}${start1}..${seqLen}`)
           );
         }
         if (seg.end > 0) {
-          formattedSegs.push(wrapPart(seg.end === 1 ? "1" : `1..${seg.end}`));
+          formattedSegs.push(wrapPart(seg.end === 1 ? `${rightP}1` : `1..${rightP}${seg.end}`));
         }
       } else {
-        formattedSegs.push(wrapPart(`${seg.start + 1}..${seg.end}`));
+        formattedSegs.push(wrapPart(`${leftP}${seg.start + 1}..${rightP}${seg.end}`));
       }
       continue;
     }
@@ -300,16 +395,20 @@ export function formatGenBankLocation(
     const start1 = seg.start + 1;
     const end1 = seg.end;
     if (start1 === end1) {
-      formattedSegs.push(wrapPart(`${start1}`));
+      const singleP = leftP || rightP;
+      formattedSegs.push(wrapPart(`${singleP}${start1}`));
     } else {
-      formattedSegs.push(wrapPart(`${start1}..${end1}`));
+      formattedSegs.push(wrapPart(`${leftP}${start1}..${rightP}${end1}`));
     }
   }
 
+  const op = locOperator === "order" || locOperator === "bond" ? locOperator : "join";
   const base =
     formattedSegs.length === 1
-      ? formattedSegs[0]
-      : `join(${formattedSegs.join(",")})`;
+      ? op === "bond"
+        ? `bond(${formattedSegs[0]})`
+        : formattedSegs[0]
+      : `${op}(${formattedSegs.join(",")})`;
 
   if (useMixedStrands) {
     return base;
@@ -375,14 +474,16 @@ export function parseFeatureTableLines(
           }
         }
       } else if (qKey) {
-        // Continuation line: preserve split `""` pairs across wrapped lines; join with space for text or no space for translation
+        // Continuation line: preserve split `""` pairs and wrapped unquoted parenthesized qualifiers (e.g. `/transl_except=(...,\n aa:Sec)`)
         const isSplitQuotePair =
           qKey !== "translation" &&
           qVal.startsWith('"') &&
           qVal.length > 1 &&
           qVal.endsWith('"') &&
           trimmed.startsWith('"');
-        const sep = qKey === "translation" || isSplitQuotePair ? "" : " ";
+        const isUnquotedParen = !qVal.startsWith('"') && qVal.startsWith("(");
+        const sep =
+          qKey === "translation" || isSplitQuotePair || isUnquotedParen ? "" : " ";
         qVal += sep + trimmed;
         if (qVal.startsWith('"')) {
           const withoutEscaped = qVal.slice(1).replace(/""/g, "");
@@ -396,6 +497,15 @@ export function parseFeatureTableLines(
     if (parsedLoc.segmentStrands) {
       qualifiers._gb_segment_strands = parsedLoc.segmentStrands.map(String);
     }
+    if (parsedLoc.segmentAccessions) {
+      qualifiers._gb_remote_accessions = parsedLoc.segmentAccessions.map((a) => a ?? "");
+    }
+    if (parsedLoc.operator) {
+      qualifiers._gb_loc_op = [parsedLoc.operator];
+    }
+    if (parsedLoc.segmentPartials) {
+      qualifiers._gb_segment_partials = parsedLoc.segmentPartials;
+    }
     let type = normalizeFeatureType(currentKey);
     if (currentKey.toLowerCase() === "repeat_region") {
       const hintText = [
@@ -408,9 +518,11 @@ export function parseFeatureTableLines(
         .join(" ");
       if (/\bltr\b|long[\s_-]+terminal[\s_-]+repeat/i.test(hintText)) {
         type = "LTR";
-      } else {
-        qualifiers._gb_key = [currentKey];
       }
+    }
+    // Preserve exact original INSDC/GenPept feature key whenever normalization maps to a different canonical type
+    if (currentKey !== type && isValidInsdcFeatureKey(currentKey)) {
+      qualifiers._gb_key = [currentKey];
     }
 
     const cleanLabel = qualifiers.label?.[0]?.trim() || undefined;
@@ -421,7 +533,7 @@ export function parseFeatureTableLines(
       qualifiers.gene?.[0]?.trim() ||
       qualifiers.product?.[0]?.trim() ||
       qualifiers.standard_name?.[0]?.trim() ||
-      qualifiers.note?.[0]?.trim().slice(0, 48) ||
+      qualifiers.note?.[0]?.trim().slice(0, 48).trim() ||
       currentKey;
 
     const label = cleanLabel || cleanApeLabel;
@@ -508,9 +620,11 @@ function parseSingleGenBankRecord(
   const organismLines: string[] = [];
   const referenceLines: string[] = [];
   const comments: string[] = [];
+  const contigLines: string[] = [];
   const featureLines: string[] = [];
   const seqParts: string[] = [];
   const tags: string[] = [];
+  let declaredLength = 0;
 
   let section:
     | "header"
@@ -520,6 +634,7 @@ function parseSingleGenBankRecord(
     | "organism"
     | "reference"
     | "comment"
+    | "contig"
     | "features"
     | "origin" = "header";
 
@@ -532,12 +647,9 @@ function parseSingleGenBankRecord(
       continue;
     }
 
-    // Outside ORIGIN: column-0 `//` or lightly-indented `   //` ends the record
-    // (never matching 21-space indented qualifier continuation lines inside FEATURES).
-    if (
-      /^\s*\/\/\s*$/.test(line) &&
-      (section !== "features" || /^ {0,4}\/\/\s*$/.test(line))
-    ) {
+    // Outside ORIGIN: only column-0 or lightly-indented (`0..4` spaces) `//` ends the record,
+    // so 12-space COMMENT/REFERENCE continuations and 21-space FEATURES continuations containing `//` never truncate it.
+    if (/^ {0,4}\/\/\s*$/.test(line)) {
       break;
     }
 
@@ -551,6 +663,10 @@ function parseSingleGenBankRecord(
       // so locus names like `AA`, `RNA`, or `circular_test` never trigger false classification.
       const locusRest = line.replace(/^LOCUS\s+\S+/i, "");
       const lowerRest = locusRest.toLowerCase();
+      const lenMatch = /\b(\d+)\s+(?:bp|aa)\b/i.exec(locusRest);
+      if (lenMatch) {
+        declaredLength = parseInt(lenMatch[1], 10);
+      }
       if (lowerRest.includes("circular")) {
         topology = "circular";
       } else if (lowerRest.includes("linear")) {
@@ -616,6 +732,12 @@ function parseSingleGenBankRecord(
       continue;
     }
 
+    if (line.startsWith("CONTIG")) {
+      section = "contig";
+      contigLines.push(line.slice(6).trim());
+      continue;
+    }
+
     if (line.startsWith("FEATURES")) {
       section = "features";
       continue;
@@ -643,6 +765,8 @@ function parseSingleGenBankRecord(
       referenceLines.push(line);
     } else if (section === "comment" && line.startsWith(" ")) {
       comments.push(line.trim());
+    } else if (section === "contig" && line.startsWith(" ")) {
+      contigLines.push(line.trim());
     } else if (section === "features") {
       featureLines.push(line);
     }
@@ -708,13 +832,20 @@ function parseSingleGenBankRecord(
   if (comments.length > 0) {
     customFields.gb_comments = commentBlock;
   }
+  const contigStr = contigLines.join("").trim();
+  if (contigStr) {
+    customFields.gb_contig = contigStr;
+    if (sequence.length === 0 && declaredLength > 0) {
+      customFields.gb_declared_length = String(declaredLength);
+    }
+  }
   if (Object.keys(customFields).length > 0) {
     construct.metadata.customFields = customFields;
   }
 
   construct.features = parseFeatureTableLines(
     featureLines,
-    sequence.length,
+    sequence.length || declaredLength,
     topology === "circular"
   );
   return construct;
@@ -740,10 +871,7 @@ function splitGenBankRecords(text: string): string[] {
       continue;
     }
 
-    if (
-      /^\s*\/\/\s*$/.test(line) &&
-      (!inFeatures || /^ {0,4}\/\/\s*$/.test(line))
-    ) {
+    if (/^ {0,4}\/\/\s*$/.test(line)) {
       if (current.length > 0) {
         records.push(current.join("\n"));
         current = [];
@@ -830,7 +958,95 @@ export const VALUELESS_GENBANK_QUALIFIERS = new Set([
   "environmental_sample",
   "germline",
   "virion",
+  "citation",
 ]);
+
+/** Return true if an INSDC qualifier key+value should be emitted without surrounding quotes. */
+export function isUnquotedInsdcQualifier(safeKey: string, value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  switch (safeKey) {
+    case "transl_table":
+      return /^\d+$/.test(trimmed);
+    case "codon_start":
+      return /^[123]$/.test(trimmed);
+    case "transl_except":
+    case "anticodon":
+      return trimmed.startsWith("(") && trimmed.endsWith(")");
+    case "citation":
+      return /^\[\d+\]$/.test(trimmed);
+    case "rpt_type":
+      return /^[a-z][a-z0-9_]*$/i.test(trimmed);
+    default:
+      return false;
+  }
+}
+
+/** Wrap a GenBank/EMBL location or CONTIG expression at commas to stay within maxCols (80). */
+export function wrapInsdcLocation(
+  prefix: string,
+  loc: string,
+  contIndent: string,
+  maxCols = 80
+): string[] {
+  if (prefix.length + loc.length <= maxCols) {
+    return [`${prefix}${loc}`];
+  }
+  const out: string[] = [];
+  let currentPrefix = prefix;
+  let remaining = loc;
+  while (currentPrefix.length + remaining.length > maxCols) {
+    const budget = maxCols - currentPrefix.length;
+    // Prefer breaking right after a comma within budget
+    let commaIdx = remaining.lastIndexOf(",", Math.max(0, budget - 1));
+    if (commaIdx <= 0) {
+      // No comma within budget: look for the next comma to avoid splitting numbers/identifiers
+      commaIdx = remaining.indexOf(",");
+      if (commaIdx === -1) break;
+    }
+    out.push(currentPrefix + remaining.slice(0, commaIdx + 1));
+    remaining = remaining.slice(commaIdx + 1);
+    currentPrefix = contIndent;
+  }
+  if (remaining.length > 0) {
+    out.push(currentPrefix + remaining);
+  }
+  return out;
+}
+
+/** Wrap an unquoted INSDC qualifier (e.g. `/anticodon=(pos:...,aa:...)`) at commas within maxCols. */
+export function wrapUnquotedInsdcQualifier(
+  indent: string,
+  safeKey: string,
+  value: string,
+  maxCols = 80
+): string[] {
+  const cleanVal = value.replace(/\r?\n+/g, "").trim();
+  const full = `/${safeKey}=${cleanVal}`;
+  if (indent.length + full.length <= maxCols) {
+    return [`${indent}${full}`];
+  }
+  const maxWidth = maxCols - indent.length;
+  const out: string[] = [];
+  let remaining = full;
+  const minPrefixSplit = safeKey.length + 2; // after `/key=`
+  let isFirst = true;
+  while (remaining.length > maxWidth) {
+    const startSearch = isFirst ? minPrefixSplit : 1;
+    let commaIdx = remaining.lastIndexOf(",", maxWidth - 1);
+    if (commaIdx < startSearch) {
+      commaIdx = remaining.indexOf(",", startSearch);
+      if (commaIdx === -1) break;
+    }
+    out.push(indent + remaining.slice(0, commaIdx + 1));
+    remaining = remaining.slice(commaIdx + 1);
+    isFirst = false;
+  }
+  if (remaining.length > 0) {
+    out.push(indent + remaining);
+  }
+  return out;
+}
 
 function wrapGenBankQualifier(key: string, value: string): string[] {
   const safeKey = sanitizeInsdcQualifierKey(key);
@@ -847,8 +1063,8 @@ function wrapGenBankQualifier(key: string, value: string): string[] {
     return [`${indent}/${safeKey}`];
   }
 
-  if (safeKey === "transl_table" && /^\d+$/.test(normalized.trim())) {
-    return [`${indent}/${safeKey}=${normalized.trim()}`];
+  if (isUnquotedInsdcQualifier(safeKey, normalized)) {
+    return wrapUnquotedInsdcQualifier(indent, safeKey, normalized, 80);
   }
 
   if (safeKey === "translation") {
@@ -911,12 +1127,29 @@ function emitIndentedHeaderField(
   lines: string[],
   prefix: string,
   value: string,
-  contIndent = "            "
+  contIndent = "            ",
+  maxCols = 80
 ): void {
   const parts = value.replace(/\r\n?/g, "\n").split("\n");
-  lines.push(`${prefix}${parts[0]}`);
-  for (let i = 1; i < parts.length; i++) {
-    lines.push(`${contIndent}${parts[i]}`);
+  for (let i = 0; i < parts.length; i++) {
+    let currentPrefix = i === 0 ? prefix : contIndent;
+    let remaining = parts[i];
+    if (remaining.length === 0) {
+      lines.push(currentPrefix.trimEnd());
+      continue;
+    }
+    while (currentPrefix.length + remaining.length > maxCols) {
+      const budget = maxCols - currentPrefix.length;
+      let splitIdx = remaining.lastIndexOf(" ", budget);
+      if (splitIdx <= 0) {
+        splitIdx = remaining.indexOf(" ", Math.max(1, budget));
+        if (splitIdx === -1) break;
+      }
+      lines.push(`${currentPrefix}${remaining.slice(0, splitIdx)}`);
+      remaining = remaining.slice(splitIdx + 1);
+      currentPrefix = contIndent;
+    }
+    lines.push(`${currentPrefix}${remaining}`);
   }
 }
 
@@ -947,8 +1180,19 @@ export function writeGenBank(
   const topoStr = construct.topology === "circular" ? "circular" : "linear";
   const dateStr = formatGenBankDate(construct.metadata.updatedAt);
 
+  const declaredLenNum =
+    construct.sequence.length === 0 && cf?.gb_contig && cf?.gb_declared_length
+      ? parseInt(cf.gb_declared_length, 10)
+      : 0;
+  const locusLength =
+    construct.sequence.length > 0
+      ? construct.sequence.length
+      : Number.isFinite(declaredLenNum) && declaredLenNum > 0
+        ? declaredLenNum
+        : 0;
+
   lines.push(
-    `LOCUS       ${locusName.padEnd(16)} ${String(construct.sequence.length).padStart(11)} ${unit}    ${molStr.padEnd(7)} ${topoStr.padEnd(8)} SYN ${dateStr}`
+    `LOCUS       ${locusName.padEnd(16)} ${String(locusLength).padStart(11)} ${unit}    ${molStr.padEnd(7)} ${topoStr.padEnd(8)} SYN ${dateStr}`
   );
   const defText = construct.description
     ? construct.description.endsWith(".")
@@ -1002,10 +1246,12 @@ export function writeGenBank(
 
   for (const f of construct.features) {
     const origKey = f.qualifiers?._gb_key?.[0];
+    const defaultInsdcKey =
+      f.type === "signal_peptide" ? "sig_peptide" : f.type;
     const keyStr =
       origKey && isValidInsdcFeatureKey(origKey) && normalizeFeatureType(origKey) === f.type
         ? origKey
-        : f.type;
+        : defaultInsdcKey;
     // Never truncate 16-18 char keys like `recombination_site`; widen separator when >= 16 chars.
     const key = keyStr.length >= 16 ? `${keyStr} ` : keyStr.padEnd(16);
     const rawSegStrands = f.qualifiers?._gb_segment_strands;
@@ -1015,14 +1261,30 @@ export function writeGenBank(
       rawSegStrands.every((s) => s === "1" || s === "-1")
         ? rawSegStrands.map((s) => (s === "-1" ? -1 : 1) as 1 | -1)
         : undefined;
+    const rawRemoteAccs = f.qualifiers?._gb_remote_accessions;
+    const remoteAccs =
+      rawRemoteAccs && rawRemoteAccs.length === f.segments.length
+        ? rawRemoteAccs.map((a) => a || undefined)
+        : undefined;
+    const rawOp = f.qualifiers?._gb_loc_op?.[0];
+    const locOperator =
+      rawOp === "order" || rawOp === "bond" ? rawOp : undefined;
+    const rawPartials = f.qualifiers?._gb_segment_partials;
+    const segPartials =
+      rawPartials && rawPartials.length === f.segments.length
+        ? rawPartials
+        : undefined;
     const loc = formatGenBankLocation(
       f.segments,
       f.strand,
-      construct.sequence.length,
+      locusLength,
       construct.topology,
-      segStrands
+      segStrands,
+      remoteAccs,
+      locOperator,
+      segPartials
     );
-    lines.push(`     ${key}${loc}`);
+    lines.push(...wrapInsdcLocation(`     ${key}`, loc, " ".repeat(21), 80));
 
     const emitted = new Set<string>(["_gb_key"]);
     const labelValue = f.label || f.name;
@@ -1032,7 +1294,13 @@ export function writeGenBank(
     if (f.notes !== undefined) {
       emitted.add("note");
       if (f.notes.length > 0) {
-        lines.push(...wrapGenBankQualifier("note", f.notes));
+        const noteEntries = f.notes
+          .replace(/\r\n?/g, "\n")
+          .split("\n")
+          .filter((n) => n.trim().length > 0);
+        for (const noteEntry of noteEntries) {
+          lines.push(...wrapGenBankQualifier("note", noteEntry));
+        }
       }
     }
     if (f.translationTable) {
@@ -1110,15 +1378,26 @@ export function writeGenBank(
     }
   }
 
-  lines.push("ORIGIN");
-  const seqLower = construct.sequence.toLowerCase();
-  for (let i = 0; i < seqLower.length; i += 60) {
-    const idxStr = String(i + 1).padStart(9);
-    const chunks: string[] = [];
-    for (let j = i; j < Math.min(i + 60, seqLower.length); j += 10) {
-      chunks.push(seqLower.slice(j, j + 10));
+  if (construct.sequence.length === 0 && cf?.gb_contig) {
+    lines.push(
+      ...wrapInsdcLocation(
+        "CONTIG      ",
+        cf.gb_contig.replace(/\s+/g, ""),
+        "            ",
+        80
+      )
+    );
+  } else {
+    lines.push("ORIGIN");
+    const seqLower = construct.sequence.toLowerCase();
+    for (let i = 0; i < seqLower.length; i += 60) {
+      const idxStr = String(i + 1).padStart(9);
+      const chunks: string[] = [];
+      for (let j = i; j < Math.min(i + 60, seqLower.length); j += 10) {
+        chunks.push(seqLower.slice(j, j + 10));
+      }
+      lines.push(`${idxStr} ${chunks.join(" ")}`);
     }
-    lines.push(`${idxStr} ${chunks.join(" ")}`);
   }
   lines.push("//");
 

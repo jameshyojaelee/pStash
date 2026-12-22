@@ -234,8 +234,12 @@ describe("Real-world Biopython vendor corpus", () => {
     );
     expect(hyb.sequence).toHaveLength(2414);
     expect(hyb.primers).toHaveLength(2);
-    expect(hyb.primers[0].start).toBe(496);
-    expect(hyb.primers[0].end).toBe(515);
+    // SnapGene <BindingSite location="497-515"> is 0-based inclusive -> [497, 516) matching annealedBases
+    expect(hyb.primers[0].start).toBe(497);
+    expect(hyb.primers[0].end).toBe(516);
+    expect(hyb.sequence.slice(hyb.primers[0].start, hyb.primers[0].end)).toBe(
+      "CTCGAGGAAAAGCTTCAAC"
+    );
     expect(hyb.primers[0].strand).toBe(1);
     expect(hyb.primers[0].tm).toBe(55);
     expect(hyb.primers[1].tm).toBe(55);
@@ -513,8 +517,8 @@ describe("Wave 1 16-bug torture & edge-case regressions", () => {
 </Features>`;
     const primerXml = `<Primers>
   <Primer name="CrossStrand" sequence="ATGCGTACGT">
-    <BindingSite location="91-100" boundStrand="0" annealedBases="ATGCGTACGT" meltingTemperature="62.5"/>
-    <BindingSite location="1-10" boundStrand="1" annealedBases="ATGCGTACGT" meltingTemperature="41.0"/>
+    <BindingSite location="90-99" boundStrand="0" annealedBases="ATGCGTACGT" meltingTemperature="62.5"/>
+    <BindingSite location="0-9" boundStrand="1" annealedBases="ATGCGTACGT" meltingTemperature="41.0"/>
   </Primer>
 </Primers>`;
     const sgBuf = concatBytes([

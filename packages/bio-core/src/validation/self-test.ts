@@ -450,7 +450,7 @@ export function runScientificSelfTest(): ScientificSelfTestReport {
         });
         const gib = cloneGibsonAssembly({
           parts: [
-            { construct: parent, label: "WrapPart" },
+            { construct: parent, start: 120, end: 36, label: "WrapPart" },
             { construct: bb, label: "BB" },
           ],
           outputTopology: "circular",

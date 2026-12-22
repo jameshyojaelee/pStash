@@ -1,4 +1,5 @@
 import { reverseComplement, type Construct, type Feature, type FeatureType } from "@pstash/bio-core";
+import { saveDataUrlFile, saveExportFile } from "../../lib/file-export";
 
 export type PanelThemeMode = "dark" | "light";
 
@@ -418,24 +419,9 @@ export function downloadTextFile(
   filename: string,
   mimeType = "text/plain;charset=utf-8"
 ): void {
-  if (typeof document === "undefined" || typeof URL === "undefined") return;
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  void saveExportFile({ filename, content, mimeType });
 }
 
 export function downloadDataUrl(dataUrl: string, filename: string): void {
-  if (typeof document === "undefined") return;
-  const a = document.createElement("a");
-  a.href = dataUrl;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  void saveDataUrlFile(dataUrl, filename);
 }

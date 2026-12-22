@@ -104,15 +104,21 @@ export function checkDoubleDigestCompatibility(
   }
 
   // Track which raw names explicitly requested `-HF` / `-HFv2` high-fidelity variants
+  const normalizeEnzymeQuery = (raw: string): string =>
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/\s*\(hf\)\s*$/i, "")
+      .replace(/(?:[-_\s]+(?:hfv\d+|hf-v\d+|hf|v\d+|fastdigest|fd))+$/i, "")
+      .replace(/^fastdigest\s+/i, "")
+      .replace(/^fd\s+/i, "")
+      .trim();
+
   const hfRequested = new Set<string>();
   for (const raw of enzymeNames) {
     const trimmed = raw.trim();
     if (/[-_ ]hf(?:[-_ ]?v\d+)?$/i.test(trimmed) || /\(hf\)\s*$/i.test(trimmed)) {
-      const base = trimmed
-        .replace(/\s*\(hf\)\s*$/i, "")
-        .replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "")
-        .toLowerCase();
-      hfRequested.add(base);
+      hfRequested.add(normalizeEnzymeQuery(trimmed));
     }
   }
 
@@ -159,11 +165,7 @@ export function checkDoubleDigestCompatibility(
   // Flag any unrecognized enzyme names cleanly
   const resolvedLower = new Set(resolved.map((e) => e.name.toLowerCase()));
   for (const raw of enzymeNames) {
-    const clean = raw
-      .trim()
-      .toLowerCase()
-      .replace(/\s*\(hf\)\s*$/i, "")
-      .replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "");
+    const clean = normalizeEnzymeQuery(raw);
     if (clean && !resolvedLower.has(clean)) {
       const matchedViaIso = resolved.some((e) =>
         e.isoschizomers?.some((iso) => iso.toLowerCase() === clean),
@@ -179,7 +181,7 @@ export function checkDoubleDigestCompatibility(
   const incubationTempC = incubationTempsC.length === 1 ? incubationTempsC[0] : null;
 
   // Determine buffer compatibility
-  let recommendedBuffer = "rCutSmart";
+  let recommendedBuffer = resolved.length === 0 ? "Unknown" : "rCutSmart";
   let bufferConflict = false;
 
   if (buffers.size === 1) {
@@ -224,7 +226,7 @@ export function checkDoubleDigestCompatibility(
   }
 
   const sequentialRequired = bufferConflict || tempMismatch;
-  const compatible = !sequentialRequired;
+  const compatible = resolved.length > 0 && !sequentialRequired;
 
   return {
     compatible,

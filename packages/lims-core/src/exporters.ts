@@ -208,10 +208,15 @@ export function exportEchoWorklistCsv(
     "Registry ID",
   ];
 
-  const rows = tasks.map((task) => {
+  const rows = tasks.map((task, idx) => {
     const rawNl = task.volumeUl * 1000;
     // Echo acoustic droplets are multiples of 2.5 nL
     const quantizedNl = Math.round(rawNl / 2.5) * 2.5;
+    if (rawNl < 2.5 || quantizedNl <= 0) {
+      throw new Error(
+        `Invalid Echo transfer volume at task ${idx + 1} (${task.volumeUl} uL): below minimum Echo droplet resolution of 2.5 nL (0.0025 uL).`
+      );
+    }
     const volNum = Number.isInteger(quantizedNl)
       ? quantizedNl
       : Number(quantizedNl.toFixed(1));
@@ -234,6 +239,25 @@ export function exportEchoWorklistCsv(
   return [headers.join(","), ...rows].join("\n");
 }
 
+const ALLOWED_OPENTRONS_ROBOT_TYPES = new Set(["OT-2", "Flex"]);
+const ALLOWED_OPENTRONS_API_LEVELS = new Set(["2.16", "2.19", "2.20"]);
+const ALLOWED_OPENTRONS_MOUNTS = new Set(["left", "right"]);
+const OT2_DECK_SLOTS = ["1", "4", "7", "10", "2", "5", "8", "11", "3", "6", "9"];
+const FLEX_DECK_SLOTS = [
+  "C1",
+  "B1",
+  "A1",
+  "D1",
+  "C2",
+  "B2",
+  "A2",
+  "D2",
+  "C3",
+  "B3",
+  "A3",
+  "D3",
+];
+
 /**
  * Generate a complete, runnable Opentrons OT-2 or Flex Python Protocol API v2 script.
  */
@@ -243,10 +267,25 @@ export function exportOpentronsPython(
 ): string {
   assertValidTransferTasks(tasks);
   const robotType = options.robotType ?? "OT-2";
+  if (!ALLOWED_OPENTRONS_ROBOT_TYPES.has(robotType)) {
+    throw new Error(
+      `Invalid Opentrons robotType "${String(robotType)}": expected "OT-2" or "Flex".`
+    );
+  }
   const apiLevel = options.apiLevel ?? (robotType === "Flex" ? "2.19" : "2.16");
+  if (!ALLOWED_OPENTRONS_API_LEVELS.has(apiLevel)) {
+    throw new Error(
+      `Invalid Opentrons apiLevel "${String(apiLevel)}": expected one of ${Array.from(ALLOWED_OPENTRONS_API_LEVELS).join(", ")}.`
+    );
+  }
   const protocolName = options.protocolName ?? "pStash LIMS Cherry-Pick & Normalization";
   const author = options.author ?? "pStash LIMS";
   const mount = options.pipetteMount ?? "left";
+  if (!ALLOWED_OPENTRONS_MOUNTS.has(mount)) {
+    throw new Error(
+      `Invalid Opentrons pipetteMount "${String(mount)}": expected "left" or "right".`
+    );
+  }
   const mixAfter = options.mixAfter ?? true;
 
   const maxVol = tasks.reduce((acc, t) => Math.max(acc, t.volumeUl), 0);
@@ -276,15 +315,46 @@ export function exportOpentronsPython(
   const sourceSlot = options.sourceSlot ?? (robotType === "Flex" ? "C2" : "2");
   const destSlot = options.destinationSlot ?? (robotType === "Flex" ? "C3" : "3");
 
+  const numTipRacks = Math.max(1, Math.ceil(tasks.length / 96));
+  const allDeckSlots = robotType === "Flex" ? FLEX_DECK_SLOTS : OT2_DECK_SLOTS;
+  const reservedSlots = new Set([sourceSlot, destSlot]);
+  const tiprackSlots: string[] = [tiprackSlot];
+  for (const slot of allDeckSlots) {
+    if (tiprackSlots.length >= numTipRacks) break;
+    if (slot !== tiprackSlot && !reservedSlots.has(slot)) {
+      tiprackSlots.push(slot);
+    }
+  }
+  if (tiprackSlots.length < numTipRacks) {
+    throw new Error(
+      `Protocol requires ${numTipRacks} tip racks for ${tasks.length} transfers with new_tip="always", exceeding available ${robotType} deck slots (${tiprackSlots.length}).`
+    );
+  }
+
+  const tiprackVarNames =
+    numTipRacks === 1
+      ? ["tiprack"]
+      : tiprackSlots.map((_, idx) => `tiprack_${idx + 1}`);
+  const tiprackLoadLines = tiprackSlots.map(
+    (slot, idx) =>
+      `    ${tiprackVarNames[idx]} = protocol.load_labware("${pyEscape(tiprackLoadName)}", "${pyEscape(slot)}")`
+  );
+
   const transferLines = tasks.map((task, idx) => {
+    const formattedVol = Number(task.volumeUl.toFixed(2));
+    if (formattedVol <= 0) {
+      throw new Error(
+        `Invalid Opentrons transfer volume at task ${idx + 1} (${task.volumeUl} uL): rounds to 0 uL at 0.01 uL protocol resolution.`
+      );
+    }
     const label = [task.registryId, task.sampleName].filter(Boolean).join(" - ");
     const comment = label ? `    # ${idx + 1}. ${pyEscape(label)}` : `    # Transfer ${idx + 1}`;
-    const mixArg = mixAfter
-      ? `, mix_after=(3, ${Math.min(50, Math.max(2, Number((task.volumeUl * 0.8).toFixed(1))))})`
-      : "";
+    const rawMix = Number((task.volumeUl * 0.8).toFixed(2));
+    const mixVol = Math.min(50, formattedVol, rawMix > 0 ? rawMix : formattedVol);
+    const mixArg = mixAfter ? `, mix_after=(3, ${mixVol})` : "";
     return [
       comment,
-      `    pipette.transfer(${Number(task.volumeUl.toFixed(2))}, source_plate["${pyEscape(task.sourceWell)}"], dest_plate["${pyEscape(task.destinationWell)}"], new_tip="always"${mixArg})`,
+      `    pipette.transfer(${formattedVol}, source_plate["${pyEscape(task.sourceWell)}"], dest_plate["${pyEscape(task.destinationWell)}"], new_tip="always"${mixArg})`,
     ].join("\n");
   });
 
@@ -302,17 +372,17 @@ export function exportOpentronsPython(
     `}`,
     ``,
     `requirements = {`,
-    `    "robotType": "${robotType}",`,
-    `    "apiLevel": "${apiLevel}",`,
+    `    "robotType": "${pyEscape(robotType)}",`,
+    `    "apiLevel": "${pyEscape(apiLevel)}",`,
     `}`,
     ``,
     ``,
     `def run(protocol: protocol_api.ProtocolContext) -> None:`,
-    `    tiprack = protocol.load_labware("${pyEscape(tiprackLoadName)}", "${pyEscape(tiprackSlot)}")`,
+    ...tiprackLoadLines,
     `    source_plate = protocol.load_labware("${pyEscape(sourceLabware)}", "${pyEscape(sourceSlot)}", label="Source Plate")`,
     `    dest_plate = protocol.load_labware("${pyEscape(destLabware)}", "${pyEscape(destSlot)}", label="Destination Plate")`,
     ``,
-    `    pipette = protocol.load_instrument("${pyEscape(pipetteName)}", mount="${mount}", tip_racks=[tiprack])`,
+    `    pipette = protocol.load_instrument("${pyEscape(pipetteName)}", mount="${pyEscape(mount)}", tip_racks=[${tiprackVarNames.join(", ")}])`,
     ``,
     ...(transferLines.length > 0
       ? transferLines
@@ -346,20 +416,26 @@ export function exportHamiltonWorklistCsv(
     "SampleName",
   ];
 
-  const rows = tasks.map((task) =>
-    [
+  const rows = tasks.map((task, idx) => {
+    const formattedVol = Number(task.volumeUl.toFixed(2));
+    if (formattedVol <= 0) {
+      throw new Error(
+        `Invalid Hamilton transfer volume at task ${idx + 1} (${task.volumeUl} uL): rounds to 0 uL at 0.01 uL worklist resolution.`
+      );
+    }
+    return [
       csvEscape(task.sourcePlateName ?? defaultSrcRack),
       csvEscape(task.sourceBarcode ?? ""),
       csvEscape(task.sourceWell),
       csvEscape(task.destinationPlateName ?? defaultDstRack),
       csvEscape(task.destinationBarcode ?? ""),
       csvEscape(task.destinationWell),
-      csvEscape(Number(task.volumeUl.toFixed(2))),
+      csvEscape(formattedVol),
       csvEscape(liquidClass),
       csvEscape(task.registryId ?? ""),
       csvEscape(task.sampleName ?? ""),
-    ].join(",")
-  );
+    ].join(",");
+  });
 
   return [headers.join(","), ...rows].join("\n");
 }

@@ -89,6 +89,10 @@ import {
   easeOutQuart,
   prefersReducedMotion,
 } from "./motion";
+import {
+  TouchGestureController,
+  createSyntheticContextMenuEvent,
+} from "./touch-gestures";
 
 export type TranslationTrackMode = "none" | "cds" | "frames_forward" | "frames_6";
 export type AminoAcidFormat = "1-letter" | "3-letter";
@@ -571,6 +575,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       moved: false,
     });
     const hoverRef = useRef<HoverInfo | null>(null);
+    const zoomScaleRef = useRef<number>(1);
+    const touchControllerRef = useRef<TouchGestureController | null>(null);
     const lastClickTargetRef = useRef<LastClickTarget | null>(null);
     const scrollbarHoveredRef = useRef<boolean>(false);
     const lastHoverBpRef = useRef<number | null>(null);
@@ -608,6 +614,14 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       maxScroll: number;
     } | null>(null);
 
+    const getLogicalSize = useCallback(() => {
+      const zoom = zoomScaleRef.current;
+      return {
+        width: sizeRef.current.width / zoom,
+        height: sizeRef.current.height / zoom,
+      };
+    }, []);
+
     const measureContainerSize = useCallback(() => {
       const container = containerRef.current;
       if (container) {
@@ -616,8 +630,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           sizeRef.current = { width: rect.width, height: rect.height };
         }
       }
-      return sizeRef.current;
-    }, []);
+      return getLogicalSize();
+    }, [getLogicalSize]);
 
     useEffect(() => {
       if (dragRef.current.mode !== "select") {
@@ -1244,7 +1258,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
     const pointToBp = useCallback(
       (x: number, y: number): number => {
-        const { width } = sizeRef.current;
+        const { width } = getLogicalSize();
         const m = propsRef.current.rowMetrics;
         const basesPerRow = getBasesPerRow(width);
         const row = Math.max(0, Math.floor((y + scrollRef.current.scrollTop) / m.rowHeight));
@@ -1258,14 +1272,14 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         );
         return rowColToBp(row, col, basesPerRow, propsRef.current.seqLength);
       },
-      [getBasesPerRow]
+      [getBasesPerRow, getLogicalSize]
     );
 
     const pointToCaretBp = useCallback(
       (x: number, y: number): number => {
         const len = propsRef.current.seqLength;
         if (len <= 0) return 0;
-        const { width } = sizeRef.current;
+        const { width } = getLogicalSize();
         const m = propsRef.current.rowMetrics;
         const basesPerRow = getBasesPerRow(width);
         const row = Math.max(0, Math.floor((y + scrollRef.current.scrollTop) / m.rowHeight));
@@ -1290,12 +1304,12 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const offset = x >= baseX + m.charWidth * 0.5 ? col + 1 : col;
         return Math.max(0, Math.min(len, rowStart + Math.min(rowLen, offset)));
       },
-      [getBasesPerRow]
+      [getBasesPerRow, getLogicalSize]
     );
 
     const ensureBpVisible = useCallback(
       (bp: number) => {
-        const { width, height } = sizeRef.current;
+        const { width, height } = getLogicalSize();
         const m = propsRef.current.rowMetrics;
         const basesPerRow = getBasesPerRow(width);
         const len = propsRef.current.seqLength;
@@ -1314,7 +1328,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           sc.targetScrollTop = Math.min(maxScroll, rowBottom - height);
         }
       },
-      [getBasesPerRow]
+      [getBasesPerRow, getLogicalSize]
     );
 
     const drawFrame = useCallback(
@@ -1322,13 +1336,20 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         rafIdRef.current = null;
         const canvas = canvasRef.current;
         if (!canvas) return;
-        const { width, height } = sizeRef.current;
-        if (width <= 0 || height <= 0) return;
+        const { width: rawWidth, height: rawHeight } = sizeRef.current;
+        if (rawWidth <= 0 || rawHeight <= 0) return;
 
         const dpr =
           typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 3) : 1;
-        const ctx = setupRetinaCanvas(canvas, width, height, { dpr, alpha: false });
+        const ctx = setupRetinaCanvas(canvas, rawWidth, rawHeight, { dpr, alpha: false });
         if (!ctx) return;
+
+        const zoom = zoomScaleRef.current;
+        if (zoom !== 1) {
+          ctx.scale(zoom, zoom);
+        }
+        const width = rawWidth / zoom;
+        const height = rawHeight / zoom;
 
         const frameNow = typeof nowTs === "number" ? nowTs : performance.now();
         const dt = computeFrameDtSec(frameNow, lastFrameTsRef.current);
@@ -2858,9 +2879,10 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
     );
 
     useEffect(() => {
+      const { width, height } = getLogicalSize();
       syncAnchoredScroll(
-        sizeRef.current.width,
-        sizeRef.current.height,
+        width,
+        height,
         rowMetrics.rowHeight
       );
       scheduleRender();
@@ -2882,6 +2904,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       basesPerRowProp,
       primerHybridization,
       rowMetrics.rowHeight,
+      getLogicalSize,
       syncAnchoredScroll,
       scheduleRender,
     ]);
@@ -2921,7 +2944,8 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const rect = container.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
           sizeRef.current = { width: rect.width, height: rect.height };
-          syncAnchoredScroll(rect.width, rect.height, propsRef.current.rowMetrics.rowHeight);
+          const { width, height } = getLogicalSize();
+          syncAnchoredScroll(width, height, propsRef.current.rowMetrics.rowHeight);
           scheduleRender();
         }
       };
@@ -2939,7 +2963,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           selectionEmitRafRef.current = null;
         }
       };
-    }, [scheduleRender, syncAnchoredScroll]);
+    }, [getLogicalSize, scheduleRender, syncAnchoredScroll]);
 
     // Distance-clamped smooth scrollToPosition glide + 600ms target row/base highlight pulse
     const scrollToPosition = useCallback(
@@ -3004,7 +3028,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           if (sel) scrollToPosition(sel.start, "smooth");
         },
         getVisibleRange: () => {
-          const { width, height } = sizeRef.current;
+          const { width, height } = getLogicalSize();
           const basesPerRow = getBasesPerRow(width);
           const v = computeVirtualRowMetrics(
             propsRef.current.seqLength,
@@ -3017,7 +3041,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           return { start: v.visibleBpStart, end: v.visibleBpEnd };
         },
       }),
-      [getBasesPerRow, scrollToPosition]
+      [getBasesPerRow, getLogicalSize, scrollToPosition]
     );
 
     // Zero-lag macOS trackpad wheel scrolling + damped discrete mouse-wheel scrolling
@@ -3029,25 +3053,26 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const sc = scrollRef.current;
         sc.glideActive = false;
 
-        const { width, height } = sizeRef.current;
+        const { width, height } = getLogicalSize();
         const basesPerRow = getBasesPerRow(width);
         const totalRows = Math.ceil(propsRef.current.seqLength / basesPerRow);
         const maxScroll = Math.max(0, totalRows * propsRef.current.rowMetrics.rowHeight - height);
 
         const w = wheelClassifierRef.current.classify(e);
+        const zoom = zoomScaleRef.current;
         if (w.mode === "trackpad" || prefersReducedMotion()) {
-          const next = Math.max(0, Math.min(maxScroll, sc.scrollTop + w.dy));
+          const next = Math.max(0, Math.min(maxScroll, sc.scrollTop + w.dy / zoom));
           sc.scrollTop = next;
           sc.targetScrollTop = next;
         } else {
-          const deltaPx = e.deltaMode === 1 ? e.deltaY * 32 : w.dy;
+          const deltaPx = (e.deltaMode === 1 ? e.deltaY * 32 : w.dy) / zoom;
           sc.targetScrollTop = Math.max(0, Math.min(maxScroll, sc.targetScrollTop + deltaPx));
         }
         scheduleRender();
       };
       canvas.addEventListener("wheel", onWheel, { passive: false });
       return () => canvas.removeEventListener("wheel", onWheel);
-    }, [getBasesPerRow, scheduleRender]);
+    }, [getBasesPerRow, getLogicalSize, scheduleRender]);
 
     const handlePointerDown = useCallback(
       (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -3055,8 +3080,31 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const canvas = canvasRef.current;
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
+        const rawX = e.clientX - rect.left;
+        const rawY = e.clientY - rect.top;
+
+        const touchRes = touchControllerRef.current?.handlePointerDown({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+          x: rawX,
+          y: rawY,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
+        if (touchRes?.consumed) {
+          if (touchRes.isPinching) {
+            try {
+              canvas.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
+        const zoom = zoomScaleRef.current;
+        const x = rawX / zoom;
+        const y = rawY / zoom;
         canvas.setPointerCapture(e.pointerId);
 
         // Scrollbar thumb drag OR track-click jump!
@@ -3156,8 +3204,24 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const canvas = canvasRef.current;
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
+        const rawX = e.clientX - rect.left;
+        const rawY = e.clientY - rect.top;
+
+        const touchRes = touchControllerRef.current?.handlePointerMove({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+          x: rawX,
+          y: rawY,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
+        if (touchRes?.consumed) {
+          return;
+        }
+
+        const zoom = zoomScaleRef.current;
+        const x = rawX / zoom;
+        const y = rawY / zoom;
         const drag = dragRef.current;
         drag.lastPointerX = x;
         drag.lastPointerY = y;
@@ -3264,9 +3328,26 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       (e: React.PointerEvent<HTMLCanvasElement>) => {
         const canvas = canvasRef.current;
         if (!canvas) return;
+
+        const touchRes = touchControllerRef.current?.handlePointerUp({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+        });
+        if (touchRes?.consumed) {
+          if (canvas.hasPointerCapture(e.pointerId)) {
+            try {
+              canvas.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
         const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
+        const zoom = zoomScaleRef.current;
+        const x = (e.clientX - rect.left) / zoom;
+        const y = (e.clientY - rect.top) / zoom;
         const drag = dragRef.current;
 
         if (drag.mode === "select" && drag.moved) {
@@ -3395,8 +3476,91 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       [emitThrottledSelection, scheduleRender]
     );
 
+    const handlePointerCancel = useCallback(
+      (e: React.PointerEvent<HTMLCanvasElement>) => {
+        touchControllerRef.current?.handlePointerCancel({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+        });
+        cancelActiveDrag(e);
+      },
+      [cancelActiveDrag]
+    );
+
+    // Wire Touch & Apple Pencil gesture controller (2-finger pinch zoom & scroll pan, 500ms long-press, palm rejection)
     useEffect(() => {
-      const onBlur = () => cancelActiveDrag();
+      const controller = new TouchGestureController({
+        canLongPress: () => Boolean(propsRef.current.onContextMenuCanvas),
+        onCancelSinglePointer: () => {
+          dragRef.current.mode = "none";
+          dragRef.current.moved = false;
+        },
+        onPinchMove: (delta) => {
+          const prevZoom = zoomScaleRef.current;
+          const nextZoom = Math.max(0.75, Math.min(1.75, prevZoom * delta.scaleFactor));
+          zoomScaleRef.current = nextZoom;
+
+          const logicalW = sizeRef.current.width / nextZoom;
+          const logicalH = sizeRef.current.height / nextZoom;
+          const rowH = propsRef.current.rowMetrics.rowHeight;
+          if (Math.abs(nextZoom - prevZoom) > 1e-4) {
+            syncAnchoredScroll(logicalW, logicalH, rowH);
+          }
+
+          const basesPerRow = getBasesPerRow(logicalW);
+          const totalRows =
+            propsRef.current.seqLength <= 0
+              ? 0
+              : Math.ceil(propsRef.current.seqLength / basesPerRow);
+          const maxScroll = Math.max(0, totalRows * rowH - logicalH);
+          const sc = scrollRef.current;
+          sc.glideActive = false;
+          const nextScroll = Math.max(
+            0,
+            Math.min(maxScroll, sc.scrollTop - delta.dy / nextZoom)
+          );
+          sc.scrollTop = nextScroll;
+          sc.targetScrollTop = nextScroll;
+          scheduleRender();
+        },
+        onLongPress: (evt) => {
+          const canvas = canvasRef.current;
+          const cb = propsRef.current.onContextMenuCanvas;
+          if (!canvas || !cb) return;
+          const synthetic = createSyntheticContextMenuEvent(canvas, evt.clientX, evt.clientY);
+          const zoom = zoomScaleRef.current;
+          const lx = evt.x / zoom;
+          const ly = evt.y / zoom;
+          if (lx < propsRef.current.rowMetrics.gutterWidth - 4) {
+            cb(synthetic, null);
+            return;
+          }
+          const bp = pointToBp(lx, ly);
+          const enz = hitTestRects(lx, ly, enzymeHitsRef.current, 1);
+          const feat = hitTestRects(lx, ly, featureHitsRef.current, 1);
+          const pr = hitTestRects(lx, ly, primerHitsRef.current, 2);
+          cb(synthetic, {
+            bp,
+            site: enz?.data,
+            feature: feat?.data,
+            primer: pr?.data.primer,
+          });
+        },
+      });
+      touchControllerRef.current = controller;
+      return () => {
+        controller.dispose();
+        if (touchControllerRef.current === controller) {
+          touchControllerRef.current = null;
+        }
+      };
+    }, [getBasesPerRow, pointToBp, scheduleRender, syncAnchoredScroll]);
+
+    useEffect(() => {
+      const onBlur = () => {
+        touchControllerRef.current?.reset();
+        cancelActiveDrag();
+      };
       window.addEventListener("blur", onBlur);
       return () => window.removeEventListener("blur", onBlur);
     }, [cancelActiveDrag]);
@@ -3423,8 +3587,9 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         const canvas = canvasRef.current;
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
+        const zoom = zoomScaleRef.current;
+        const x = (e.clientX - rect.left) / zoom;
+        const y = (e.clientY - rect.top) / zoom;
         if (x < propsRef.current.rowMetrics.gutterWidth - 4) {
           propsRef.current.onContextMenuCanvas(e, null);
           return;
@@ -3469,8 +3634,9 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
+      const zoom = zoomScaleRef.current;
+      const x = (e.clientX - rect.left) / zoom;
+      const y = (e.clientY - rect.top) / zoom;
       if (x < propsRef.current.rowMetrics.gutterWidth - 4) return;
 
       const enz = hitTestRects(x, y, enzymeHitsRef.current, 1);
@@ -3494,7 +3660,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
 
     const handleKeyDown = useCallback(
       (e: React.KeyboardEvent<HTMLCanvasElement>) => {
-        const { width, height } = sizeRef.current;
+        const { width, height } = getLogicalSize();
         const m = propsRef.current.rowMetrics;
         const basesPerRow = getBasesPerRow(width);
         const len = propsRef.current.seqLength;
@@ -3679,7 +3845,7 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
         sc.targetScrollTop = Math.max(0, Math.min(maxScroll, sc.targetScrollTop + delta));
         scheduleRender();
       },
-      [emitThrottledSelection, ensureBpVisible, getBasesPerRow, scheduleRender]
+      [emitThrottledSelection, ensureBpVisible, getBasesPerRow, getLogicalSize, scheduleRender]
     );
 
     return (
@@ -3693,10 +3859,11 @@ export const SequenceCanvas = forwardRef<SequenceCanvasHandle, SequenceCanvasPro
           role="application"
           tabIndex={0}
           className="block h-full w-full touch-none"
+          style={{ touchAction: "none" }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          onPointerCancel={cancelActiveDrag}
+          onPointerCancel={handlePointerCancel}
           onLostPointerCapture={cancelActiveDrag}
           onPointerLeave={handlePointerLeave}
           onDoubleClick={handleDoubleClick}

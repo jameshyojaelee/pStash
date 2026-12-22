@@ -13,6 +13,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { saveExportFile } from "../../lib/file-export";
 import {
   AtSign,
   BookOpen,
@@ -803,18 +804,24 @@ export const SplitNotebookView: React.FC<SplitNotebookViewProps> = ({
         .replace(/[^a-zA-Z0-9._-]+/g, "_")
         .replace(/^_+|_+$/g, "") || "lab-note";
     const text = serializeLabNoteMarkdown(activeNote);
-    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${slug}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    addToast({
-      kind: "success",
-      title: `Exported ${slug}.md`,
+    void saveExportFile({
+      filename: `${slug}.md`,
+      content: text,
+      mimeType: "text/markdown;charset=utf-8",
+    }).then((res) => {
+      if (res.status === "saved") {
+        addToast({
+          kind: "success",
+          title: `Exported ${slug}.md`,
+          ...(res.path ? { description: res.path } : {}),
+        });
+      } else if (res.status === "error") {
+        addToast({
+          kind: "error",
+          title: `Could not export ${slug}.md`,
+          description: res.error,
+        });
+      }
     });
   };
 

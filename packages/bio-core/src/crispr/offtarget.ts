@@ -664,17 +664,29 @@ function parseMultiFastaText(fastaText: string): ParsedFastaContig[] {
 }
 
 function extractGtfGene(attrs: string): string | undefined {
-  for (const key of ["gene_name", "gene", "Name", "gene_id", "ID"]) {
-    const idx = attrs.indexOf(key);
-    if (idx === -1) continue;
-    const rest = attrs.slice(idx + key.length).trimStart();
-    if (rest.startsWith("=")) {
-      const val = rest.slice(1).split(";")[0]?.replace(/^"|"$/g, "").trim();
-      if (val) return val;
-    } else {
-      const m = rest.match(/"([^"]+)"/);
-      if (m?.[1]) return m[1].trim();
+  // Parse semicolon-delimited GFF3 (`key=value`) and GTF (`key "value"`) attributes
+  // by exact key token so `Parent=gene-HI_RS00005` never falsely matches key `gene`.
+  const parsed = new Map<string, string>();
+  for (const rawPart of attrs.split(";")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const spaceIdx = part.search(/\s/);
+    if (eqIdx !== -1 && (spaceIdx === -1 || eqIdx < spaceIdx)) {
+      const k = part.slice(0, eqIdx).trim();
+      const v = part.slice(eqIdx + 1).trim().replace(/^"|"$/g, "").trim();
+      if (k && v && !parsed.has(k)) parsed.set(k, v);
+    } else if (spaceIdx !== -1) {
+      const k = part.slice(0, spaceIdx).trim();
+      const rest = part.slice(spaceIdx + 1).trim();
+      const qMatch = rest.match(/^"([^"]+)"/);
+      const v = (qMatch ? qMatch[1] : rest).trim();
+      if (k && v && !parsed.has(k)) parsed.set(k, v);
     }
+  }
+  for (const key of ["gene_name", "gene", "Name", "gene_id", "ID"]) {
+    const val = parsed.get(key);
+    if (val) return val;
   }
   return undefined;
 }
@@ -1266,7 +1278,9 @@ export function screenOffTargetsInFasta(
   options: FastaScreenOptions = {},
 ): WholeGenomeOffTargetReport[] {
   const casEnzyme = options.casEnzyme ?? guides[0]?.casEnzyme ?? "SpCas9";
-  const spec = CAS_ENZYMES[casEnzyme] ?? CAS_ENZYMES.SpCas9;
+  const spec = Object.prototype.hasOwnProperty.call(CAS_ENZYMES, casEnzyme)
+    ? CAS_ENZYMES[casEnzyme]
+    : CAS_ENZYMES.SpCas9;
   const includeNag = options.includeNag ?? true;
   const genomeId = options.genomeId ?? "custom_fasta";
 
@@ -1276,7 +1290,10 @@ export function screenOffTargetsInFasta(
   const sites: ContigPamSite[] = [];
   for (const contig of contigs) {
     const spans = gtfSpans.get(contig.name);
-    sites.push(...scanContigPamSites(contig, spec, includeNag, spans));
+    const contigSites = scanContigPamSites(contig, spec, includeNag, spans);
+    for (let i = 0; i < contigSites.length; i++) {
+      sites.push(contigSites[i]);
+    }
   }
 
   return screenSitesWithSeedIndex(

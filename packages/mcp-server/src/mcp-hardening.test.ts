@@ -1195,4 +1195,20 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("Batch 1: VaultManager.saveConstruct refuses to overwrite through an in-vault symlink", () => {
+    const localVault = new VaultManager(vaultDir);
+    const oligosPath = path.join(vaultDir, "oligos.json");
+    fs.writeFileSync(oligosPath, '{"oligos":[]}', "utf8");
+    const symPath = path.join(vaultDir, "evil_link.pstash.json");
+    fs.symlinkSync(oligosPath, symPath);
+    try {
+      expect(() =>
+        localVault.saveConstruct(PUC19_CONSTRUCT, { relativePath: "evil_link.pstash.json" }),
+      ).toThrow(/symlink/i);
+      expect(fs.readFileSync(oligosPath, "utf8")).toBe('{"oligos":[]}');
+    } finally {
+      if (fs.existsSync(symPath)) fs.unlinkSync(symPath);
+    }
+  });
 });

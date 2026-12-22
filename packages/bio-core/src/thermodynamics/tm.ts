@@ -151,23 +151,52 @@ export function computeOligoMolecularWeight(seq: string): number {
   return Math.max(0, round2(mw - SSDNA_OH_CORRECTION_DA));
 }
 
+function lookupMonomerExtinction(base: string): number {
+  const direct = EXTINCTION_MONOMER_260[base];
+  if (direct !== undefined) return direct;
+  const bases = IUPAC_EXPAND[base] ?? IUPAC_EXPAND.N;
+  let sum = 0;
+  for (const b of bases) {
+    sum += EXTINCTION_MONOMER_260[b] ?? 10750;
+  }
+  return sum / bases.length;
+}
+
+function lookupDimerExtinction(b1: string, b2: string): number {
+  const direct = EXTINCTION_DIMER_260[b1 + b2];
+  if (direct !== undefined) return direct;
+  const bases1 = IUPAC_EXPAND[b1] ?? IUPAC_EXPAND.N;
+  const bases2 = IUPAC_EXPAND[b2] ?? IUPAC_EXPAND.N;
+  let sum = 0;
+  let count = 0;
+  for (const x of bases1) {
+    for (const y of bases2) {
+      const val = EXTINCTION_DIMER_260[x + y];
+      if (val !== undefined) {
+        sum += val;
+        count++;
+      }
+    }
+  }
+  return count > 0 ? sum / count : 20400;
+}
+
 /**
  * Compute nearest-neighbor molar extinction coefficient ε260 in L/(mol·cm)
- * per Tataurov et al. (2008) / IDT OligoAnalyzer.
+ * per Tataurov et al. (2008) / IDT OligoAnalyzer, averaging over IUPAC ambiguity codes.
  */
 export function computeExtinctionCoeff260(seq: string): number {
   const clean = normalizeOligoSequence(seq);
   const n = clean.length;
   if (n === 0) return 0;
-  if (n === 1) return EXTINCTION_MONOMER_260[clean[0]] ?? 10750;
+  if (n === 1) return Math.round(lookupMonomerExtinction(clean[0]));
 
   let sum = 0;
   for (let i = 0; i < n - 1; i++) {
-    const pair = clean.slice(i, i + 2);
-    sum += EXTINCTION_DIMER_260[pair] ?? 20400;
+    sum += lookupDimerExtinction(clean[i], clean[i + 1]);
   }
   for (let i = 1; i < n - 1; i++) {
-    sum -= EXTINCTION_MONOMER_260[clean[i]] ?? 10750;
+    sum -= lookupMonomerExtinction(clean[i]);
   }
   return Math.round(sum);
 }
@@ -375,7 +404,8 @@ export function applyOwczarzySaltCorrection(
 
   if (freeMgM === 0 || ratioR < 0.22) {
     regime = "monovalent";
-    const safeMonM = Math.max(1e-6, monM);
+    // Owczarzy (2004) diverges as [Mon+] -> 0; guard monovalentMm <= 0 (with no Mg2+) to 1 mM floor
+    const safeMonM = monM > 0 ? Math.max(1e-4, monM) : 1e-3;
     const lnMon = Math.log(safeMonM);
     invTm =
       1 / tm1MKelvin +
@@ -420,9 +450,22 @@ export function applyOwczarzySaltCorrection(
  *
  * Defaults to the NEB Q5 profile unless `params.polymerase` is specified.
  */
-export function calculateTm(sequence: string, params?: ThermoParams): TmResult {
+export function calculateTm(
+  sequence: string,
+  params?: ThermoParams & { _customProfile?: PolymeraseProfile },
+): TmResult {
   const clean = normalizeOligoSequence(sequence);
-  const profile = getPolymeraseProfile(params?.polymerase ?? "q5");
+  const explicitSaltWithoutPolymerase =
+    params?.polymerase === undefined &&
+    params?._customProfile === undefined &&
+    (params?.monovalentMm !== undefined ||
+      params?.mg2Mm !== undefined ||
+      params?.dntpMm !== undefined);
+  const profile =
+    params?._customProfile ??
+    getPolymeraseProfile(
+      params?.polymerase ?? (explicitSaltWithoutPolymerase ? "basic" : "q5"),
+    );
   const length = clean.length;
   const gcPercent = round2(computeGcPercent(clean));
   const fGc = gcPercent / 100;
@@ -473,7 +516,8 @@ export function calculateTm(sequence: string, params?: ThermoParams): TmResult {
     const denom = dS1M + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor);
     const tm1MK = denom < 0 && dH < 0 ? (dH * 1000) / denom : KELVIN_OFFSET;
     const freeMgM = Math.max(0, mg2Mm - dntpMm) * 1e-3;
-    const eqMonM = Math.max(1e-6, monovalentMm * 1e-3 + 3.79 * Math.sqrt(freeMgM));
+    const rawEqMonM = Math.max(0, monovalentMm) * 1e-3 + 3.79 * Math.sqrt(freeMgM);
+    const eqMonM = rawEqMonM > 0 ? Math.max(1e-4, rawEqMonM) : 1e-3;
     tmKelvin = Math.max(1, tm1MK + 16.6 * Math.log10(eqMonM));
   } else {
     // SantaLucia (1998) NN + Owczarzy (2004/2008) salt correction
@@ -549,7 +593,28 @@ export function calculatePairTa(
     !("monovalentMolarityMm" in profileOrParams)
   ) {
     thermoParams = profileOrParams as ThermoParams;
-    profile = getPolymeraseProfile(thermoParams.polymerase ?? "q5");
+    const explicitSaltWithoutPol =
+      thermoParams.polymerase === undefined &&
+      (thermoParams.monovalentMm !== undefined ||
+        thermoParams.mg2Mm !== undefined ||
+        thermoParams.dntpMm !== undefined);
+    profile = getPolymeraseProfile(
+      thermoParams.polymerase ?? (explicitSaltWithoutPol ? "basic" : "q5"),
+    );
+  } else if (
+    profileOrParams &&
+    typeof profileOrParams === "object" &&
+    "monovalentMolarityMm" in profileOrParams
+  ) {
+    // Preserve custom PolymeraseProfile buffer/salt/conc/tmMethod verbatim instead of discarding it
+    profile = profileOrParams as PolymeraseProfile;
+    thermoParams = {
+      polymerase: profile.id,
+      monovalentMm: profile.monovalentMolarityMm,
+      mg2Mm: profile.mg2MolarityMm,
+      dntpMm: profile.dntpMolarityMm,
+      primerConcentrationNm: profile.primerConcentrationNm,
+    };
   } else {
     profile = getPolymeraseProfile(
       profileOrParams as PolymeraseId | PolymeraseProfile | string | undefined,
@@ -557,8 +622,8 @@ export function calculatePairTa(
     thermoParams = { polymerase: profile.id };
   }
 
-  const forwardTm = calculateTm(fwdSeq, { ...thermoParams, polymerase: profile.id });
-  const reverseTm = calculateTm(revSeq, { ...thermoParams, polymerase: profile.id });
+  const forwardTm = calculateTm(fwdSeq, { ...thermoParams, _customProfile: profile });
+  const reverseTm = calculateTm(revSeq, { ...thermoParams, _customProfile: profile });
   const minTm = Math.min(forwardTm.tm, reverseTm.tm);
   const tmDiff = round2(Math.abs(forwardTm.tm - reverseTm.tm));
 

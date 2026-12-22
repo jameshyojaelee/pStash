@@ -42,3 +42,7 @@ npm-debug.log*
 
 # Local social media promo export
 docs/assets/pstash-promo.gif
+
+# iOS Studio Module build
+dist-ios/
+packages/tauri-plugin-pstash/target/

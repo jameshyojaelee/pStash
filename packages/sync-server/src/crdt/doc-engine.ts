@@ -25,6 +25,7 @@ export interface CrdtBlockState {
   createdAt: LamportStamp;
   deleted: boolean;
   deletedAt?: LamportStamp;
+  isPlaceholder?: boolean;
   fields: Record<string, LwwRegister<unknown>>;
 }
 
@@ -260,13 +261,15 @@ export function applyCrdtOperations(
             kind: op.kind,
             createdAt: { ...op.stamp },
             deleted: false,
+            isPlaceholder: false,
             fields: createNullProtoRecord<LwwRegister<unknown>>(),
           };
           doc.blocks[op.blockId] = block;
-        } else if (compareStamps(op.stamp, block.createdAt) < 0) {
+        } else if (block.isPlaceholder || compareStamps(op.stamp, block.createdAt) < 0) {
           block.createdAt = { ...op.stamp };
           block.afterId = op.afterId;
           block.kind = op.kind;
+          block.isPlaceholder = false;
         }
         for (const [k, v] of Object.entries(op.fields)) {
           const existing = Object.prototype.hasOwnProperty.call(block.fields, k)
@@ -296,6 +299,7 @@ export function applyCrdtOperations(
             kind: "unknown",
             createdAt: { ...op.stamp },
             deleted: false,
+            isPlaceholder: true,
             fields: createNullProtoRecord<LwwRegister<unknown>>(),
           };
           doc.blocks[op.blockId] = block;
@@ -325,6 +329,7 @@ export function applyCrdtOperations(
             createdAt: { ...op.stamp },
             deleted: true,
             deletedAt: { ...op.stamp },
+            isPlaceholder: true,
             fields: createNullProtoRecord<LwwRegister<unknown>>(),
           };
           doc.blocks[op.blockId] = block;
@@ -381,33 +386,51 @@ export function materializeDocument(doc: CrdtDocumentState): MaterializedDocumen
   const ordered: MaterializedBlock[] = [];
   const visited = new Set<string>();
 
+  const visitBlock = (child: CrdtBlockState): void => {
+    if (visited.has(child.blockId)) return;
+    visited.add(child.blockId);
+    if (!child.deleted) {
+      const blkFields: Record<string, unknown> = {};
+      for (const k of Object.keys(child.fields).sort()) {
+        if (FORBIDDEN_CRDT_KEYS.has(k)) continue;
+        blkFields[k] = structuredClone(child.fields[k].value);
+      }
+      ordered.push({
+        blockId: child.blockId,
+        afterId: child.afterId,
+        kind: child.kind,
+        fields: blkFields,
+      });
+    }
+    dfs(child.blockId);
+  };
+
   const dfs = (parentKey: string): void => {
     const children = childrenByParent.get(parentKey);
     if (!children) return;
     for (const child of children) {
-      if (visited.has(child.blockId)) continue;
-      visited.add(child.blockId);
-      if (!child.deleted) {
-        const blkFields: Record<string, unknown> = {};
-        for (const k of Object.keys(child.fields).sort()) {
-          if (FORBIDDEN_CRDT_KEYS.has(k)) continue;
-          blkFields[k] = structuredClone(child.fields[k].value);
-        }
-        ordered.push({
-          blockId: child.blockId,
-          afterId: child.afterId,
-          kind: child.kind,
-          fields: blkFields,
-        });
-      }
-      dfs(child.blockId);
+      visitBlock(child);
     }
   };
 
   dfs(rootKey);
 
+  // Deterministically materialize any blocks participating in an afterId cycle
+  if (visited.size < allBlocks.length) {
+    const remaining = allBlocks
+      .filter((b) => !visited.has(b.blockId))
+      .sort((a, b) => {
+        const cmp = compareStamps(b.createdAt, a.createdAt);
+        if (cmp !== 0) return cmp;
+        return a.blockId.localeCompare(b.blockId);
+      });
+    for (const blk of remaining) {
+      visitBlock(blk);
+    }
+  }
+
   const vectorClock: VectorClock = {};
-  for (const k of Object.keys(doc.vectorClock)) {
+  for (const k of Object.keys(doc.vectorClock).sort()) {
     if (FORBIDDEN_CRDT_KEYS.has(k)) continue;
     vectorClock[k] = doc.vectorClock[k];
   }
@@ -429,78 +452,213 @@ interface SequenceHunk {
   replacement: string;
 }
 
-/**
- * Computes a minimal contiguous diff hunk [start, end) -> replacement between base and target.
- * Uses prefix/suffix trimming and Myers-like anchor fallback for multi-hunk disjoint edits.
- */
-function extractSequenceHunks(base: string, target: string): SequenceHunk[] {
-  if (base === target) return [];
+function findBestSequenceAnchor(
+  baseMid: string,
+  targetMid: string,
+): { basePos: number; targetPos: number; length: number } | null {
+  const minLen = Math.min(baseMid.length, targetMid.length);
+  if (minLen < 16) return null;
 
-  // Tokenize into small chunks if strings are long to find exact unchanged anchors
-  let prefix = 0;
-  const minLen = Math.min(base.length, target.length);
-  while (prefix < minLen && base[prefix] === target[prefix]) {
-    prefix++;
+  const maxLen = Math.max(baseMid.length, targetMid.length);
+  const k = maxLen >= 8192 ? 24 : maxLen >= 512 ? 16 : 10;
+  if (minLen < k) return null;
+
+  const stride = maxLen >= 8192 ? 12 : maxLen >= 512 ? 4 : 1;
+
+  // Pass 1: Patience-style unique k-mer index on targetMid (O(n + m), immune to genomic repeats)
+  const uniqueTargetPos = new Map<string, number>();
+  for (let j = 0; j <= targetMid.length - k; j += stride) {
+    const kmer = targetMid.slice(j, j + k);
+    const prev = uniqueTargetPos.get(kmer);
+    if (prev === undefined) {
+      uniqueTargetPos.set(kmer, j);
+    } else if (prev !== -1) {
+      uniqueTargetPos.set(kmer, -1);
+    }
   }
 
-  let baseEnd = base.length;
-  let targetEnd = target.length;
-  while (
-    baseEnd > prefix &&
-    targetEnd > prefix &&
-    base[baseEnd - 1] === target[targetEnd - 1]
-  ) {
-    baseEnd--;
-    targetEnd--;
+  let bestBase = -1;
+  let bestTarget = -1;
+  let bestLen = 0;
+  let bestDiagDist = Number.POSITIVE_INFINITY;
+
+  const considerCandidate = (i: number, j: number): number => {
+    let bStart = i;
+    let tStart = j;
+    while (
+      bStart > 0 &&
+      tStart > 0 &&
+      baseMid[bStart - 1] === targetMid[tStart - 1]
+    ) {
+      bStart--;
+      tStart--;
+    }
+    let bEnd = i + k;
+    let tEnd = j + k;
+    while (
+      bEnd < baseMid.length &&
+      tEnd < targetMid.length &&
+      baseMid[bEnd] === targetMid[tEnd]
+    ) {
+      bEnd++;
+      tEnd++;
+    }
+    const matchLen = bEnd - bStart;
+    const diagDist = Math.abs(
+      bStart / baseMid.length - tStart / targetMid.length,
+    );
+    if (
+      matchLen > bestLen ||
+      (matchLen === bestLen && diagDist < bestDiagDist)
+    ) {
+      bestLen = matchLen;
+      bestBase = bStart;
+      bestTarget = tStart;
+      bestDiagDist = diagDist;
+    }
+    return bEnd;
+  };
+
+  let i = 0;
+  const limit = baseMid.length - k;
+  while (i <= limit) {
+    const j = uniqueTargetPos.get(baseMid.slice(i, i + k));
+    if (j === undefined || j === -1) {
+      i++;
+      continue;
+    }
+    const bEnd = considerCandidate(i, j);
+    i = Math.max(i + 1, bEnd);
   }
 
-  const baseMid = base.slice(prefix, baseEnd);
-  const targetMid = target.slice(prefix, targetEnd);
-
-  // Attempt to split into disjoint hunks when an unchanged anchor >= 8 chars exists inside the diff region
-  if (baseMid.length >= 16 && targetMid.length >= 16) {
-    const anchorLen = 10;
-    for (let i = 1; i <= baseMid.length - anchorLen; i++) {
-      const anchor = baseMid.slice(i, i + anchorLen);
-      const j = targetMid.indexOf(anchor);
-      if (j > 0) {
-        // Expand anchor forward while characters match
-        let ext = anchorLen;
-        while (
-          i + ext < baseMid.length &&
-          j + ext < targetMid.length &&
-          baseMid[i + ext] === targetMid[j + ext]
-        ) {
-          ext++;
+  // Pass 1.5: O(N) diagonal run probe for long tandem-repeat/low-complexity regions without unique k-mers
+  if (bestLen < k) {
+    const delta = targetMid.length - baseMid.length;
+    const diagonals = delta === 0 ? [0] : [0, delta, Math.round(delta / 2)];
+    for (const d of diagonals) {
+      let b = Math.max(0, -d);
+      const bMax = Math.min(baseMid.length, targetMid.length - d);
+      while (b < bMax) {
+        if (baseMid[b] !== targetMid[b + d]) {
+          b++;
+          continue;
         }
-        const left = extractSequenceHunks(
-          base.slice(prefix, prefix + i),
-          target.slice(prefix, prefix + j),
-        ).map((h) => ({
-          start: h.start + prefix,
-          end: h.end + prefix,
-          replacement: h.replacement,
-        }));
-        const right = extractSequenceHunks(
-          base.slice(prefix + i + ext, baseEnd),
-          target.slice(prefix + j + ext, targetEnd),
-        ).map((h) => ({
-          start: h.start + prefix + i + ext,
-          end: h.end + prefix + i + ext,
-          replacement: h.replacement,
-        }));
-        return [...left, ...right];
+        const runStart = b;
+        while (b < bMax && baseMid[b] === targetMid[b + d]) {
+          b++;
+        }
+        const runLen = b - runStart;
+        const tStart = runStart + d;
+        const diagDist = Math.abs(
+          runStart / baseMid.length - tStart / targetMid.length,
+        );
+        if (
+          runLen > bestLen ||
+          (runLen === bestLen && diagDist < bestDiagDist)
+        ) {
+          bestLen = runLen;
+          bestBase = runStart;
+          bestTarget = tStart;
+          bestDiagDist = diagDist;
+        }
       }
     }
   }
 
-  return [
-    {
-      start: prefix,
-      end: baseEnd,
-      replacement: targetMid,
-    },
+  // Pass 2: Small-sequence fallback for short tandem-repeat regions (bounded multiplicity <= 4)
+  if (bestLen < k && maxLen <= 2048) {
+    const multiTargetPos = new Map<string, number[]>();
+    for (let j = 0; j <= targetMid.length - k; j += stride) {
+      const kmer = targetMid.slice(j, j + k);
+      const list = multiTargetPos.get(kmer);
+      if (!list) {
+        multiTargetPos.set(kmer, [j]);
+      } else if (list.length < 4) {
+        list.push(j);
+      }
+    }
+    for (let pos = 0; pos <= limit; pos++) {
+      const candidates = multiTargetPos.get(baseMid.slice(pos, pos + k));
+      if (!candidates) continue;
+      let maxEnd = pos + 1;
+      for (const j of candidates) {
+        const bEnd = considerCandidate(pos, j);
+        if (bEnd > maxEnd) maxEnd = bEnd;
+      }
+      pos = maxEnd - 1;
+    }
+  }
+
+  if (bestLen < k || bestBase === -1) return null;
+  return { basePos: bestBase, targetPos: bestTarget, length: bestLen };
+}
+
+/**
+ * Computes minimal contiguous diff hunks [start, end) -> replacement between base and target.
+ * Uses prefix/suffix trimming and repeat-tolerant maximal unique k-mer anchoring (iterative, O(N)).
+ */
+function extractSequenceHunks(base: string, target: string): SequenceHunk[] {
+  if (base === target) return [];
+
+  const hunks: SequenceHunk[] = [];
+  const stack: Array<{ bOffset: number; base: string; target: string }> = [
+    { bOffset: 0, base, target },
   ];
+
+  while (stack.length > 0) {
+    const item = stack.pop()!;
+    const { bOffset, base: curBase, target: curTarget } = item;
+    if (curBase === curTarget) continue;
+
+    let prefix = 0;
+    const minLen = Math.min(curBase.length, curTarget.length);
+    while (prefix < minLen && curBase[prefix] === curTarget[prefix]) {
+      prefix++;
+    }
+
+    let baseEnd = curBase.length;
+    let targetEnd = curTarget.length;
+    while (
+      baseEnd > prefix &&
+      targetEnd > prefix &&
+      curBase[baseEnd - 1] === curTarget[targetEnd - 1]
+    ) {
+      baseEnd--;
+      targetEnd--;
+    }
+
+    const baseMid = curBase.slice(prefix, baseEnd);
+    const targetMid = curTarget.slice(prefix, targetEnd);
+    const anchor = findBestSequenceAnchor(baseMid, targetMid);
+
+    if (anchor) {
+      const rightBaseStart = prefix + anchor.basePos + anchor.length;
+      const rightTargetStart = prefix + anchor.targetPos + anchor.length;
+      // Push right before left so left hunks are emitted first in ascending coordinate order
+      if (rightBaseStart < baseEnd || rightTargetStart < targetEnd) {
+        stack.push({
+          bOffset: bOffset + rightBaseStart,
+          base: curBase.slice(rightBaseStart, baseEnd),
+          target: curTarget.slice(rightTargetStart, targetEnd),
+        });
+      }
+      if (anchor.basePos > 0 || anchor.targetPos > 0) {
+        stack.push({
+          bOffset: bOffset + prefix,
+          base: curBase.slice(prefix, prefix + anchor.basePos),
+          target: curTarget.slice(prefix, prefix + anchor.targetPos),
+        });
+      }
+    } else {
+      hunks.push({
+        start: bOffset + prefix,
+        end: bOffset + baseEnd,
+        replacement: targetMid,
+      });
+    }
+  }
+
+  return hunks;
 }
 
 function hunksOverlap(a: SequenceHunk, b: SequenceHunk): boolean {

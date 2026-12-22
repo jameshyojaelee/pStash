@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-crispr-build-genome-index"
+description = "Enables the crispr_build_genome_index command without any pre-configured scope."
+commands.allow = ["crispr_build_genome_index"]
+
+[[permission]]
+identifier = "deny-crispr-build-genome-index"
+description = "Denies the crispr_build_genome_index command without any pre-configured scope."
+commands.deny = ["crispr_build_genome_index"]

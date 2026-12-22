@@ -35,6 +35,7 @@ import {
   sanitizeZipEntryPath,
   type PolymeraseId,
 } from "@pstash/bio-core";
+import { type SaveFileResult, saveExportFile } from "../../lib/file-export";
 
 export type PlannerExportFormat =
   | "idt_bulk_tsv"
@@ -356,32 +357,22 @@ export function buildOrderBundleZip(
   return createZipArchive(entries);
 }
 
-/** Package an order-plan file map into a `.zip` and trigger one browser/WebView download. */
+/** Package an order-plan file map into a `.zip` and save it through the destination-aware exporter. */
 export function downloadOrderBundleZip(
   files: Record<string, string>,
   filename = "pstash_order_plan.zip",
-): boolean {
+): Promise<SaveFileResult> {
   const bytes = buildOrderBundleZip(files, filename.replace(/\.zip$/i, ""));
-  if (bytes.length === 0) return false;
-  downloadBlob(filename, bytes, "application/zip");
-  return true;
+  if (bytes.length === 0) {
+    return Promise.resolve({ status: "cancelled", method: "none" });
+  }
+  return downloadBlob(filename, bytes, "application/zip");
 }
 
 export function downloadBlob(
   filename: string,
   content: string | Uint8Array,
   mime = "text/plain;charset=utf-8",
-): void {
-  if (typeof document === "undefined" || typeof URL === "undefined") return;
-  const part: BlobPart = typeof content === "string" ? content : content.slice();
-  const blob = new Blob([part], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  // Delay revocation slightly so Safari / macOS WKWebView never aborts the read before saving.
-  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
+): Promise<SaveFileResult> {
+  return saveExportFile({ filename, content, mimeType: mime });
 }

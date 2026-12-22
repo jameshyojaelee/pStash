@@ -1,4 +1,5 @@
 import { getPanelPalette, type PanelPalette } from "../panels/panelTheme";
+import { saveExportFile } from "../../lib/file-export";
 
 export type LimsThemeMode = "dark" | "light";
 
@@ -54,15 +55,5 @@ export function downloadTextFile(
   content: string,
   mimeType = "text/plain;charset=utf-8"
 ): void {
-  if (typeof document === "undefined" || typeof URL === "undefined") return;
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  // Delay revocation slightly so Safari / macOS WKWebView never aborts the read before saving.
-  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  void saveExportFile({ filename, content, mimeType });
 }

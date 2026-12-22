@@ -373,6 +373,7 @@ export class ElectronicSignatureService {
     stepUp: StepUpProof;
     reasonForChange: string;
     includeTsaTimestamp?: boolean;
+    expectedContentSha256?: string;
   }): Promise<{
     signature: ElectronicSignatureRecord;
     manifest: ArchivalSignatureManifest;
@@ -430,18 +431,33 @@ export class ElectronicSignatureService {
         assertPermission(principal, spec.requiredPermission);
 
         const existingSigs = this.signatures.get(k) ?? [];
-        if (
-          this.enforceDistinctWitness &&
-          targetState === "witnessed" &&
-          existingSigs.some(
-            (s) => s.meaning === "Author" && s.signerId === principal.userId,
-          )
-        ) {
-          throw new SignatureWorkflowError(
-            403,
-            "witness_separation_of_duty",
-            "21 CFR Part 11 separation of duty: Author cannot witness their own record",
-          );
+        if (this.enforceDistinctWitness) {
+          if (
+            targetState === "witnessed" &&
+            existingSigs.some(
+              (s) => s.meaning === "Author" && s.signerId === principal.userId,
+            )
+          ) {
+            throw new SignatureWorkflowError(
+              403,
+              "witness_separation_of_duty",
+              "21 CFR Part 11 separation of duty: Author cannot witness their own record",
+            );
+          }
+          if (
+            targetState === "locked" &&
+            existingSigs.some(
+              (s) =>
+                (s.meaning === "Author" || s.meaning === "Reviewer") &&
+                s.signerId === principal.userId,
+            )
+          ) {
+            throw new SignatureWorkflowError(
+              403,
+              "qa_separation_of_duty",
+              "21 CFR Part 11 separation of duty: QA_Approver must be distinct from Author and Reviewer",
+            );
+          }
         }
 
         if (!reasonForChange || !reasonForChange.trim()) {
@@ -468,7 +484,18 @@ export class ElectronicSignatureService {
       };
 
       const initialDoc = resolveDocument ? resolveDocument() : document;
-      validateTransitionPreconditions(initialDoc);
+      const { contentSha256: initialContentSha256 } =
+        validateTransitionPreconditions(initialDoc);
+      if (
+        params.expectedContentSha256 &&
+        params.expectedContentSha256.toLowerCase() !== initialContentSha256
+      ) {
+        throw new SignatureWorkflowError(
+          409,
+          "document_digest_mismatch",
+          `Document '${docId}' content digest does not match expectedContentSha256`,
+        );
+      }
 
       const stepUpOk = await this.stepUpVerifier.verify(principal.userId, stepUp);
       if (!stepUpOk) {
@@ -480,9 +507,17 @@ export class ElectronicSignatureService {
       }
 
       // Re-read state, signature chain, and document digest after async step-up verification
+      // and ensure the document did not mutate mid-flight while step-up was pending.
       const latestDoc = resolveDocument ? resolveDocument() : document;
       const { currentState, existingSigs, contentSha256 } =
         validateTransitionPreconditions(latestDoc);
+      if (contentSha256 !== initialContentSha256) {
+        throw new SignatureWorkflowError(
+          409,
+          "document_digest_mismatch",
+          `Document '${docId}' was modified during step-up verification; re-review content and retry signing`,
+        );
+      }
 
       const signedAt = new Date().toISOString();
       const prevSigHash =

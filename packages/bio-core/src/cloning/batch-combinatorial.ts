@@ -166,12 +166,27 @@ export function runCombinatorialBatch(spec: BatchAssemblySpec): BatchAssemblyRes
     }
   }
 
-  const rawDeduped: PrimerOrderEntry[] = Array.from(primerBySeq.values()).map(
-    ({ entry, usedIn }) => ({
+  const rawEntries = Array.from(primerBySeq.values()).map(({ entry, usedIn }) => ({
+    ...entry,
+    notes: `Used in ${usedIn.size} construct${usedIn.size === 1 ? "" : "s"} (${Array.from(usedIn).slice(0, 3).join(", ")}${usedIn.size > 3 ? ", ..." : ""})`,
+  }));
+
+  // Disambiguate colliding oligo names that correspond to distinct sequences (e.g. Gibson primers
+  // with different 5' overlap tails for adjacent slot combinations).
+  const nameCounts = new Map<string, number>();
+  for (const entry of rawEntries) {
+    nameCounts.set(entry.name, (nameCounts.get(entry.name) ?? 0) + 1);
+  }
+  const nameSeen = new Map<string, number>();
+  const rawDeduped: PrimerOrderEntry[] = rawEntries.map((entry) => {
+    if ((nameCounts.get(entry.name) ?? 0) <= 1) return entry;
+    const idx = (nameSeen.get(entry.name) ?? 0) + 1;
+    nameSeen.set(entry.name, idx);
+    return {
       ...entry,
-      notes: `Used in ${usedIn.size} construct${usedIn.size === 1 ? "" : "s"} (${Array.from(usedIn).slice(0, 3).join(", ")}${usedIn.size > 3 ? ", ..." : ""})`,
-    }),
-  );
+      name: `${entry.name}_${idx}`,
+    };
+  });
 
   // Assign 96-well coordinates (A1..H12)
   const deduplicatedPrimers = assignWellCoordinates(rawDeduped, {

@@ -28,6 +28,14 @@ export interface PhyloTreeResult {
 }
 
 const TRANSITIONS = new Set(["AG", "GA", "CT", "TC", "CU", "UC"]);
+const PROTEIN_ONLY_REGEX = /[EFILPQZJ]/i;
+
+function looksLikeProteinSequence(seq: string): boolean {
+  if (PROTEIN_ONLY_REGEX.test(seq)) return true;
+  // Also recognize short protein fragments starting with Methionine ('M') that are not pure ACGTUN DNA
+  if (/^M/i.test(seq) && !/^[ACGTUN\-\.\?\s]+$/i.test(seq)) return true;
+  return false;
+}
 
 /**
  * Compute pairwise evolutionary distance between two equal-length aligned sequences.
@@ -36,6 +44,7 @@ export function computePairwiseDistance(
   seqA: string,
   seqB: string,
   model: DistanceModel,
+  isProteinHint?: boolean,
 ): number {
   const len = Math.min(seqA.length, seqB.length);
   let valid = 0;
@@ -43,21 +52,38 @@ export function computePairwiseDistance(
   let transitions = 0;
   let transversions = 0;
 
-  const normalizeRna = model !== "poisson";
+  const isProtein =
+    model === "poisson" ||
+    isProteinHint === true ||
+    (model === "p_distance" &&
+      (looksLikeProteinSequence(seqA) || looksLikeProteinSequence(seqB)));
+
   for (let i = 0; i < len; i++) {
     let a = seqA[i].toUpperCase();
     let b = seqB[i].toUpperCase();
-    if (normalizeRna) {
+    if (!isProtein) {
       if (a === "U") a = "T";
       if (b === "U") b = "T";
     }
-    if (a === "-" || b === "-" || a === "N" || b === "N" || a === "X" || b === "X") {
+    if (
+      a === "-" ||
+      b === "-" ||
+      a === "." ||
+      b === "." ||
+      a === "?" ||
+      b === "?" ||
+      a === "*" ||
+      b === "*" ||
+      a === "X" ||
+      b === "X" ||
+      (!isProtein && (a === "N" || b === "N"))
+    ) {
       continue;
     }
     valid++;
     if (a !== b) {
       diffs++;
-      if (TRANSITIONS.has(a + b)) transitions++;
+      if (!isProtein && TRANSITIONS.has(a + b)) transitions++;
       else transversions++;
     }
   }
@@ -90,10 +116,18 @@ export function buildDistanceMatrix(
   model: DistanceModel,
 ): number[][] {
   const n = alignedSequences.length;
+  const isProtein =
+    model === "poisson" ||
+    (model === "p_distance" && alignedSequences.some(looksLikeProteinSequence));
   const mat: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      const d = computePairwiseDistance(alignedSequences[i], alignedSequences[j], model);
+      const d = computePairwiseDistance(
+        alignedSequences[i],
+        alignedSequences[j],
+        model,
+        isProtein,
+      );
       mat[i][j] = d;
       mat[j][i] = d;
     }
@@ -256,17 +290,8 @@ export function buildPhylogeneticTree(
     }
 
     if (nodes.length === 2) {
-      const half = Math.max(0, D[0][1] / 2);
-      nodes = [
-        {
-          id: "root",
-          branchLength: 0,
-          children: [
-            { ...nodes[0], branchLength: half },
-            { ...nodes[1], branchLength: half },
-          ],
-        },
-      ];
+      const finalEdge = Math.max(0, D[0][1]);
+      nodes = [midpointRootUnrootedNj(nodes[0], nodes[1], finalEdge)];
     }
   }
 
@@ -281,8 +306,161 @@ export function buildPhylogeneticTree(
   };
 }
 
+/**
+ * Midpoint-root an unrooted Neighbor-Joining tree formed by joining `nodeA` and `nodeB`
+ * with edge length `joinLength`: finds the longest leaf-to-leaf path (tree diameter)
+ * and places the root at exact distance `diameter / 2` along that path, preserving all
+ * pairwise patristic distances.
+ */
+function midpointRootUnrootedNj(
+  nodeA: PhyloNode,
+  nodeB: PhyloNode,
+  joinLength: number,
+): PhyloNode {
+  interface AdjEdge {
+    to: PhyloNode;
+    weight: number;
+  }
+  const adj = new Map<PhyloNode, AdjEdge[]>();
+  const addEdge = (u: PhyloNode, v: PhyloNode, weight: number) => {
+    const w = Math.max(0, weight);
+    let lu = adj.get(u);
+    if (!lu) {
+      lu = [];
+      adj.set(u, lu);
+    }
+    lu.push({ to: v, weight: w });
+    let lv = adj.get(v);
+    if (!lv) {
+      lv = [];
+      adj.set(v, lv);
+    }
+    lv.push({ to: u, weight: w });
+  };
+
+  const leaves: PhyloNode[] = [];
+  const collectSubtree = (node: PhyloNode) => {
+    if (!adj.has(node)) adj.set(node, []);
+    if (node.children.length === 0) {
+      leaves.push(node);
+      return;
+    }
+    for (const child of node.children) {
+      addEdge(node, child, child.branchLength);
+      collectSubtree(child);
+    }
+  };
+  collectSubtree(nodeA);
+  collectSubtree(nodeB);
+  addEdge(nodeA, nodeB, joinLength);
+
+  // Two-pass BFS/DFS to find the exact tree diameter between two leaves
+  const runSearch = (start: PhyloNode) => {
+    const dist = new Map<PhyloNode, number>([[start, 0]]);
+    const parent = new Map<PhyloNode, PhyloNode | null>([[start, null]]);
+    const stack: PhyloNode[] = [start];
+    let farthest = start;
+    let maxDist = -1;
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      const dCurr = dist.get(curr)!;
+      if (curr.children.length === 0 && dCurr > maxDist) {
+        maxDist = dCurr;
+        farthest = curr;
+      }
+      for (const edge of adj.get(curr) ?? []) {
+        if (!dist.has(edge.to)) {
+          dist.set(edge.to, dCurr + edge.weight);
+          parent.set(edge.to, curr);
+          stack.push(edge.to);
+        }
+      }
+    }
+    return { farthest, maxDist, dist, parent };
+  };
+
+  const startLeaf = leaves[0] ?? nodeA;
+  const first = runSearch(startLeaf);
+  const second = runSearch(first.farthest);
+  const diameter = second.maxDist;
+
+  if (!Number.isFinite(diameter) || diameter <= 0) {
+    const half = Math.max(0, joinLength / 2);
+    return {
+      id: "root",
+      branchLength: 0,
+      children: [
+        { ...nodeA, branchLength: half },
+        { ...nodeB, branchLength: half },
+      ],
+    };
+  }
+
+  // Reconstruct diameter path from u (first.farthest) to v (second.farthest)
+  const path: PhyloNode[] = [];
+  let cur: PhyloNode | null = second.farthest;
+  while (cur) {
+    path.push(cur);
+    cur = second.parent.get(cur) ?? null;
+  }
+  path.reverse();
+
+  const halfDiam = diameter / 2;
+  let splitA = path[0];
+  let splitB = path[path.length - 1];
+  let distA = 0;
+  let distB = diameter;
+  for (let i = 0; i < path.length - 1; i++) {
+    const d0 = second.dist.get(path[i])!;
+    const d1 = second.dist.get(path[i + 1])!;
+    if (d0 <= halfDiam && halfDiam <= d1) {
+      splitA = path[i];
+      splitB = path[i + 1];
+      distA = d0;
+      distB = d1;
+      break;
+    }
+  }
+
+  const lenToA = Math.max(0, halfDiam - distA);
+  const lenToB = Math.max(0, distB - halfDiam);
+
+  const buildRooted = (
+    node: PhyloNode,
+    parent: PhyloNode | null,
+    branchLength: number,
+  ): PhyloNode => {
+    const children: PhyloNode[] = [];
+    for (const edge of adj.get(node) ?? []) {
+      if (edge.to === parent) continue;
+      if (
+        (node === splitA && edge.to === splitB) ||
+        (node === splitB && edge.to === splitA)
+      ) {
+        continue;
+      }
+      children.push(buildRooted(edge.to, node, edge.weight));
+    }
+    return {
+      id: node.id,
+      ...(node.name !== undefined ? { name: node.name } : {}),
+      branchLength,
+      children,
+    };
+  };
+
+  return {
+    id: "root",
+    branchLength: 0,
+    children: [
+      buildRooted(splitA, splitB, lenToA),
+      buildRooted(splitB, splitA, lenToB),
+    ],
+  };
+}
+
 function escapeNewickLabel(label: string): string {
-  const clean = label.trim().replace(/[\s():,;]+/g, "_");
+  const clean = label.trim().replace(/[\s():,;[\]]+/g, "_");
   return clean || "seq";
 }
 
@@ -307,15 +485,19 @@ export function parseNewick(newick: string): PhyloNode {
     const children: PhyloNode[] = [];
     if (src[pos] === "(") {
       pos++; // skip '('
-      while (pos < src.length) {
-        children.push(parseSubtree());
-        if (src[pos] === ",") {
-          pos++;
-        } else if (src[pos] === ")") {
-          pos++;
-          break;
-        } else {
-          break;
+      if (src[pos] === ")") {
+        pos++; // empty group `()` has 0 children (no phantom child node)
+      } else {
+        while (pos < src.length) {
+          children.push(parseSubtree());
+          if (src[pos] === ",") {
+            pos++;
+          } else if (src[pos] === ")") {
+            pos++;
+            break;
+          } else {
+            break;
+          }
         }
       }
     }

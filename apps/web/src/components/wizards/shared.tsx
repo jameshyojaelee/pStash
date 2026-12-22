@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { saveExportFile } from "../../lib/file-export";
 import {
   analyzeSecondaryStructure,
   cleanPastedDna,
@@ -345,16 +346,7 @@ export function triggerTextDownload(
   content: string,
   mimeType = "text/plain;charset=utf-8",
 ): void {
-  if (typeof window === "undefined" || typeof document === "undefined") return;
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  void saveExportFile({ filename, content, mimeType });
 }
 
 export function downloadIdtCsv(

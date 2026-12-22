@@ -3,7 +3,7 @@
  * Runs synchronously in Web Workers, Tauri, Node CLI, and MCP with zero Node imports.
  */
 
-import { decodeUtf8, encodeUtf8 } from "./utils";
+import { decodeUtf8, encodeUtf8, toText } from "./utils";
 
 export interface ZipEntry {
   path: string;
@@ -466,7 +466,17 @@ export function gunzip(
       offset++;
     }
     if ((flg & 0x02) !== 0) {
-      // FHCRC
+      // RFC 1952 FHCRC: lower 16 bits of CRC-32 of all header bytes up to (not including) FHCRC
+      if (offset + 2 > gzBytes.length) {
+        throw new Error("Truncated Gzip FHCRC header");
+      }
+      const expectedHcrc = gzBytes[offset] | (gzBytes[offset + 1] << 8);
+      const actualHcrc = crc32(gzBytes.subarray(memberStart, offset)) & 0xffff;
+      if (actualHcrc !== expectedHcrc) {
+        throw new Error(
+          `Gzip FHCRC mismatch: expected 0x${expectedHcrc.toString(16).padStart(4, "0")}, got 0x${actualHcrc.toString(16).padStart(4, "0")}`
+        );
+      }
       offset += 2;
     }
     if (offset > gzBytes.length - 8) {
@@ -640,6 +650,7 @@ export function readZipEntries(
       if (view.getUint32(pos, true) !== 0x02014b50) {
         throw new Error(`Invalid ZIP central directory signature at entry ${i}`);
       }
+      const flags = view.getUint16(pos + 8, true);
       const method = view.getUint16(pos + 10, true);
       const expectedCrc = view.getUint32(pos + 16, true);
       const compSize = view.getUint32(pos + 20, true);
@@ -653,7 +664,8 @@ export function readZipEntries(
         throw new Error(`Truncated ZIP central directory header at entry ${i}`);
       }
 
-      const rawPath = decodeUtf8(bytes.subarray(pos + 46, pos + 46 + nameLen));
+      const nameBytes = bytes.subarray(pos + 46, pos + 46 + nameLen);
+      const rawPath = (flags & 0x0800) !== 0 ? decodeUtf8(nameBytes) : toText(nameBytes);
       pos += 46 + nameLen + extraLen + commentLen;
 
       const isDirectory = rawPath.replace(/\\/g, "/").endsWith("/");
@@ -674,6 +686,14 @@ export function readZipEntries(
 
       if (!path) {
         throw new Error(`Invalid ZIP entry path "${rawPath}"`);
+      }
+
+      if (
+        compSize === 0xffffffff ||
+        uncompSize === 0xffffffff ||
+        localHeaderOffset === 0xffffffff
+      ) {
+        throw new Error(`ZIP64 entries are not supported (entry "${path}")`);
       }
 
       if (uncompSize > maxEntryBytes) {
@@ -857,6 +877,11 @@ export function readZipEntries(
 export function createZipArchive(
   files: Array<{ path: string; data: Uint8Array | string }>
 ): Uint8Array {
+  if (files.length > 0xffff) {
+    throw new Error(
+      `ZIP archive exceeds 65,535-entry limit without ZIP64 (received ${files.length} files)`
+    );
+  }
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;
@@ -865,6 +890,9 @@ export function createZipArchive(
     const nameBytes = encodeUtf8(file.path);
     const payload =
       typeof file.data === "string" ? encodeUtf8(file.data) : file.data;
+    if (payload.length > 0xffffffff || offset > 0xffffffff) {
+      throw new Error("ZIP archive exceeds 4 GiB limit without ZIP64");
+    }
     const checksum = crc32(payload);
 
     // Local File Header (30 bytes + name)

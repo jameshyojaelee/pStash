@@ -139,15 +139,60 @@ export function buildFeaturePack(options: {
   version: string;
   description?: string;
   license?: FeaturePackLicense;
+  builtAt?: string;
   dnaFeatures?: readonly FeaturePackEntry[];
   proteinFeatures?: readonly ProteinFeatureTemplate[];
 }): FeaturePack {
   const seenDna = new Map<string, FeaturePackEntry>();
   let deduplicatedCount = 0;
 
+  const seenProt = new Map<string, ProteinFeatureTemplate>();
+
+  const upsertProtein = (entry: ProteinFeatureTemplate) => {
+    const existing = seenProt.get(entry.aminoAcidSequence);
+    if (existing) {
+      deduplicatedCount += 1;
+      const mergedAliases = new Set<string>([
+        ...(existing.aliases ?? []),
+        ...(entry.aliases ?? []),
+        ...(entry.name && entry.name !== existing.name ? [entry.name] : []),
+      ]);
+      if (mergedAliases.size > 0) {
+        existing.aliases = Array.from(mergedAliases);
+      }
+      return;
+    }
+    seenProt.set(entry.aminoAcidSequence, entry);
+  };
+
   for (const raw of options.dnaFeatures ?? []) {
+    if (!raw || typeof raw !== "object") continue;
+    const type = coerceFeatureType(raw.type);
+    const color = raw.color || defaultColorForType(type);
+
+    // Promote optional `aminoAcidSequence` on DNA FeaturePackEntry into 6-frame protein templates
+    if (typeof raw.aminoAcidSequence === "string" && raw.aminoAcidSequence.trim().length > 0) {
+      const cleanAa = raw.aminoAcidSequence.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, "");
+      if (cleanAa.length >= 6) {
+        upsertProtein({
+          id: `${raw.id || "pack"}-prot`,
+          name: raw.name || "Unnamed",
+          type,
+          aminoAcidSequence: cleanAa,
+          color,
+          aliases: raw.aliases,
+          description: raw.description,
+          sourceDb: "Addgene-Open",
+          accession: raw.accession,
+          license: "CC-BY-4.0",
+          category: type === "reporter" ? "reporter" : type === "resistance" ? "resistance" : "tag",
+        });
+      }
+    }
+
+    if (typeof raw.sequence !== "string") continue;
     const clean = normalizeSequence(raw.sequence, "dsDNA");
-    if (clean.length < 6) continue;
+    if (clean.length === 0) continue;
     const key = canonicalDnaKey(clean);
     const existing = seenDna.get(key);
     if (existing) {
@@ -161,28 +206,24 @@ export function buildFeaturePack(options: {
       existing.aliases = Array.from(mergedAliases);
       continue;
     }
-    const type = coerceFeatureType(raw.type);
     seenDna.set(key, {
       ...raw,
       type,
       sequence: clean,
-      color: raw.color || defaultColorForType(type),
+      color,
     });
   }
 
-  const seenProt = new Map<string, ProteinFeatureTemplate>();
   for (const raw of options.proteinFeatures ?? []) {
+    if (!raw || typeof raw !== "object" || typeof raw.aminoAcidSequence !== "string") continue;
     const cleanAa = raw.aminoAcidSequence.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, "");
     if (cleanAa.length < 6) continue;
-    if (seenProt.has(cleanAa)) {
-      deduplicatedCount += 1;
-      continue;
-    }
-    seenProt.set(cleanAa, {
+    const type = coerceFeatureType(raw.type);
+    upsertProtein({
       ...raw,
       aminoAcidSequence: cleanAa,
-      type: coerceFeatureType(raw.type),
-      color: raw.color || defaultColorForType(coerceFeatureType(raw.type)),
+      type,
+      color: raw.color || defaultColorForType(type),
     });
   }
 
@@ -196,7 +237,10 @@ export function buildFeaturePack(options: {
     version: options.version,
     description: options.description,
     license: options.license ?? "MIT",
-    builtAt: new Date().toISOString(),
+    builtAt:
+      typeof options.builtAt === "string" && options.builtAt.trim().length > 0
+        ? options.builtAt
+        : new Date().toISOString(),
     dnaFeatures,
     proteinFeatures,
     stats: {
@@ -218,12 +262,18 @@ export function parseFeaturePack(rawJson: string): FeaturePack {
   if (!parsed.id || !parsed.name) {
     throw new Error("Invalid feature pack: missing required `id` or `name`");
   }
+  if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== "1.0.0") {
+    throw new Error(
+      `Unsupported feature pack schemaVersion "${String(parsed.schemaVersion)}" (expected "1.0.0")`,
+    );
+  }
   return buildFeaturePack({
     id: String(parsed.id),
     name: String(parsed.name),
     version: String(parsed.version ?? "1.0.0"),
     description: parsed.description ? String(parsed.description) : undefined,
     license: (parsed.license as FeaturePackLicense) ?? "MIT",
+    builtAt: typeof parsed.builtAt === "string" ? parsed.builtAt : undefined,
     dnaFeatures: Array.isArray(parsed.dnaFeatures) ? parsed.dnaFeatures : [],
     proteinFeatures: Array.isArray(parsed.proteinFeatures) ? parsed.proteinFeatures : [],
   });

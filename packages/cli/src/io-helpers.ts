@@ -14,8 +14,10 @@ import {
   type ExportFormat,
   type NanoporeReadInput,
   STARTER_PLASMIDS,
+  detectFormat,
   exportCircularMapSvg,
   exportLinearMapSvg,
+  gunzip,
   parseFasta,
   parseFastq,
   parseMultipleConstructs,
@@ -273,18 +275,94 @@ function selectRecordBySelector(
   );
 }
 
-export function loadConstructFromArg(fileOrStarter: string): {
+function isReadableFileOrPipe(filePath: string): boolean {
+  try {
+    const st = fs.statSync(filePath);
+    return st.isFile() || st.isFIFO() || st.isCharacterDevice();
+  } catch {
+    return false;
+  }
+}
+
+function validateStrictSequenceInput(
+  rawBytes: Uint8Array,
+  filename: string,
+  construct: Construct,
+): void {
+  let bytes = rawBytes;
+  let effectiveName = filename;
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    bytes = gunzip(bytes);
+    effectiveName = filename.replace(/\.(?:gz|bgz|bgzf)$/i, "");
+  }
+  const detected = detectFormat(bytes, effectiveName);
+  if (
+    (detected.format === "genbank" || detected.format === "ape") &&
+    construct.sequence.length === 0 &&
+    !construct.metadata.customFields?.gb_contig
+  ) {
+    throw new Error(
+      `Truncated or incomplete GenBank file "${filename}": missing ORIGIN sequence.`,
+    );
+  }
+  if (detected.format === "fasta") {
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    const lines = text.split(/\r\n|\n|\r/);
+    let seenHeader = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith(";")) continue;
+      if (line.startsWith(">")) {
+        seenHeader = true;
+        continue;
+      }
+      if (seenHeader && /[^A-Za-z*\-.\s]/.test(line)) {
+        const badMatch = /[^A-Za-z*\-.\s]/.exec(line);
+        throw new Error(
+          `Invalid FASTA file "${filename}": sequence line ${i + 1} contains non-IUPAC character "${badMatch?.[0] ?? ""}".`,
+        );
+      }
+    }
+  }
+}
+
+export function loadConstructFromArg(
+  fileOrStarter: string,
+  options: { strict?: boolean } = {},
+): {
   construct: Construct;
   filePath?: string;
   sourceRecordIndex?: number;
   sourceRecordCount?: number;
 } {
+  if (fileOrStarter === "-") {
+    const bytes = new Uint8Array(fs.readFileSync(0));
+    if (bytes.length === 0) {
+      throw new Error("No construct input received on stdin.");
+    }
+    const records = parseMultipleConstructs(bytes, "stdin");
+    if (records.length === 0) {
+      throw new Error("No construct records found in stdin.");
+    }
+    if (options.strict) {
+      validateStrictSequenceInput(bytes, "stdin", records[0]);
+    }
+    return {
+      construct: records[0],
+      sourceRecordIndex: 0,
+      sourceRecordCount: records.length,
+    };
+  }
+
   const resolved = path.resolve(fileOrStarter);
-  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+  if (isReadableFileOrPipe(resolved)) {
     const bytes = new Uint8Array(fs.readFileSync(resolved));
     const records = parseMultipleConstructs(bytes, path.basename(resolved));
     if (records.length === 0) {
       throw new Error(`No construct records found in "${fileOrStarter}"`);
+    }
+    if (options.strict) {
+      validateStrictSequenceInput(bytes, path.basename(resolved), records[0]);
     }
     return {
       construct: records[0],
@@ -300,13 +378,16 @@ export function loadConstructFromArg(fileOrStarter: string): {
     const filePart = fileOrStarter.slice(0, hashIdx);
     const selectorPart = fileOrStarter.slice(hashIdx + 1);
     const resolvedBase = path.resolve(filePart);
-    if (fs.existsSync(resolvedBase) && fs.statSync(resolvedBase).isFile()) {
+    if (isReadableFileOrPipe(resolvedBase)) {
       const bytes = new Uint8Array(fs.readFileSync(resolvedBase));
       const records = parseMultipleConstructs(bytes, path.basename(resolvedBase));
       if (records.length === 0) {
         throw new Error(`No construct records found in "${filePart}"`);
       }
       const selected = selectRecordBySelector(records, selectorPart, filePart);
+      if (options.strict) {
+        validateStrictSequenceInput(bytes, path.basename(resolvedBase), selected.construct);
+      }
       return {
         construct: selected.construct,
         filePath: resolvedBase,
@@ -332,8 +413,20 @@ export function loadConstructsFromArg(fileOrStarter: string): {
   constructs: Construct[];
   filePath?: string;
 } {
+  if (fileOrStarter === "-") {
+    const bytes = new Uint8Array(fs.readFileSync(0));
+    if (bytes.length === 0) {
+      throw new Error("No construct input received on stdin.");
+    }
+    const records = parseMultipleConstructs(bytes, "stdin");
+    if (records.length === 0) {
+      throw new Error("No construct records found in stdin.");
+    }
+    return { constructs: records };
+  }
+
   const resolved = path.resolve(fileOrStarter);
-  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+  if (isReadableFileOrPipe(resolved)) {
     const bytes = new Uint8Array(fs.readFileSync(resolved));
     const records = parseMultipleConstructs(bytes, path.basename(resolved));
     if (records.length === 0) {

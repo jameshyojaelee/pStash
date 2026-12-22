@@ -60,7 +60,15 @@ const HYDROPHOBIC_SET = new Set(["I", "L", "V", "F", "W", "Y", "M"]);
  * Annotate VH/VL/VHH antibody domains (IMGT regions) and scan clinical developability liabilities.
  */
 export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
-  const seq = rawAaSeq.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY*]/g, "");
+  // Strip FASTA header lines (`>...`), truncate at the first stop codon (`*`), and retain standard AAs
+  const withoutHeaders = rawAaSeq
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(">"))
+    .join("");
+  const upToStop = withoutHeaders.split("*")[0] ?? "";
+  const seq = upToStop
+    .toUpperCase()
+    .replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, "");
   const n = seq.length;
 
   if (n < 85) {
@@ -76,43 +84,79 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
     };
   }
 
-  // Locate conserved IgV Cys23 (near pos 18..28) and Trp41 (11..19 aa after Cys23)
+  // Score candidate (Cys23, Trp41) pairs across [12..46] (supports truncated VL like PGT122 at pos 14
+  // and signal-peptide leader + VH sequences up to ~45 aa before Cys23), avoiding false `WI` hits in CDR1.
   let cys23 = -1;
-  for (let i = 15; i <= Math.min(32, n - 60); i++) {
-    if (seq[i] === "C") {
-      cys23 = i;
-      break;
-    }
-  }
   let trp41 = -1;
-  if (cys23 !== -1) {
-    for (let i = cys23 + 10; i <= Math.min(cys23 + 22, n - 45); i++) {
-      if (seq[i] === "W" && (seq[i + 1] === "V" || seq[i + 1] === "Y" || seq[i + 1] === "F" || seq[i + 1] === "I" || seq[i + 1] === "L")) {
-        trp41 = i;
-        break;
+  let bestAnchorScore = -1;
+
+  for (let c = 12; c <= Math.min(46, n - 60); c++) {
+    if (seq[c] !== "C") continue;
+    const cContextBonus =
+      (c >= 18 && c <= 26 ? 2 : 0) +
+      (c >= 2 && /[STAVLIG]/.test(seq[c - 1]) ? 1 : 0);
+
+    for (let w = c + 10; w <= Math.min(c + 22, n - 45); w++) {
+      if (seq[w] !== "W") continue;
+      const next1 = seq[w + 1] ?? "";
+      const next2 = seq[w + 2] ?? "";
+      const next3 = seq[w + 3] ?? "";
+      if (!/[VFYIL]/.test(next1)) continue;
+
+      let score = cContextBonus + 2;
+      // Canonical FR2 W41-V/Y/F/I-R/Q-Q/K/A motif strongly outranks stray `WI` inside CDR1
+      if (/[RQKH]/.test(next2)) score += 4;
+      if (/[QKARH]/.test(next3)) score += 3;
+      if (next1 === "V" && next2 === "R" && next3 === "Q") score += 4; // VH WVRQ
+      if (next1 === "Y" && next2 === "Q" && next3 === "Q") score += 4; // VL WYQQ
+      if ((next1 === "F" || next1 === "Y") && next2 === "R" && next3 === "Q") score += 4; // VHH WFRQ/WYRQ
+      const dist = w - c;
+      if (dist >= 12 && dist <= 18) score += 2;
+      // Check conserved FR2 PG/KP motif around w+6..w+9
+      const fr2Mid = seq.slice(w + 4, Math.min(n, w + 12));
+      if (/PG|KP|GQ|GK/.test(fr2Mid)) score += 3;
+
+      if (score > bestAnchorScore) {
+        bestAnchorScore = score;
+        cys23 = c;
+        trp41 = w;
       }
     }
   }
 
-  // Locate conserved Cys104 (YYC / YFC / YHC motif near pos 82..106)
+  // Locate conserved Cys104 relative to trp41 (canonical distance trp41+42..trp41+72; supports YYC/YFC/YHC/YAC/YLC)
   let cys104 = -1;
-  const cys104Match = seq.slice(72, Math.min(n - 10, 118)).match(/[YF][YFHC]C/);
-  if (cys104Match && cys104Match.index !== undefined) {
-    cys104 = 72 + cys104Match.index + 2;
+  if (trp41 !== -1) {
+    const searchStart = Math.max(trp41 + 38, 65);
+    const searchEnd = Math.min(n - 8, trp41 + 78);
+    if (searchEnd > searchStart) {
+      const slice = seq.slice(searchStart, searchEnd);
+      const strictMatch = slice.match(/[YF][YFHC]C/);
+      const relaxedMatch = strictMatch ?? slice.match(/[YFH][YFHACVLIT]C/);
+      if (relaxedMatch && relaxedMatch.index !== undefined) {
+        cys104 = searchStart + relaxedMatch.index + 2;
+      }
+    }
   }
 
-  // Locate conserved J-region WGxG (heavy/VHH) or FGxG (light)
+  // Locate conserved J-region WGxG (heavy/VHH) or FGxG (light); supports long VHH CDR3 up to 40 aa
+  // and disambiguates VL chains that happen to contain `WGxG` inside CDR3 followed by `FGxG`.
   let wgxgPos = -1;
   let chainType: AntibodyChainType = "unknown";
   if (cys104 !== -1) {
-    const tail = seq.slice(cys104 + 3, Math.min(n, cys104 + 36));
+    const tail = seq.slice(cys104 + 3, Math.min(n, cys104 + 46));
     const heavyJ = tail.match(/WG[A-Z]G/);
     const lightJ = tail.match(/FG[A-Z]G/);
-    if (heavyJ && heavyJ.index !== undefined) {
+    const fr2Slice = trp41 !== -1 ? seq.slice(trp41, Math.min(n, trp41 + 15)) : "";
+    const looksLikeLightFr2 = /^W[YF]QQ/.test(fr2Slice);
+
+    if (lightJ && lightJ.index !== undefined && (!heavyJ || looksLikeLightFr2 || (heavyJ.index !== undefined && lightJ.index > heavyJ.index && lightJ.index - heavyJ.index <= 10))) {
+      wgxgPos = cys104 + 3 + lightJ.index;
+      chainType = "VL";
+    } else if (heavyJ && heavyJ.index !== undefined) {
       wgxgPos = cys104 + 3 + heavyJ.index;
       // Distinguish camelid / humanized VHH nanobody via IMGT FR2 hallmark tetrad relative to W41:
       // pos 42 (+1): F/Y (VH: V/I), pos 49 (+8): E/Q (or humanized G), pos 50 (+9): R (VH: L), pos 52 (+11): G/L/F/A/S (VH: W)
-      const fr2Slice = trp41 !== -1 ? seq.slice(trp41, Math.min(n, trp41 + 15)) : "";
       const hasVhhMotif = /W[FY]RQ[A-Z]PGK[EQG][RC][EAGQ][GLFSA]/.test(fr2Slice);
       let vhhHallmarks = 0;
       if (fr2Slice.length >= 12) {
@@ -126,25 +170,46 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
         (vhhHallmarks >= 2 &&
           (fr2Slice[1] === "F" || fr2Slice[1] === "Y" || fr2Slice[9] === "R"));
       chainType = vhhMarkers ? "VHH" : "VH";
-    } else if (lightJ && lightJ.index !== undefined) {
-      wgxgPos = cys104 + 3 + lightJ.index;
-      chainType = "VL";
     }
   }
 
   const isAntibodyLike = cys23 !== -1 && trp41 !== -1 && cys104 !== -1 && wgxgPos !== -1;
   const regions: AntibodyRegion[] = [];
+  let vDomainStart = 0;
+  let vDomainEnd = n;
 
   if (isAntibodyLike) {
+    vDomainStart = Math.max(0, cys23 - 22);
     const cdr1Start = cys23 + 4;
     const cdr1End = Math.max(cdr1Start + 3, trp41 - 2);
     const fr2End = Math.min(cys104 - 28, trp41 + 15);
     const cdr2Start = fr2End;
-    // IMGT VL (κ/λ) CDR2 is canonically 3 aa (positions 56-58); VH/VHH CDR2 is ~8-9 aa
-    const cdr2End = Math.min(cys104 - 20, cdr2Start + (chainType === "VL" ? 3 : 9));
+    // IMGT VL (κ/λ) CDR2 is canonically 3 aa (positions 56-58);
+    // IMGT VH/VHH FR3 spans 38 aa (pos 66..103 before C104, with canonical RFTIS/RVTIS/KATLT at ~cys104-29),
+    // yielding exact 7-10 aa IMGT CDR2 boundaries instead of a hardcoded +9 offset.
+    let cdr2End: number;
+    if (chainType === "VL") {
+      cdr2End = Math.min(cys104 - 20, cdr2Start + 3);
+    } else {
+      // Detect conserved FR3 anchor `R[FVIL][TS][IMLV][ST]` / `K[AVF]TLT` (starts 8 aa into FR3 = IMGT pos 75)
+      const fr3SearchStart = Math.max(cdr2Start + 6, cys104 - 40);
+      const fr3SearchEnd = Math.min(cys104 - 18, cdr2Start + 26);
+      const fr3Zone = fr3SearchEnd > fr3SearchStart ? seq.slice(fr3SearchStart, fr3SearchEnd) : "";
+      const fr3Anchor = fr3Zone.match(/[RK][FVIYLAT][TSL][IMLV][STAG]/);
+      if (fr3Anchor && fr3Anchor.index !== undefined) {
+        const anchorPos = fr3SearchStart + fr3Anchor.index;
+        // IMGT FR3 begins 8 aa upstream of RFTIS (pos 75 -> pos 67/66 -> ~cys104-37/38)
+        const inferredEnd = anchorPos - 8;
+        cdr2End = Math.max(cdr2Start + 7, Math.min(cdr2Start + 10, inferredEnd));
+      } else {
+        // Canonical IMGT FR3 length is 38 aa (pos 66..103 -> cys104 - 38; 37 for 1-aa shorter FR3)
+        cdr2End = Math.max(cdr2Start + 7, Math.min(cdr2Start + 10, cys104 - 38));
+      }
+    }
     const cdr3Start = cys104 + 1;
     const cdr3End = wgxgPos;
     const fr4End = Math.min(n, wgxgPos + 11);
+    vDomainEnd = fr4End;
 
     const pushReg = (name: AntibodyRegion["name"], start: number, end: number) => {
       const s = Math.max(0, Math.min(n, start));
@@ -152,7 +217,7 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
       regions.push({ name, start: s, end: e, sequence: seq.slice(s, e) });
     };
 
-    pushReg("FR1", 0, cdr1Start);
+    pushReg("FR1", vDomainStart, cdr1Start);
     pushReg("CDR1", cdr1Start, cdr1End);
     pushReg("FR2", cdr1End, cdr2Start);
     pushReg("CDR2", cdr2Start, cdr2End);
@@ -190,11 +255,11 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
     }
   }
 
-  // 2. Asn deamidation (NG, NS, NT) & Asp isomerization (DG, DS, DT)
+  // 2. Asn deamidation (NG, NS, NT, NH) & Asp isomerization (DG, DS, DT)
   for (let i = 0; i <= n - 2; i++) {
     const pair = seq.slice(i, i + 2);
     const reg = regionAt(i);
-    if (pair === "NG" || pair === "NS" || pair === "NT") {
+    if (pair === "NG" || pair === "NS" || pair === "NT" || pair === "NH") {
       if (!inCdr(reg) && pair !== "NG") continue;
       liabilities.push({
         id: `ab-deam-${i}`,
@@ -221,22 +286,29 @@ export function analyzeAntibody(rawAaSeq: string): AntibodyAnalysisResult {
     }
   }
 
-  // 3. CDR Met/Trp oxidation & unpaired cysteines
-  // Camelid VHHs commonly carry an even pair of non-canonical cysteines (CDR1/FR2-CDR3 disulfide bond)
+  // 3. CDR Met/Trp oxidation & unpaired cysteines (restricted to variable domain [vDomainStart, vDomainEnd)
+  // so canonical constant-domain CH1/CH2/CH3/CL/hinge disulfides in full IgG/Fab/scFv chains are not flagged)
   const extraCysPositions: number[] = [];
   if (isAntibodyLike) {
-    for (let i = 0; i < n; i++) {
+    for (let i = vDomainStart; i < vDomainEnd; i++) {
       if (seq[i] === "C" && i !== cys23 && i !== cys104) {
         extraCysPositions.push(i);
       }
     }
   }
+  const hasNonAdjacentPair =
+    extraCysPositions.length >= 2 &&
+    extraCysPositions.every((pos, idx) => idx === 0 || pos - extraCysPositions[idx - 1] >= 4);
   const hasPairedVhhDisulfide =
     chainType === "VHH" &&
     extraCysPositions.length > 0 &&
-    extraCysPositions.length % 2 === 0;
+    extraCysPositions.length % 2 === 0 &&
+    hasNonAdjacentPair;
 
-  for (let i = 0; i < n; i++) {
+  const scanStart = isAntibodyLike ? vDomainStart : 0;
+  const scanEnd = isAntibodyLike ? vDomainEnd : n;
+
+  for (let i = scanStart; i < scanEnd; i++) {
     const reg = regionAt(i);
     if ((seq[i] === "M" || seq[i] === "W") && inCdr(reg)) {
       liabilities.push({

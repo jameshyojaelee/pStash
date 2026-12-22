@@ -128,6 +128,24 @@ function escapeXml(str: string): string {
     .replace(/'/g, "&apos;");
 }
 
+function sanitizeSvgCssFont(font: string | undefined, fallback: string): string {
+  if (!font) return fallback;
+  if (/[<>{};\\()\x00-\x1f\x7f]/.test(font)) {
+    return fallback;
+  }
+  const cleaned = font.replace(/&/g, "&amp;").trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+const SAFE_SVG_COLOR_RE =
+  /^(?:#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|[a-zA-Z]{3,24}|rgba?\(\s*\d{1,3}%?\s*,\s*\d{1,3}%?\s*,\s*\d{1,3}%?(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+
+function sanitizeSvgColor(color: string | undefined, fallback = "#6366F1"): string {
+  if (!color) return fallback;
+  const trimmed = color.trim();
+  return SAFE_SVG_COLOR_RE.test(trimmed) ? trimmed : fallback;
+}
+
 function fmtBp(bp: number): string {
   return `${bp.toLocaleString("en-US")} bp`;
 }
@@ -346,8 +364,8 @@ export function exportCircularMapSvg(
   const height = options.height ?? 720;
   const themeKey: SvgTheme = options.theme ?? "light";
   const t = THEMES[themeKey];
-  const fontSans = options.fontSans ?? options.fontFamily ?? DEFAULT_FONT_SANS;
-  const fontMono = options.fontMono ?? DEFAULT_FONT_MONO;
+  const fontSans = sanitizeSvgCssFont(options.fontSans ?? options.fontFamily, DEFAULT_FONT_SANS);
+  const fontMono = sanitizeSvgCssFont(options.fontMono, DEFAULT_FONT_MONO);
   const showEnzymes = options.showEnzymes ?? true;
   const maxEnzymes = options.maxEnzymes ?? 14;
   const showTicks = options.showTicks ?? true;
@@ -408,6 +426,18 @@ export function exportCircularMapSvg(
 
   const tracks = packTracks(featureSpans.map((fs) => ({ start: fs.start, end: fs.end })));
   const maxTrack = tracks.length > 0 ? Math.max(...tracks) : 0;
+  const numTracks = maxTrack + 1;
+  const maxRadialSpan = Math.min(width, height) * 0.14;
+  const defaultTrackStep = trackHeight + trackGap;
+  let effTrackHeight = trackHeight;
+  let effTrackGap = trackGap;
+  let clampedTrackCount = numTracks;
+  if (numTracks * defaultTrackStep > maxRadialSpan) {
+    clampedTrackCount = Math.min(numTracks, 8);
+    const step = maxRadialSpan / clampedTrackCount;
+    effTrackHeight = Math.max(4, Math.min(trackHeight, step * 0.78));
+    effTrackGap = Math.max(1.5, step - effTrackHeight);
+  }
 
   // Draw directional feature arcs
   interface LabelCandidate {
@@ -418,6 +448,7 @@ export function exportCircularMapSvg(
     anchorR: number;
     y: number;
     side: "left" | "right";
+    spanBp: number;
   }
 
   const labelCandidates: LabelCandidate[] = [];
@@ -425,12 +456,12 @@ export function exportCircularMapSvg(
   svg.push(`  <g class="features">`);
   featureSpans.forEach((fs, idx) => {
     const f = fs.feature;
-    const trackIdx = tracks[idx];
-    const innerR = backboneR + 6 + trackIdx * (trackHeight + trackGap);
-    const outerR = innerR + trackHeight;
+    const trackIdx = tracks[idx] % clampedTrackCount;
+    const innerR = backboneR + 6 + trackIdx * (effTrackHeight + effTrackGap);
+    const outerR = innerR + effTrackHeight;
     const startAng = bpToAngle(fs.start, seqLen);
     const endAng = bpToAngle(fs.end, seqLen);
-    const fill = f.color || "#6366F1";
+    const fill = sanitizeSvgColor(f.color);
 
     if (fs.isCaret) {
       const tip = polarToCartesian(cx, cy, innerR, startAng);
@@ -465,12 +496,13 @@ export function exportCircularMapSvg(
       anchorR: outerR + 2,
       y: pt.y,
       side,
+      spanBp: fs.end - fs.start,
     });
   });
   svg.push(`  </g>`);
 
   // Restriction enzyme cut ticks & labels
-  const outerFeatureR = backboneR + 10 + (maxTrack + 1) * (trackHeight + trackGap);
+  const outerFeatureR = backboneR + 10 + clampedTrackCount * (effTrackHeight + effTrackGap);
   if (showEnzymes) {
     const sites = selectMapEnzymes(construct, options.enzymes, maxEnzymes);
     if (sites.length > 0) {
@@ -493,21 +525,35 @@ export function exportCircularMapSvg(
           anchorR: outerFeatureR + 6,
           y: pt.y,
           side,
+          spanBp: 0,
         });
       }
       svg.push(`  </g>`);
     }
   }
 
-  // De-collide radial labels independently on left & right halves
+  // De-collide radial labels independently on left & right halves (cap to fit cleanly in viewBox)
+  const maxLabelsPerSide = Math.max(6, Math.floor((height - 60) / 17));
+  const selectSideLabels = (side: "left" | "right") => {
+    const sideAll = labelCandidates.filter((l) => l.side === side);
+    if (sideAll.length <= maxLabelsPerSide) return sideAll;
+    const enzymes = sideAll.filter((l) => l.kind === "enzyme").slice(0, maxLabelsPerSide);
+    const featureBudget = Math.max(0, maxLabelsPerSide - enzymes.length);
+    const features = sideAll
+      .filter((l) => l.kind === "feature")
+      .sort((a, b) => b.spanBp - a.spanBp)
+      .slice(0, featureBudget);
+    return [...enzymes, ...features];
+  };
+
   const rightLabels = decollideVerticalLabels(
-    labelCandidates.filter((l) => l.side === "right"),
+    selectSideLabels("right"),
     17,
     28,
     height - 32,
   );
   const leftLabels = decollideVerticalLabels(
-    labelCandidates.filter((l) => l.side === "left"),
+    selectSideLabels("left"),
     17,
     28,
     height - 32,
@@ -583,8 +629,8 @@ export function exportLinearMapSvg(
   const width = options.width ?? 920;
   const themeKey: SvgTheme = options.theme ?? "light";
   const t = THEMES[themeKey];
-  const fontSans = options.fontSans ?? options.fontFamily ?? DEFAULT_FONT_SANS;
-  const fontMono = options.fontMono ?? DEFAULT_FONT_MONO;
+  const fontSans = sanitizeSvgCssFont(options.fontSans ?? options.fontFamily, DEFAULT_FONT_SANS);
+  const fontMono = sanitizeSvgCssFont(options.fontMono, DEFAULT_FONT_MONO);
   const showEnzymes = options.showEnzymes ?? true;
   const maxEnzymes = options.maxEnzymes ?? 16;
   const showScaleBar = options.showScaleBar ?? true;
@@ -595,13 +641,60 @@ export function exportLinearMapSvg(
   const plotW = width - padX * 2;
   const bpToX = (bp: number) => padX + (bp / seqLen) * plotW;
 
-  const featureItems = construct.features
-    .filter((f) => f.segments.length > 0)
-    .map((f) => {
-      const s = f.segments[0].start;
-      const e = Math.min(seqLen, f.segments[f.segments.length - 1].end);
-      return { feature: f, start: s, end: Math.max(s + 1, e) };
-    });
+  interface LinearFeatureSpan {
+    feature: Feature;
+    start: number;
+    end: number;
+    origStart: number;
+    origEnd: number;
+    isCaret?: boolean;
+    wrappedPart?: "tail" | "head";
+  }
+
+  const featureItems: LinearFeatureSpan[] = [];
+  for (const f of construct.features) {
+    if (f.segments.length === 0) continue;
+    const firstStart = Math.max(0, Math.min(seqLen - 1, f.segments[0].start));
+    const lastEnd = Math.max(0, Math.min(seqLen, f.segments[f.segments.length - 1].end));
+    const isCaret = f.segments.length === 1 && f.segments[0].start === f.segments[0].end;
+    if (isCaret) {
+      featureItems.push({
+        feature: f,
+        start: firstStart,
+        end: Math.min(seqLen, firstStart + 1),
+        origStart: firstStart,
+        origEnd: firstStart,
+        isCaret: true,
+      });
+    } else if (firstStart > lastEnd && lastEnd > 0) {
+      // Origin-wrapping feature: split into tail [firstStart..seqLen] and head [0..lastEnd]
+      featureItems.push({
+        feature: f,
+        start: firstStart,
+        end: seqLen,
+        origStart: firstStart,
+        origEnd: lastEnd,
+        wrappedPart: "tail",
+      });
+      featureItems.push({
+        feature: f,
+        start: 0,
+        end: lastEnd,
+        origStart: firstStart,
+        origEnd: lastEnd,
+        wrappedPart: "head",
+      });
+    } else {
+      const clampedEnd = Math.max(firstStart + 1, lastEnd);
+      featureItems.push({
+        feature: f,
+        start: firstStart,
+        end: clampedEnd,
+        origStart: firstStart,
+        origEnd: clampedEnd,
+      });
+    }
+  }
 
   const tracks = packTracks(featureItems.map((fi) => ({ start: fi.start, end: fi.end })));
   const numTracks = tracks.length > 0 ? Math.max(...tracks) + 1 : 1;
@@ -682,10 +775,13 @@ export function exportLinearMapSvg(
     const y = featuresTopY + tracks[idx] * (trackH + trackGap);
     const h = trackH;
     const headW = Math.min(11, w * 0.35);
-    const fill = f.color || "#6366F1";
+    const fill = sanitizeSvgColor(f.color);
+
+    const drawForwardTip = f.strand === 1 && fi.wrappedPart !== "tail";
+    const drawReverseTip = f.strand === -1 && fi.wrappedPart !== "head";
 
     let points: string;
-    if (f.strand === 1) {
+    if (drawForwardTip) {
       points = [
         `${x1.toFixed(1)},${y}`,
         `${(x1 + w - headW).toFixed(1)},${y}`,
@@ -693,7 +789,7 @@ export function exportLinearMapSvg(
         `${(x1 + w - headW).toFixed(1)},${y + h}`,
         `${x1.toFixed(1)},${y + h}`,
       ].join(" ");
-    } else if (f.strand === -1) {
+    } else if (drawReverseTip) {
       points = [
         `${(x1 + headW).toFixed(1)},${y}`,
         `${(x1 + w).toFixed(1)},${y}`,
@@ -712,9 +808,14 @@ export function exportLinearMapSvg(
 
     const label = f.label ?? f.name;
     const fitsInside = w >= label.length * 6.4 + 14;
+    const titleCoords = fi.isCaret
+      ? `${fi.origStart}^${fi.origStart + 1}`
+      : fi.wrappedPart
+        ? `${fi.origStart + 1}..${fi.origEnd} (wraps origin)`
+        : `${fi.start + 1}..${fi.end}`;
 
     svg.push(
-      `    <polygon points="${points}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.8"><title>${escapeXml(label)} (${fi.start + 1}..${fi.end})</title></polygon>`,
+      `    <polygon points="${points}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.8"><title>${escapeXml(label)} (${titleCoords})</title></polygon>`,
     );
 
     if (fitsInside) {
@@ -761,8 +862,8 @@ export function exportGelSvg(
 ): string {
   const themeKey: SvgTheme = options.theme ?? "dark";
   const t = THEMES[themeKey];
-  const fontSans = options.fontSans ?? options.fontFamily ?? DEFAULT_FONT_SANS;
-  const fontMono = options.fontMono ?? DEFAULT_FONT_MONO;
+  const fontSans = sanitizeSvgCssFont(options.fontSans ?? options.fontFamily, DEFAULT_FONT_SANS);
+  const fontMono = sanitizeSvgCssFont(options.fontMono, DEFAULT_FONT_MONO);
   const showLadderLabels = options.showLadderLabels ?? true;
 
   const laneCount = Math.max(1, gel.lanes.length);

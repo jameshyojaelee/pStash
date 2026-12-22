@@ -505,4 +505,20 @@ describe("v0.1.6 Hardening Regressions (H4.2)", () => {
     expect((({} as Record<string, unknown>).pollutedCtor)).toBeUndefined();
     expect((Object.prototype as Record<string, unknown>).pollutedFromPlist).toBeUndefined();
   });
+
+  it("Batch 2: surfaces corrupt .dna files as PARSE_ERROR diagnostics and counts.constructs.failed", () => {
+    const corruptBytes = new Uint8Array([0x00, 0x01, 0x02, 0xff, 0xfe, 0x42]);
+    const bundle = migrateFromFiles(
+      [{ relativePath: "broken/corrupt.dna", bytes: corruptBytes }],
+      { source: "snapgene" },
+    );
+
+    expect(bundle.constructs).toHaveLength(0);
+    const errs = bundle.diagnostics.filter((d) => d.level === "error" && d.code === "PARSE_ERROR");
+    expect(errs).toHaveLength(1);
+    expect(errs[0].file).toBe("broken/corrupt.dna");
+
+    const merged = mergeMigrationBundle(createEmptyVaultState(), bundle, "skip");
+    expect(merged.summary.counts.constructs.failed).toBe(1);
+  });
 });

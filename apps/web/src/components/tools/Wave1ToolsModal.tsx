@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { saveExportFile } from "../../lib/file-export";
 import {
   AlertTriangle,
   ArrowRight,
@@ -168,16 +169,7 @@ const ORGANISM_OPTIONS: ReadonlyArray<{ id: TargetOrganism; label: string }> = [
 ];
 
 function downloadTextFile(content: string, fileName: string, mimeType: string): void {
-  if (typeof document === "undefined") return;
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  void saveExportFile({ filename: fileName, content, mimeType });
 }
 
 function extractFeatureSequence(sequence: string, feature: Feature): string {

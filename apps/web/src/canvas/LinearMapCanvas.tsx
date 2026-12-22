@@ -56,6 +56,10 @@ import {
   stepSpring,
 } from "./motion";
 import { resolveMapCommitFocusBp } from "./sequence-scroll-memory";
+import {
+  TouchGestureController,
+  createSyntheticContextMenuEvent,
+} from "./touch-gestures";
 
 export type LinearCanvasHit =
   | { kind: "feature"; feature: Feature; x: number; y: number }
@@ -266,6 +270,7 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
     }, [selection]);
 
     const hoverRef = useRef<LinearCanvasHit | null>(null);
+    const touchControllerRef = useRef<TouchGestureController | null>(null);
     const lastClickTargetRef = useRef<LastClickTarget | null>(null);
     const featureRectsRef = useRef<RectHitTarget<Feature>[]>([]);
     const enzymeRectsRef = useRef<RectHitTarget<CutSite>[]>([]);
@@ -1151,6 +1156,27 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         if (!canvas) return;
         const rect = canvas.getBoundingClientRect();
         const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+
+        const touchRes = touchControllerRef.current?.handlePointerDown({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+          x,
+          y,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
+        if (touchRes?.consumed) {
+          if (touchRes.isPinching) {
+            try {
+              canvas.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
         const cam = cameraRef.current;
         const width = sizeRef.current.width;
         const bp = xToBp(x, width, cam);
@@ -1253,6 +1279,19 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
         const rect = canvas.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
+
+        const touchRes = touchControllerRef.current?.handlePointerMove({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+          x,
+          y,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        });
+        if (touchRes?.consumed) {
+          return;
+        }
+
         const width = sizeRef.current.width;
         const cam = cameraRef.current;
         const len = propsRef.current.seqLength;
@@ -1416,6 +1455,22 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       (e: React.PointerEvent<HTMLCanvasElement>) => {
         const canvas = canvasRef.current;
         if (!canvas) return;
+
+        const touchRes = touchControllerRef.current?.handlePointerUp({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+        });
+        if (touchRes?.consumed) {
+          if (canvas.hasPointerCapture(e.pointerId)) {
+            try {
+              canvas.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+          return;
+        }
+
         const rect = canvas.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
@@ -1555,8 +1610,96 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
       [emitThrottledSelection, scheduleRender]
     );
 
+    const handlePointerCancel = useCallback(
+      (e: React.PointerEvent<HTMLCanvasElement>) => {
+        touchControllerRef.current?.handlePointerCancel({
+          pointerId: e.pointerId,
+          pointerType: e.pointerType,
+        });
+        cancelActiveDrag(e);
+      },
+      [cancelActiveDrag]
+    );
+
+    // Wire Touch & Apple Pencil gesture controller (pinch-zoom/pan, 500ms long-press, palm rejection)
     useEffect(() => {
-      const onBlur = () => cancelActiveDrag();
+      const controller = new TouchGestureController({
+        canLongPress: () => Boolean(propsRef.current.onContextMenuCanvas),
+        onCancelSinglePointer: () => {
+          dragRef.current.mode = "none";
+          dragRef.current.moved = false;
+        },
+        onPinchMove: (delta) => {
+          const cam = cameraRef.current;
+          const len = propsRef.current.seqLength;
+          const width = sizeRef.current.width;
+          const usableW = Math.max(1, width - padLeft - padRight);
+          const minSpan = Math.min(len, Math.max(1, Math.min(10, len)));
+          const curSpan = Math.max(minSpan, cam.viewEnd - cam.viewStart);
+          const prevMidX = delta.midX - delta.dx;
+          const anchorBp = cam.viewStart + ((prevMidX - padLeft) / usableW) * curSpan;
+          const safeScale = Math.max(0.1, delta.scaleFactor);
+          const nextSpan = Math.max(minSpan, Math.min(len, curSpan / safeScale));
+          let nextStart = anchorBp - ((delta.midX - padLeft) / usableW) * nextSpan;
+          let nextEnd = nextStart + nextSpan;
+
+          if (nextStart < 0) {
+            nextEnd -= nextStart;
+            nextStart = 0;
+          }
+          if (nextEnd > len) {
+            nextStart -= nextEnd - len;
+            nextEnd = len;
+          }
+          const clampedStart = Math.max(0, nextStart);
+          const clampedEnd = Math.min(len, nextEnd);
+          cam.viewStart = clampedStart;
+          cam.viewEnd = clampedEnd;
+          cam.targetStart = clampedStart;
+          cam.targetEnd = clampedEnd;
+          propsRef.current.onViewportChange?.({
+            start: Math.round(clampedStart),
+            end: Math.round(clampedEnd),
+          });
+          scheduleRender();
+        },
+        onLongPress: (evt) => {
+          const canvas = canvasRef.current;
+          const cb = propsRef.current.onContextMenuCanvas;
+          if (!canvas || !cb) return;
+          const synthetic = createSyntheticContextMenuEvent(canvas, evt.clientX, evt.clientY);
+          const enz = hitTestRects(evt.x, evt.y, enzymeRectsRef.current, 2);
+          if (enz) {
+            cb(synthetic, { kind: "enzyme", site: enz.data, x: evt.x, y: evt.y });
+            return;
+          }
+          const feat = hitTestRects(evt.x, evt.y, featureRectsRef.current, 1);
+          if (feat) {
+            cb(synthetic, { kind: "feature", feature: feat.data, x: evt.x, y: evt.y });
+            return;
+          }
+          const pr = hitTestRects(evt.x, evt.y, primerRectsRef.current, 2);
+          if (pr) {
+            cb(synthetic, { kind: "primer", primer: pr.data, x: evt.x, y: evt.y });
+            return;
+          }
+          cb(synthetic, null);
+        },
+      });
+      touchControllerRef.current = controller;
+      return () => {
+        controller.dispose();
+        if (touchControllerRef.current === controller) {
+          touchControllerRef.current = null;
+        }
+      };
+    }, [scheduleRender]);
+
+    useEffect(() => {
+      const onBlur = () => {
+        touchControllerRef.current?.reset();
+        cancelActiveDrag();
+      };
       window.addEventListener("blur", onBlur);
       return () => window.removeEventListener("blur", onBlur);
     }, [cancelActiveDrag]);
@@ -1692,10 +1835,11 @@ export const LinearMapCanvas = forwardRef<LinearMapCanvasHandle, LinearMapCanvas
           role="application"
           tabIndex={0}
           className="block h-full w-full touch-none"
+          style={{ touchAction: "none" }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
-          onPointerCancel={cancelActiveDrag}
+          onPointerCancel={handlePointerCancel}
           onLostPointerCapture={cancelActiveDrag}
           onPointerLeave={handlePointerLeave}
           onContextMenu={handleContextMenu}

@@ -115,18 +115,94 @@ function detectCircularRotationOffset(seqA: string, seqB: string): number {
     }
   }
 
+  const delta = lenB - lenA;
+  const modB = (n: number) => ((n % lenB) + lenB) % lenB;
+
+  if (delta === 0) {
+    let bestOffset = 0;
+    let bestVotes = 0;
+    for (const [offset, count] of votes.entries()) {
+      if (count > bestVotes) {
+        bestVotes = count;
+        bestOffset = offset;
+      }
+    }
+
+    const zeroVotes = votes.get(0) ?? 0;
+    if (bestOffset !== 0 && bestVotes >= Math.max(3, zeroVotes * 2)) {
+      return bestOffset;
+    }
+    return 0;
+  }
+
+  // When lengths differ (insertion/deletion of `delta` bp), k-mers before the indel vote for
+  // origin offset `O`, while k-mers after the indel vote for `(O + delta) mod lenB`.
+  // Score each candidate origin offset by combined prefix+suffix k-mer support and verify
+  // boundary alignment so a large insertion near origin doesn't mis-rotate to the post-indel block.
+  const candidates = new Set<number>([0]);
+  for (const offset of votes.keys()) {
+    candidates.add(offset);
+    candidates.add(modB(offset - delta));
+  }
+
   let bestOffset = 0;
-  let bestVotes = 0;
-  for (const [offset, count] of votes.entries()) {
-    if (count > bestVotes) {
-      bestVotes = count;
-      bestOffset = offset;
+  let bestScore = -1;
+  let zeroScore = 0;
+
+  for (const cand of candidates) {
+    const preVotes = votes.get(cand) ?? 0;
+    const postVotes = votes.get(modB(cand + delta)) ?? 0;
+    const combinedVotes = preVotes + postVotes;
+    if (cand === 0) zeroScore = combinedVotes;
+    if (combinedVotes > bestScore || (combinedVotes === bestScore && preVotes > (votes.get(bestOffset) ?? 0))) {
+      bestScore = combinedVotes;
+      bestOffset = cand;
     }
   }
 
-  const zeroVotes = votes.get(0) ?? 0;
-  if (bestOffset !== 0 && bestVotes >= Math.max(3, zeroVotes * 2)) {
-    return bestOffset;
+  // Collect top distinct candidate offsets (plus 0) and confirm using prefix+suffix match length
+  const rankedCandidates = Array.from(candidates)
+    .map((cand) => ({
+      cand,
+      score: (votes.get(cand) ?? 0) + (votes.get(modB(cand + delta)) ?? 0),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4)
+    .map((x) => x.cand);
+  if (!rankedCandidates.includes(0)) rankedCandidates.push(0);
+
+  const scoreBoundaryMatches = (off: number): number => {
+    const rotB = off === 0 ? seqB : seqB.slice(off) + seqB.slice(0, off);
+    const minL = Math.min(lenA, lenB);
+    let pref = 0;
+    while (pref < minL && seqA[pref] === rotB[pref]) pref++;
+    let suff = 0;
+    while (suff < minL - pref && seqA[lenA - 1 - suff] === rotB[lenB - 1 - suff]) suff++;
+    return pref + suff;
+  };
+
+  let bestBoundary = -1;
+  let chosenOffset = bestOffset;
+  for (const cand of rankedCandidates) {
+    const candVotes = (votes.get(cand) ?? 0) + (votes.get(modB(cand + delta)) ?? 0);
+    if (cand !== 0 && candVotes < Math.max(3, zeroScore)) continue;
+    const bm = scoreBoundaryMatches(cand);
+    if (bm > bestBoundary || (bm === bestBoundary && cand === 0)) {
+      bestBoundary = bm;
+      chosenOffset = cand;
+    }
+  }
+
+  if (chosenOffset !== 0 && bestScore >= Math.max(3, zeroScore * 2)) {
+    return chosenOffset;
+  }
+  // Also allow chosenOffset when boundary matching clearly dominates offset 0 (e.g. rotated + large indel)
+  if (
+    chosenOffset !== 0 &&
+    bestScore >= 3 &&
+    bestBoundary > scoreBoundaryMatches(0) + Math.max(20, Math.floor(Math.min(lenA, lenB) * 0.1))
+  ) {
+    return chosenOffset;
   }
   return 0;
 }
@@ -1132,33 +1208,43 @@ export function diffConstructs(
   }
 
   let seqB = alignedB.sequence.toUpperCase();
+  let { hunks: sequenceDiffs, matches } = computeSequenceDiffs(seqA, seqB);
+  const maxLen = Math.max(seqA.length, seqB.length);
 
-  // For dsDNA constructs, check reverse-complement orientation when forward orientation does not match identically
+  // For dsDNA constructs, check reverse-complement orientation when forward orientation does not
+  // align closely (handles exact RC, RC + circular rotation, and RC + SNPs / indels).
   if (
     seqA !== seqB &&
     constructA.moleculeType === "dsDNA" &&
     constructB.moleculeType === "dsDNA" &&
     seqA.length > 0 &&
-    seqA.length === rawSeqB.length
+    rawSeqB.length > 0 &&
+    (maxLen === 0 || matches / maxLen < 0.85)
   ) {
     const rcConstructB = reverseComplementConstruct(constructB);
     const rawRcSeqB = rcConstructB.sequence.toUpperCase();
     const rcOffset = bothCircular ? detectCircularRotationOffset(seqA, rawRcSeqB) : 0;
     const rcSeqB =
       rcOffset !== 0 ? rawRcSeqB.slice(rcOffset) + rawRcSeqB.slice(0, rcOffset) : rawRcSeqB;
-    if (seqA === rcSeqB) {
+    const rcDiff = computeSequenceDiffs(seqA, rcSeqB);
+    const rcIdentity = maxLen === 0 ? 1 : rcDiff.matches / maxLen;
+    if (
+      seqA === rcSeqB ||
+      (rcDiff.matches > matches &&
+        rcIdentity >= 0.6 &&
+        rcDiff.matches >= matches + Math.max(5, Math.floor(maxLen * 0.05)))
+    ) {
       reverseComplemented = true;
       circularOffset = rcOffset;
       alignedB = rcOffset !== 0 ? rotateOrigin(rcConstructB, rcOffset) : rcConstructB;
       seqB = rcSeqB;
+      sequenceDiffs = rcDiff.hunks;
+      matches = rcDiff.matches;
     }
   }
 
   const identicalSequence = seqA === seqB;
   const lengthDelta = seqB.length - seqA.length;
-
-  const { hunks: sequenceDiffs, matches } = computeSequenceDiffs(seqA, seqB);
-  const maxLen = Math.max(seqA.length, seqB.length);
   const identityPercent =
     maxLen === 0 ? 100 : Math.round((matches / maxLen) * 10000) / 100;
 

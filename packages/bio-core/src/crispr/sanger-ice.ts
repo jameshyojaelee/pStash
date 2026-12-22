@@ -116,13 +116,22 @@ function solveNnls(A: number[][], b: number[], iterations = 250): number[] {
   return x;
 }
 
-function alignHdrWindowToControl(
+interface AlignedHdrResult {
+  windowSeq: string;
+  /** Earliest control coordinate (< cutIdxCtrl + 2) where HDR differs from control, if any. */
+  earliestUpstreamDiffCtrl: number | null;
+}
+
+function alignHdrToControl(
   ctrlSeq: string,
   hdrRaw: string,
   cutIdxCtrl: number,
-  winStartCtrl: number,
-  effWin: number,
-): string | null {
+): {
+  hdrSeq: string;
+  shift: number;
+  earliestUpstreamDiffCtrl: number | null;
+  hdrDelta: number | null;
+} | null {
   const hdrClean = hdrRaw.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
   if (hdrClean.length < 10) return null;
 
@@ -133,34 +142,172 @@ function alignHdrWindowToControl(
       for (let aEnd = cutIdxCtrl - 2; aEnd >= k; aEnd -= 2) {
         const aStart = aEnd - k;
         const kmer = ctrlSeq.slice(aStart, aEnd);
+        if (kmer.includes("N")) continue;
         const hPos = hdrSeq.indexOf(kmer);
         if (hPos === -1) continue;
-        const hdrWinStart = winStartCtrl + (hPos - aStart);
-        if (hdrWinStart < 0 || hdrWinStart >= hdrSeq.length) continue;
-
-        let winSeq = hdrSeq.slice(hdrWinStart, hdrWinStart + effWin);
-        // If ssODN ends before effWin, extend seamlessly using downstream WT control sequence
-        if (winSeq.length < effWin) {
-          for (const rk of [14, 12, 10]) {
-            if (hdrSeq.length < rk) continue;
-            const tailKmer = hdrSeq.slice(hdrSeq.length - rk);
-            const ctrlTailPos = ctrlSeq.indexOf(tailKmer, Math.max(0, cutIdxCtrl - 5));
-            if (ctrlTailPos !== -1) {
-              const wtCont = ctrlSeq.slice(ctrlTailPos + rk);
-              winSeq = (winSeq + wtCont).slice(0, effWin);
-              break;
-            }
+        const shift = hPos - aStart; // hdrIndex = ctrlIndex + shift
+        // Check for upstream/cut-site substitutions in [max(0, cutIdxCtrl - 20), cutIdxCtrl + 2)
+        const scanStart = Math.max(0, cutIdxCtrl - 20);
+        const scanEnd = Math.min(ctrlSeq.length, cutIdxCtrl + 2);
+        let earliestUpstreamDiffCtrl: number | null = null;
+        for (let cPos = scanStart; cPos < scanEnd; cPos++) {
+          const hIdx = cPos + shift;
+          if (hIdx < 0 || hIdx >= hdrSeq.length) continue;
+          const cb = ctrlSeq[cPos];
+          const hb = hdrSeq[hIdx];
+          if (cb !== "N" && hb !== "N" && cb !== hb) {
+            earliestUpstreamDiffCtrl = cPos;
+            break;
           }
         }
-        if (winSeq.length >= effWin) {
-          return winSeq.slice(0, effWin);
+        // Detect net HDR indel length (hdrDelta) via downstream anchor matching ctrlSeq
+        let hdrDelta: number | null = null;
+        for (const rk of [14, 12, 10]) {
+          if (hdrSeq.length < rk) continue;
+          const tailStart = hdrSeq.length - rk;
+          const tailKmer = hdrSeq.slice(tailStart);
+          const ctrlTailPos = ctrlSeq.indexOf(tailKmer, Math.max(0, cutIdxCtrl - 5));
+          if (ctrlTailPos !== -1) {
+            hdrDelta = tailStart - ctrlTailPos - shift;
+            break;
+          }
         }
+        return { hdrSeq, shift, earliestUpstreamDiffCtrl, hdrDelta };
+      }
+    }
+  }
+  return null;
+}
+
+function extractAlignedHdrWindow(
+  ctrlSeq: string,
+  aligned: { hdrSeq: string; shift: number } | null,
+  hdrRaw: string,
+  cutIdxCtrl: number,
+  winStartCtrl: number,
+  effWin: number,
+): string | null {
+  if (aligned) {
+    const { hdrSeq, shift } = aligned;
+    const hdrWinStart = winStartCtrl + shift;
+    if (hdrWinStart >= 0 && hdrWinStart < hdrSeq.length) {
+      let winSeq = hdrSeq.slice(hdrWinStart, hdrWinStart + effWin);
+      if (winSeq.length < effWin) {
+        for (const rk of [14, 12, 10]) {
+          if (hdrSeq.length < rk) continue;
+          const tailKmer = hdrSeq.slice(hdrSeq.length - rk);
+          const ctrlTailPos = ctrlSeq.indexOf(tailKmer, Math.max(0, cutIdxCtrl - 5));
+          if (ctrlTailPos !== -1) {
+            const wtCont = ctrlSeq.slice(ctrlTailPos + rk);
+            winSeq = (winSeq + wtCont).slice(0, effWin);
+            break;
+          }
+        }
+      }
+      if (winSeq.length >= effWin) {
+        return winSeq.slice(0, effWin);
       }
     }
   }
 
   // Backwards-compatible fallback when caller passes a pre-sliced window starting at winStartCtrl
+  const hdrClean = hdrRaw.toUpperCase().replace(/U/g, "T").replace(/[^ACGT]/g, "");
   return hdrClean.length >= effWin ? hdrClean.slice(0, effWin) : null;
+}
+
+function findUpstreamAnchorOffset(
+  ctrlSeq: string,
+  editSeq: string,
+  cutIdxCtrl: number,
+): { offsetDelta: number; identity: number; matched: boolean; exact: boolean } {
+  const upstreamEnd = Math.max(0, cutIdxCtrl - 5);
+  const upstreamStart = Math.max(0, upstreamEnd - 120);
+  const upstreamLen = upstreamEnd - upstreamStart;
+
+  if (upstreamLen < 12) {
+    return { offsetDelta: 0, identity: 1, matched: true, exact: false };
+  }
+
+  // Fast path: exact 18-bp anchor near cut site
+  const fastStart = Math.max(0, cutIdxCtrl - 45);
+  const fastLen = Math.min(18, Math.max(0, cutIdxCtrl - fastStart - 2));
+  if (fastLen >= 10) {
+    const fastAnchor = ctrlSeq.slice(fastStart, fastStart + fastLen);
+    if (!fastAnchor.includes("N")) {
+      const pos = editSeq.indexOf(fastAnchor);
+      if (pos !== -1) {
+        return { offsetDelta: pos - fastStart, identity: 1, matched: true, exact: true };
+      }
+    }
+  }
+
+  // Robust k-mer offset voting across upstream region (tolerates 'N' calls, SNPs, and large trim shifts)
+  const votes = new Map<number, number>();
+  const k = Math.min(12, Math.max(8, Math.floor(upstreamLen / 3)));
+  const kmerIndex = new Map<string, number[]>();
+  for (let p = 0; p + k <= editSeq.length; p++) {
+    const km = editSeq.slice(p, p + k);
+    if (km.includes("N")) continue;
+    const arr = kmerIndex.get(km);
+    if (arr) {
+      if (arr.length < 8) arr.push(p);
+    } else {
+      kmerIndex.set(km, [p]);
+    }
+  }
+
+  for (let c = upstreamStart; c + k <= upstreamEnd; c += 2) {
+    const km = ctrlSeq.slice(c, c + k);
+    if (km.includes("N")) continue;
+    const hits = kmerIndex.get(km);
+    if (!hits) continue;
+    for (const e of hits) {
+      const delta = e - c;
+      votes.set(delta, (votes.get(delta) ?? 0) + 1);
+    }
+  }
+
+  const evalIdentity = (delta: number): { id: number; compared: number } => {
+    let matches = 0;
+    let compared = 0;
+    for (let c = upstreamStart; c < upstreamEnd; c++) {
+      const e = c + delta;
+      if (e < 0 || e >= editSeq.length) continue;
+      const cb = ctrlSeq[c];
+      const eb = editSeq[e];
+      if (cb === "N" || eb === "N") continue;
+      compared++;
+      if (cb === eb) matches++;
+    }
+    return { id: compared > 0 ? matches / compared : 0, compared };
+  };
+
+  let bestDelta = 0;
+  let bestIdentity = -1;
+  let bestCompared = 0;
+
+  const topCandidates = [...votes.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([d]) => d);
+  if (!topCandidates.includes(0)) topCandidates.push(0);
+
+  for (const delta of topCandidates) {
+    const { id, compared } = evalIdentity(delta);
+    if (compared >= Math.min(15, Math.floor(upstreamLen * 0.5)) && id > bestIdentity) {
+      bestIdentity = id;
+      bestDelta = delta;
+      bestCompared = compared;
+    }
+  }
+
+  const matched = bestCompared >= Math.min(15, Math.floor(upstreamLen * 0.5)) && bestIdentity >= 0.65;
+  return {
+    offsetDelta: bestDelta,
+    identity: Math.max(0, bestIdentity),
+    matched,
+    exact: false,
+  };
 }
 
 /**
@@ -204,27 +351,51 @@ export function deconvolveSangerEditing(
     };
   }
 
-  // Align edited trace to control trace using an anchor strictly upstream of cut site
-  const anchorStart = Math.max(0, cutIdxCtrl - 45);
-  const maxSafeAnchorLen = Math.max(0, cutIdxCtrl - anchorStart - 2);
-  const anchorLen = Math.min(18, maxSafeAnchorLen);
-  const anchor = anchorLen >= 8 ? ctrlSeq.slice(anchorStart, anchorStart + anchorLen) : "";
-  let editAnchorPos = anchor.length >= 8 ? editSeq.indexOf(anchor) : -1;
-  if (editAnchorPos === -1) {
-    // Fallback to same coordinate offset if trace starts identically or cut is too close to start
-    editAnchorPos = anchorStart;
-    warnings.push("Upstream anchor had minor base-call noise; aligned by coordinate offset.");
+  // Align edited trace to control trace using robust upstream k-mer alignment
+  const anchorResult = findUpstreamAnchorOffset(ctrlSeq, editSeq, cutIdxCtrl);
+  if (!anchorResult.matched) {
+    return {
+      ok: false,
+      guideCutIndexControl: cutIdxCtrl,
+      editingEfficiencyPct: 0,
+      knockoutScorePct: 0,
+      hdrEfficiencyPct: 0,
+      rSquared: 0,
+      contributions: [],
+      warnings: [
+        `Failed to align edited trace to control upstream of cut site (best identity ${(anchorResult.identity * 100).toFixed(1)}%).`,
+      ],
+    };
   }
-  const offsetDelta = editAnchorPos - anchorStart;
+  if (!anchorResult.exact && anchorResult.identity < 0.92) {
+    warnings.push(
+      `Upstream anchor had minor base-call noise (identity ${(anchorResult.identity * 100).toFixed(1)}%); aligned by k-mer offset (${anchorResult.offsetDelta >= 0 ? "+" : ""}${anchorResult.offsetDelta} bp).`,
+    );
+  }
+  const offsetDelta = anchorResult.offsetDelta;
 
   const ctrlFluoro = extractPerBaseFluorescence(controlTrace);
   const editFluoro = extractPerBaseFluorescence(editedTrace);
 
-  // Inference window starts 2 bp after cut site
-  const winStartCtrl = cutIdxCtrl + 2;
+  // If HDR sequence edits bases upstream of cutIdxCtrl + 2 (e.g. seed/PAM substitution),
+  // extend the inference window start upstream so those diagnostic HDR bases are included in NNLS.
+  const alignedHdr = options.hdrSequence
+    ? alignHdrToControl(ctrlSeq, options.hdrSequence, cutIdxCtrl)
+    : null;
+  const baseWinStart = cutIdxCtrl + 2;
+  const hdrStartCandidate =
+    alignedHdr && alignedHdr.earliestUpstreamDiffCtrl !== null
+      ? Math.max(0, alignedHdr.earliestUpstreamDiffCtrl - 2)
+      : baseWinStart;
+  const winStartCtrl = Math.max(
+    Math.max(0, -offsetDelta),
+    Math.min(baseWinStart, hdrStartCandidate),
+  );
+  const upstreamExtension = Math.max(0, baseWinStart - winStartCtrl);
+
   const maxAvailCtrl = ctrlFluoro.length - winStartCtrl - maxIndel - 2;
   const maxAvailEdit = editFluoro.length - (winStartCtrl + offsetDelta) - 2;
-  const effWin = Math.min(windowBp, maxAvailCtrl, maxAvailEdit);
+  const effWin = Math.min(windowBp + upstreamExtension, maxAvailCtrl, maxAvailEdit);
 
   if (effWin < 15) {
     return {
@@ -239,16 +410,24 @@ export function deconvolveSangerEditing(
     };
   }
 
-  // Build candidate shift list: 0 (WT), then deletions (-1..-maxIndel), insertions (+1..+maxIndel), and optional HDR
-  const shifts: Array<number | "HDR"> = [0];
-  for (let k = 1; k <= maxIndel; k++) {
-    shifts.push(-k);
-    shifts.push(k);
-  }
+  // Build candidate shift list: 0 (WT), deletions (-1..-maxIndel), insertions (+1..+maxIndel), and optional HDR.
+  // When an HDR knock-in has a non-zero net length shift `hdrDelta` (e.g. +14 bp knock-in), exclude the
+  // collinear generic shift `k = hdrDelta` (matching Synthego ICE's proposal filter) so HDR signal does
+  // not leak into the generic `+hdrDelta bp` indel column.
   const hdrWindowSeq = options.hdrSequence
-    ? alignHdrWindowToControl(ctrlSeq, options.hdrSequence, cutIdxCtrl, winStartCtrl, effWin)
+    ? extractAlignedHdrWindow(ctrlSeq, alignedHdr, options.hdrSequence, cutIdxCtrl, winStartCtrl, effWin)
     : null;
   const hasHdr = Boolean(hdrWindowSeq && hdrWindowSeq.length >= effWin);
+  const collinearHdrShift =
+    hasHdr && alignedHdr && alignedHdr.hdrDelta !== null && alignedHdr.hdrDelta !== 0
+      ? alignedHdr.hdrDelta
+      : null;
+
+  const shifts: Array<number | "HDR"> = [0];
+  for (let k = 1; k <= maxIndel; k++) {
+    if (-k !== collinearHdrShift) shifts.push(-k);
+    if (k !== collinearHdrShift) shifts.push(k);
+  }
   if (hasHdr) shifts.push("HDR");
 
   // Assemble NNLS matrix A (4*effWin rows x shifts.length cols) and observation vector b
@@ -256,8 +435,10 @@ export function deconvolveSangerEditing(
   const b: number[] = [];
 
   for (let p = 0; p < effWin; p++) {
-    const editIdx = winStartCtrl + offsetDelta + p;
+    const ctrlPos = winStartCtrl + p;
+    const editIdx = ctrlPos + offsetDelta;
     const obsVec = editFluoro[editIdx];
+    const relFromBase = ctrlPos - baseWinStart;
     for (let ch = 0; ch < 4; ch++) {
       const row: number[] = [];
       for (const sh of shifts) {
@@ -265,17 +446,22 @@ export function deconvolveSangerEditing(
           const base = hdrWindowSeq[p] ?? "N";
           row.push(CHANNELS[ch] === base ? 1 : 0);
         } else if (typeof sh === "number") {
-          // Deletion of d bases (sh = -d) shifts downstream control trace left by d (reads ctrl[pos + d])
-          // Insertion of i bases (sh = +i) shifts downstream control trace right by i (reads ctrl[pos - i])
-          // Because inference window begins at winStartCtrl = cutIdxCtrl + 2, inserted bases occupy [0, sh - 2)
-          const srcIdx = winStartCtrl + p - sh;
-          if (sh > 0 && p < sh - 2) {
-            // Inserted bases have uniform prior across 4 channels (0.25)
-            row.push(0.25);
-          } else if (srcIdx >= 0 && srcIdx < ctrlFluoro.length) {
-            row.push(ctrlFluoro[srcIdx][ch]);
+          // Upstream of the downstream decomposition boundary (ctrlPos < cutIdxCtrl + 2),
+          // cut-site NHEJ indel alleles have not shifted the chromatogram yet and match WT control.
+          if (sh === 0 || relFromBase < 0) {
+            row.push(ctrlPos >= 0 && ctrlPos < ctrlFluoro.length ? ctrlFluoro[ctrlPos][ch] : 0.25);
           } else {
-            row.push(0.25);
+            // Deletion of d bases (sh = -d) shifts downstream control trace left by d (reads ctrl[pos + d])
+            // Insertion of i bases (sh = +i) shifts downstream control trace right by i (reads ctrl[pos - i])
+            // Inserted bases occupy [0, sh - 2) relative to baseWinStart = cutIdxCtrl + 2
+            const srcIdx = ctrlPos - sh;
+            if (sh > 0 && relFromBase < sh - 2) {
+              row.push(0.25);
+            } else if (srcIdx >= 0 && srcIdx < ctrlFluoro.length) {
+              row.push(ctrlFluoro[srcIdx][ch]);
+            } else {
+              row.push(0.25);
+            }
           }
         }
       }

@@ -150,7 +150,15 @@ function reverseComplementIupac(seq: string): string {
 function iupacPatternToRegex(motif: string): RegExp {
   let pattern = "";
   for (let i = 0; i < motif.length; i++) {
-    pattern += IUPAC_REGEX_MAP[motif[i]] ?? motif[i];
+    const ch = motif[i];
+    const mapped = IUPAC_REGEX_MAP[ch];
+    if (mapped) {
+      pattern += mapped;
+    } else if (/[.*+?^${}()|[\]\\]/.test(ch)) {
+      pattern += `\\${ch}`;
+    } else {
+      pattern += ch;
+    }
   }
   // Use lookahead so overlapping matches are all detected
   return new RegExp(`(?=(${pattern}))`, "g");
@@ -554,18 +562,33 @@ function isDnaCodingInput(raw: string, forcedType?: "dna" | "protein"): boolean 
   if (forcedType === "protein") return false;
   const clean = raw.replace(/\s+/g, "").toUpperCase();
   if (clean.length === 0) return true;
+  // Single or 2-letter strings (e.g. "A", "AG") cannot form a DNA codon -> protein peptide
+  if (clean.length < 3) return false;
   // Strictly protein-only symbols (never valid IUPAC nucleic acid codes) -> protein
   if (/[EFILPQZ*JOX]/.test(clean)) return false;
-  // Pure ACGTU -> always DNA (even if not divisible by 3, handled cleanly with a warning)
-  if (/^[ACGTU]+$/.test(clean)) return true;
-  // Valid IUPAC DNA string with predominantly canonical bases (>= 70% ACGTU) -> DNA
-  if (/^[ACGTRYSWKMBDHVN]+$/.test(clean)) {
+
+  const hasCanonicalDnaStart = /^(?:ATG|GTG|TTG|CTG|AUG|GUG|UUG|CUG)/.test(clean);
+  const hasCanonicalDnaStop = /(?:TAA|TAG|TGA|UAA|UAG|UGA)$/.test(clean);
+
+  // Pure ACGTU: treat very short <=6-char strings lacking start/stop codons (e.g. "ACTGCG")
+  // as short ACGT-only peptides; longer or start/stop-framed strings are DNA.
+  if (/^[ACGTU]+$/.test(clean)) {
+    if (clean.length <= 6 && !hasCanonicalDnaStart && !hasCanonicalDnaStop) {
+      return false;
+    }
+    return true;
+  }
+
+  // Degenerate IUPAC string: only classify as DNA when predominantly canonical (>= 70% ACGTU)
+  // AND framed by a canonical start/stop codon (prevents peptides like "AAAGGGCCCTTR" from
+  // being misclassified as DNA while preserving IUPAC CDSs like "ATGGCTNGCTAA").
+  if (/^[ACGTRYSWKMBDHVNU]+$/.test(clean)) {
     let acgtu = 0;
     for (let i = 0; i < clean.length; i++) {
       const ch = clean[i];
       if (ch === "A" || ch === "C" || ch === "G" || ch === "T" || ch === "U") acgtu++;
     }
-    return acgtu / clean.length >= 0.7;
+    return acgtu / clean.length >= 0.7 && (hasCanonicalDnaStart || hasCanonicalDnaStop);
   }
   return false;
 }
@@ -935,6 +958,17 @@ export function optimizeCodons(
   const enzymeLookup = overrides?.getEnzyme ?? getEnzyme;
   const minGc = options.minGcPercent ?? 35;
   const maxGc = options.maxGcPercent ?? 65;
+  if (
+    !Number.isFinite(minGc) ||
+    !Number.isFinite(maxGc) ||
+    minGc < 0 ||
+    maxGc > 100 ||
+    minGc > maxGc
+  ) {
+    throw new RangeError(
+      `Invalid GC bounds: minGcPercent (${minGc}) and maxGcPercent (${maxGc}) must satisfy 0 <= minGcPercent <= maxGcPercent <= 100.`,
+    );
+  }
   const maxHomopolymer = Math.max(2, options.maxHomopolymer ?? 5);
   const rng = createSeededRng(options.seed ?? 1337);
   const warnings: string[] = [];
@@ -1181,15 +1215,59 @@ export function optimizeCodons(
         (h) => h.start < cdsEndOffset && h.end > cdsOffset,
       );
     }
-    const homopolymers = findHomopolymerHits(
-      fullSeq.slice(cdsOffset, cdsEndOffset),
-      maxHomopolymer,
-    ).map((h) => ({
-      base: h.base,
-      start: h.start + cdsOffset,
-      end: h.end + cdsOffset,
-    }));
+    // Detect homopolymers inside the CDS AND spanning CDS-flank boundaries
+    const homopolymers = findHomopolymerHits(fullSeq, maxHomopolymer).filter(
+      (h) => h.start < cdsEndOffset && h.end > cdsOffset,
+    );
     return { forbidden, homopolymers };
+  };
+
+  // Fast O(1) local-window violation counter around codon range [loCodon..hiCodon]
+  // eliminates O(N^2) full-sequence string rebuilds & regex scans on long ORFs (3-5k aa).
+  const maxMotifLen = Math.max(
+    maxHomopolymer + 2,
+    forbiddenPatterns.reduce((m, p) => Math.max(m, p.length), 8),
+  );
+  const localCodonPad = Math.ceil(maxMotifLen / 3) + 2;
+
+  const countLocalViolations = (loCodon: number, hiCodon: number): { forbidden: number; homopolymers: number } => {
+    const winStartC = Math.max(0, loCodon - localCodonPad);
+    const winEndC = Math.min(codons.length, hiCodon + 1 + localCodonPad);
+    const localLeft = winStartC === 0 ? leftFlank : "";
+    const localRight = winEndC === codons.length ? trailingBases + rightFlank : "";
+    let mid = "";
+    for (let c = winStartC; c < winEndC; c++) mid += codons[c];
+    const localStr = localLeft + mid + localRight;
+    const localCdsStart = localLeft.length;
+    const localCdsEnd = localCdsStart + mid.length;
+
+    let fCount: number;
+    if (exonFlanks.length > 1) {
+      // Multi-exon: check only exons overlapping [winStartC*3, winEndC*3)
+      const bpLo = winStartC * 3;
+      const bpHi = winEndC * 3;
+      const fullCds = codons.join("") + trailingBases;
+      fCount = 0;
+      for (const ex of exonFlanks) {
+        if (ex.cdsEnd <= bpLo || ex.cdsStart >= bpHi) continue;
+        const exonSeq = fullCds.slice(ex.cdsStart, ex.cdsEnd);
+        const exLeftLen = ex.leftFlank.length;
+        const exContext = ex.leftFlank + exonSeq + ex.rightFlank;
+        const exHits = findPatternHits(exContext, forbiddenPatterns).filter(
+          (h) => h.start < exLeftLen + exonSeq.length && h.end > exLeftLen,
+        );
+        fCount += exHits.length;
+      }
+    } else {
+      fCount = findPatternHits(localStr, forbiddenPatterns).filter(
+        (h) => h.start < localCdsEnd && h.end > localCdsStart,
+      ).length;
+    }
+
+    const hCount = findHomopolymerHits(localStr, maxHomopolymer).filter(
+      (h) => h.start < localCdsEnd && h.end > localCdsStart,
+    ).length;
+    return { forbidden: fCount, homopolymers: hCount };
   };
 
   // 4. Pass 2: Iterative forbidden site & homopolymer elimination
@@ -1201,7 +1279,6 @@ export function optimizeCodons(
     const { forbidden, homopolymers } = countViolations(fullSeq);
     if (forbidden.length === 0 && homopolymers.length === 0) break;
 
-    const currentPenalty = forbidden.length * 100 + homopolymers.length * 20;
     let madeProgress = false;
 
     // Prioritize forbidden restriction/motif sites first, then homopolymers
@@ -1215,6 +1292,9 @@ export function optimizeCodons(
       const relEnd = Math.min(cdsLen, target.end - cdsOffset);
       const firstC = Math.max(0, Math.floor(relStart / 3));
       const lastC = Math.min(codons.length - 1, Math.floor((relEnd - 1) / 3));
+
+      const baseLocal = countLocalViolations(firstC, lastC);
+      const currentPenalty = baseLocal.forbidden * 100 + baseLocal.homopolymers * 20;
 
       let bestEdit: {
         updates: Array<[number, string]>;
@@ -1233,8 +1313,8 @@ export function optimizeCodons(
         for (const alt of syns) {
           if (alt === origC) continue;
           codons[cIdx] = alt;
-          const v = countViolations(buildFullContext(codons));
-          const penalty = v.forbidden.length * 100 + v.homopolymers.length * 20;
+          const v = countLocalViolations(firstC, lastC);
+          const penalty = v.forbidden * 100 + v.homopolymers * 20;
           codons[cIdx] = origC;
 
           if (penalty < currentPenalty) {
@@ -1272,9 +1352,8 @@ export function optimizeCodons(
                 if (alt1 === o1 && alt2 === o2) continue;
                 codons[i1] = alt1;
                 codons[i2] = alt2;
-                const v = countViolations(buildFullContext(codons));
-                const penalty =
-                  v.forbidden.length * 100 + v.homopolymers.length * 20;
+                const v = countLocalViolations(firstC, lastC);
+                const penalty = v.forbidden * 100 + v.homopolymers * 20;
                 codons[i1] = o1;
                 codons[i2] = o2;
 
@@ -1315,26 +1394,43 @@ export function optimizeCodons(
   }
 
   // 5. Pass 3: Local 40-bp GC window smoothing into [minGcPercent, maxGcPercent]
+  // Uses incremental per-base GC array + O(1) local violation checks and scales maxGcEdits
+  // dynamically with gene length so 3-5k aa genes finish in <150 ms with 0 OOB windows.
   const windowSize = Math.min(40, cdsLen);
   if (windowSize >= 12) {
-    const maxGcEdits = Math.min(400, codons.length * 2);
+    const maxGcEdits = Math.max(400, codons.length * 3);
     const unfixableWindows = new Set<number>();
 
+    // Maintain per-base GC flags (0 or 1) for O(1) window GC tracking
+    const isGcBase = new Uint8Array(cdsLen);
+    for (let c = 0; c < codons.length; c++) {
+      const cod = codons[c];
+      for (let k = 0; k < 3; k++) {
+        const ch = cod[k];
+        isGcBase[c * 3 + k] = ch === "G" || ch === "C" ? 1 : 0;
+      }
+    }
+
     for (let iter = 0; iter < maxGcEdits; iter++) {
-      const cdsStr = codons.join("");
       let worstPos = -1;
       let worstExcess = 0;
       let worstGc = 50;
 
-      const step = 1;
-      for (let pos = 0; pos <= cdsStr.length - windowSize; pos += step) {
-        if (unfixableWindows.has(pos)) continue;
-        const gc = computeGcPercent(cdsStr.slice(pos, pos + windowSize));
-        const excess = gc > maxGc ? gc - maxGc : gc < minGc ? minGc - gc : 0;
-        if (excess > worstExcess) {
-          worstExcess = excess;
-          worstPos = pos;
-          worstGc = gc;
+      // O(N) sliding window sum across all 40-bp positions
+      let gcSum = 0;
+      for (let i = 0; i < windowSize; i++) gcSum += isGcBase[i];
+      for (let pos = 0; pos <= cdsLen - windowSize; pos++) {
+        if (pos > 0) {
+          gcSum += isGcBase[pos + windowSize - 1] - isGcBase[pos - 1];
+        }
+        if (!unfixableWindows.has(pos)) {
+          const gc = (gcSum * 100) / windowSize;
+          const excess = gc > maxGc ? gc - maxGc : gc < minGc ? minGc - gc : 0;
+          if (excess > worstExcess) {
+            worstExcess = excess;
+            worstPos = pos;
+            worstGc = gc;
+          }
         }
       }
 
@@ -1346,7 +1442,6 @@ export function optimizeCodons(
         codons.length - 1,
         Math.floor((worstPos + windowSize - 1) / 3),
       );
-      const currentViolations = countViolations(buildFullContext(codons));
 
       let bestMove: { cIdx: number; alt: string; score: number } | null = null;
 
@@ -1358,6 +1453,8 @@ export function optimizeCodons(
         const syns = sortedSynonymsForAa(expectedProtein[cIdx]);
         if (syns.length < 2) continue;
 
+        const baseLocal = countLocalViolations(cIdx, cIdx);
+
         for (const alt of syns) {
           if (alt === origC) continue;
           const altGcCount = gcCount3(alt);
@@ -1366,29 +1463,40 @@ export function optimizeCodons(
           if (!needLowerGc && gcDelta <= 0) continue;
 
           codons[cIdx] = alt;
-          const fullSeq = buildFullContext(codons);
-          const v = countViolations(fullSeq);
+          const v = countLocalViolations(cIdx, cIdx);
           // Allow non-worsening moves so a single unfixable site/homopolymer does not disable GC smoothing across the whole gene
           let valid =
-            v.forbidden.length <= currentViolations.forbidden.length &&
-            v.homopolymers.length <= currentViolations.homopolymers.length;
+            v.forbidden <= baseLocal.forbidden &&
+            v.homopolymers <= baseLocal.homopolymers;
 
-          // Prevent oscillation: do not push any overlapping 40-bp window past the opposite bound
+          // Prevent oscillation: check overlapping 40-bp windows in O(windowSize) using isGcBase
           if (valid) {
-            const cdsAfter = codons.join("");
-            const checkStart = Math.max(0, cIdx * 3 - windowSize + 1);
-            const checkEnd = Math.min(cdsAfter.length - windowSize, cIdx * 3 + 2);
-            for (let p = checkStart; p <= checkEnd; p += 3) {
-              const localGc = computeGcPercent(cdsAfter.slice(p, p + windowSize));
-              if (needLowerGc && localGc < minGc) {
-                valid = false;
-                break;
+            const b0 = cIdx * 3;
+            const prev0 = isGcBase[b0];
+            const prev1 = isGcBase[b0 + 1];
+            const prev2 = isGcBase[b0 + 2];
+            isGcBase[b0] = alt[0] === "G" || alt[0] === "C" ? 1 : 0;
+            isGcBase[b0 + 1] = alt[1] === "G" || alt[1] === "C" ? 1 : 0;
+            isGcBase[b0 + 2] = alt[2] === "G" || alt[2] === "C" ? 1 : 0;
+
+            const checkStart = Math.max(0, b0 - windowSize + 1);
+            const checkEnd = Math.min(cdsLen - windowSize, b0 + 2);
+            let localSum = 0;
+            for (let q = checkStart; q < checkStart + windowSize; q++) localSum += isGcBase[q];
+            for (let p = checkStart; p <= checkEnd; p++) {
+              if (p > checkStart) {
+                localSum += isGcBase[p + windowSize - 1] - isGcBase[p - 1];
               }
-              if (!needLowerGc && localGc > maxGc) {
+              const localGc = (localSum * 100) / windowSize;
+              if ((needLowerGc && localGc < minGc) || (!needLowerGc && localGc > maxGc)) {
                 valid = false;
                 break;
               }
             }
+
+            isGcBase[b0] = prev0;
+            isGcBase[b0 + 1] = prev1;
+            isGcBase[b0 + 2] = prev2;
           }
 
           codons[cIdx] = origC;
@@ -1407,6 +1515,10 @@ export function optimizeCodons(
 
       if (bestMove) {
         codons[bestMove.cIdx] = bestMove.alt;
+        const b0 = bestMove.cIdx * 3;
+        isGcBase[b0] = bestMove.alt[0] === "G" || bestMove.alt[0] === "C" ? 1 : 0;
+        isGcBase[b0 + 1] = bestMove.alt[1] === "G" || bestMove.alt[1] === "C" ? 1 : 0;
+        isGcBase[b0 + 2] = bestMove.alt[2] === "G" || bestMove.alt[2] === "C" ? 1 : 0;
       } else {
         unfixableWindows.add(worstPos);
       }

@@ -657,14 +657,16 @@ function resolveBaseColumn(
       o.mixedPeakIupac !== undefined &&
       (o.isQualityLess ||
         o.quality >= opts.conflictMinQuality ||
-        (Boolean(o.hasFluorescenceMixedPeak) && o.quality >= 10));
+        (Boolean(o.hasFluorescenceMixedPeak) && baseObs.length === 1 && o.quality >= 10));
 
     if (isMixedActive && o.mixedPrimaryBase && o.mixedSecondaryBase) {
-      mixedObsWeight += o.weight;
-      activeMixedObs.push(o);
       const r = o.mixedSecondaryRatio ?? 0.5;
       const pW = o.weight / (1 + r);
       const sW = (o.weight * r) / (1 + r);
+      // Weight mixed-peak evidence by actual secondary-peak weight (not 100% of o.weight)
+      // so a single-strand dye shoulder cannot overwhelm a clean high-Q opposite strand.
+      mixedObsWeight += sW;
+      activeMixedObs.push(o);
       if (o.mixedPrimaryBase in alleleWeights) {
         const pb = o.mixedPrimaryBase as (typeof BASES)[number];
         alleleWeights[pb] += pW;
@@ -685,11 +687,23 @@ function resolveBaseColumn(
     }
   }
 
-  // 1. Check verified mixed peaks at consensus weight
+  // 1. Check verified mixed peaks at consensus secondary-allele weight.
+  // On multi-read columns, a lone mixed peak against clean opposite read(s) requires a strong
+  // heterozygous ratio (>= 0.40) and secondary weight share >= half of conflictMinMinorFraction.
+  const secondaryWeightShare = baseWeight > 0 ? mixedObsWeight / baseWeight : 0;
+  const minMixedSecondaryShare =
+    baseObs.length === 1
+      ? Math.min(0.2, opts.conflictMinMinorFraction)
+      : opts.conflictMinMinorFraction * 0.5;
+  const hasStrongSingleMixed =
+    activeMixedObs.length === 1 &&
+    (activeMixedObs[0].mixedSecondaryRatio ?? 0.5) >= 0.4 &&
+    (activeMixedObs[0].isQualityLess ||
+      activeMixedObs[0].quality >= opts.conflictMinQuality);
   const hasConsensusMixedPeak =
     activeMixedObs.length > 0 &&
-    baseWeight > 0 &&
-    mixedObsWeight / baseWeight >= opts.conflictMinMinorFraction;
+    secondaryWeightShare >= minMixedSecondaryShare &&
+    (baseObs.length === 1 || activeMixedObs.length >= 2 || hasStrongSingleMixed);
 
   if (hasConsensusMixedPeak) {
     let mask = 0;
@@ -2593,6 +2607,104 @@ function countNsInSegments(seq: string, segments: FeatureSegment[]): number {
   return nCount;
 }
 
+function isSplicedMultiSegmentFeature(
+  feat: Feature,
+  refLen: number,
+  refCircular: boolean,
+): boolean {
+  if (feat.segments.length < 2) return false;
+  for (let i = 0; i < feat.segments.length - 1; i++) {
+    const curr = feat.segments[i];
+    const next = feat.segments[i + 1];
+    const isContiguous = curr.end === next.start;
+    const isOriginWrap = refCircular && curr.end === refLen && next.start === 0;
+    if (!isContiguous && !isOriginWrap) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function mapSegmentSequenceToContig(
+  segSeq: string,
+  contigSeq: string,
+  circular: boolean,
+  contigIndex: ReturnType<typeof createReferenceKmerIndex>,
+  preferredStrand?: 1 | -1,
+): {
+  start: number;
+  end: number;
+  wrapsOrigin: boolean;
+  strand: 1 | -1;
+  identity: number;
+  coverage: number;
+  indelGap: number;
+} | null {
+  const segLen = segSeq.length;
+  const contigLen = contigSeq.length;
+  if (segLen === 0 || contigLen === 0) return null;
+
+  const searchSpace = circular
+    ? contigSeq + contigSeq.slice(0, Math.min(contigLen, segLen - 1))
+    : contigSeq;
+
+  const tryExact = (query: string, s: 1 | -1) => {
+    const pos = searchSpace.indexOf(query);
+    if (pos === -1 || pos >= contigLen) return null;
+    const rawEnd = pos + segLen;
+    if (circular && rawEnd > contigLen) {
+      return {
+        start: pos,
+        end: mod(rawEnd, contigLen),
+        wrapsOrigin: true,
+        strand: s,
+        identity: 100,
+        coverage: 1,
+        indelGap: 0,
+      };
+    }
+    return {
+      start: pos,
+      end: rawEnd,
+      wrapsOrigin: false,
+      strand: s,
+      identity: 100,
+      coverage: 1,
+      indelGap: 0,
+    };
+  };
+
+  if (preferredStrand === 1 || preferredStrand === undefined) {
+    const fwd = tryExact(segSeq, 1);
+    if (fwd) return fwd;
+  }
+  if (preferredStrand === -1 || preferredStrand === undefined) {
+    const rev = tryExact(reverseComplement(segSeq, false), -1);
+    if (rev) return rev;
+  }
+
+  if (segLen >= 10) {
+    const query = preferredStrand === -1 ? reverseComplement(segSeq, false) : segSeq;
+    const aln = alignPairwise(contigSeq, query, {
+      mode: "semi_global",
+      autoOrient: preferredStrand === undefined,
+      circularReference: circular,
+      referenceIndex: segLen >= 25 ? contigIndex : undefined,
+    });
+    if (aln.alignedRef.length === 0) return null;
+    return {
+      start: aln.refStart,
+      end: aln.refEnd,
+      wrapsOrigin: aln.wrapsOrigin,
+      strand: preferredStrand ?? aln.strand,
+      identity: aln.identityPercent,
+      coverage: (aln.matches + aln.mismatches) / segLen,
+      indelGap: aln.insertions + aln.deletions,
+    };
+  }
+  return null;
+}
+
 function transferReferenceFeatures(
   contigSeq: string,
   circular: boolean,
@@ -2610,8 +2722,88 @@ function transferReferenceFeatures(
   const contigIndex = createReferenceKmerIndex(contigSeq, circular, 11);
   const usedSignatures = new Set<string>();
   const transferred: Feature[] = [];
+  const refSeqUpper = refConstruct.sequence.toUpperCase();
+  const refCircular = refConstruct.topology === "circular";
 
   for (const feat of refConstruct.features) {
+    // Handle multi-exon spliced features (e.g. eukaryotic join(...) CDS/mRNA) exon-by-exon
+    // so introns between segments do not break contiguous sequence matching.
+    if (isSplicedMultiSegmentFeature(feat, refLen, refCircular)) {
+      const exonSeqs = feat.segments.map((seg) =>
+        sliceCircular(refSeqUpper, seg.start, seg.end, refConstruct.topology),
+      );
+      if (exonSeqs.some((s) => s.length === 0)) continue;
+
+      const tryTransferOrientation = (orient: 1 | -1) => {
+        const mappedSegments: FeatureSegment[] = [];
+        let totalLen = 0;
+        let weightedId = 0;
+        let weightedCov = 0;
+        let totalIndels = 0;
+
+        for (const eSeq of exonSeqs) {
+          const hit = mapSegmentSequenceToContig(
+            eSeq,
+            contigSeq,
+            circular,
+            contigIndex,
+            orient,
+          );
+          if (!hit) return null;
+          if (hit.identity < minFeatureIdentity || hit.coverage < minFeatureCoverage) {
+            return null;
+          }
+          const segs = buildFeatureSegments(hit.start, hit.end, hit.wrapsOrigin, contigLen);
+          if (segs.length === 0) return null;
+          mappedSegments.push(...segs);
+          totalLen += eSeq.length;
+          weightedId += hit.identity * eSeq.length;
+          weightedCov += hit.coverage * eSeq.length;
+          totalIndels += hit.indelGap;
+        }
+
+        if (totalLen === 0) return null;
+        if (weightedId / totalLen < minFeatureIdentity) return null;
+        if (weightedCov / totalLen < minFeatureCoverage) return null;
+        const maxToleratedIndel = Math.max(9, Math.floor(totalLen * (1 - minFeatureCoverage)));
+        if (totalIndels > maxToleratedIndel) return null;
+
+        // On reverse orientation, keep segments in ascending genomic order on linear contigs
+        if (orient === -1 && !circular) {
+          mappedSegments.sort((a, b) => a.start - b.start);
+        }
+
+        const totalSpan = mappedSegments.reduce((s, seg) => s + (seg.end - seg.start), 0);
+        if (totalSpan === 0) return null;
+        const nCount = countNsInSegments(doubledContig.slice(0, contigLen), mappedSegments);
+        if (nCount / totalSpan > 1 - minFeatureCoverage) return null;
+
+        return { segments: mappedSegments, orient };
+      };
+
+      const splicedHit = tryTransferOrientation(1) ?? tryTransferOrientation(-1);
+      if (!splicedHit) continue;
+
+      const firstStart = splicedHit.segments[0].start;
+      usedSignatures.add(`${feat.name}:${feat.type}:${splicedHit.orient}:${firstStart}`);
+      const newStrand: Strand =
+        feat.strand === 0
+          ? 0
+          : splicedHit.orient === 1
+            ? feat.strand
+            : feat.strand === 1
+              ? -1
+              : 1;
+
+      transferred.push({
+        ...feat,
+        segments: splicedHit.segments,
+        strand: newStrand,
+        ...(feat.qualifiers ? { qualifiers: { ...feat.qualifiers } } : {}),
+      });
+      continue;
+    }
+
     const featSeq = extractFeatureForwardSequence(refConstruct, feat);
     const featLen = featSeq.length;
     if (featLen === 0) continue;

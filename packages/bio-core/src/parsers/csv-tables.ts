@@ -61,31 +61,46 @@ export interface CrisprTableRow {
   guide: CrisprGuide;
 }
 
+export type TableDelimiter = "," | "\t" | ";";
+
 // ============================================================================
 // RFC-4180 Delimited Table Core
 // ============================================================================
 
-/** Auto-detect whether a delimited text table uses tab or comma separators. */
-export function detectDelimiter(text: string): "," | "\t" {
-  const firstLine = text.split(/\r\n|\n|\r/, 1)[0] ?? "";
+/** Auto-detect whether a delimited text table uses tab, semicolon, or comma separators. */
+export function detectDelimiter(text: string): TableDelimiter {
   let tabs = 0;
   let commas = 0;
+  let semis = 0;
   let inQuotes = false;
-  for (let i = 0; i < firstLine.length; i++) {
-    const ch = firstLine[i];
-    if (ch === '"') inQuotes = !inQuotes;
-    else if (!inQuotes) {
+  // Scan the first logical row, respecting quoted fields that may span embedded newlines
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (inQuotes && text[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes) {
+      if (ch === "\n" || ch === "\r") {
+        if (tabs + commas + semis > 0 || i > 0) break;
+        continue;
+      }
       if (ch === "\t") tabs++;
       else if (ch === ",") commas++;
+      else if (ch === ";") semis++;
     }
   }
-  return tabs > commas ? "\t" : ",";
+  if (tabs > commas && tabs >= semis) return "\t";
+  if (semis > commas && semis > tabs) return ";";
+  return ",";
 }
 
-/** Parse RFC-4180 CSV or TSV text into a 2D array of string cells. */
+/** Parse RFC-4180 CSV, semicolon-CSV, or TSV text into a 2D array of string cells. */
 export function parseDelimitedRows(
   input: Uint8Array | ArrayBuffer | string,
-  delimiter?: "," | "\t"
+  delimiter?: TableDelimiter
 ): string[][] {
   const text = toText(input);
   if (!text.trim()) return [];
@@ -109,7 +124,7 @@ export function parseDelimitedRows(
       } else {
         cell += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && cell.length === 0) {
       inQuotes = true;
     } else if (ch === sep) {
       row.push(cell);
@@ -134,10 +149,10 @@ export function parseDelimitedRows(
   return rows;
 }
 
-/** Serialize a 2D string array into RFC-4180 CSV or TSV text. */
+/** Serialize a 2D string array into RFC-4180 CSV, semicolon-CSV, or TSV text. */
 export function writeDelimitedRows(
   rows: string[][],
-  delimiter: "," | "\t" = ","
+  delimiter: TableDelimiter = ","
 ): string {
   return (
     rows
@@ -162,7 +177,7 @@ export function writeDelimitedRows(
 }
 
 function findColumn(headers: string[], patterns: RegExp[]): number {
-  const norm = headers.map((h) => h.trim().toLowerCase());
+  const norm = headers.map((h) => h.replace(/\s+/g, " ").trim().toLowerCase());
   for (const p of patterns) {
     const idx = norm.findIndex((h) => p.test(h));
     if (idx >= 0) return idx;
@@ -177,7 +192,7 @@ function findColumn(headers: string[], patterns: RegExp[]): number {
 /** Parse an oligo / primer CSV or TSV table. */
 export function parseOligoTable(
   input: Uint8Array | ArrayBuffer | string,
-  delimiter?: "," | "\t"
+  delimiter?: TableDelimiter
 ): OligoTableRow[] {
   const rows = parseDelimitedRows(input, delimiter);
   if (rows.length === 0) return [];
@@ -192,7 +207,9 @@ export function parseOligoTable(
   let seqIdx = findColumn(first, [
     /^bases$/,
     /^sequence$/,
-    /^(primer|oligo|dna)\s*sequence$/,
+    /^sequence\s*\(/,
+    /^sequence\s+5['’]/,
+    /^(primer|oligo|dna)\s*sequence(\s*\(|$)/,
     /^seq$/,
   ]);
   let startRow = 1;
@@ -235,7 +252,13 @@ export function parseOligoTable(
   for (let r = startRow; r < rows.length; r++) {
     const cells = rows[r];
     const name = (cells[nameIdx] ?? "").trim();
-    const sequence = (cells[seqIdx] ?? "").replace(/[^A-Za-z]/g, "").toUpperCase();
+    const rawSeqCell = cells[seqIdx] ?? "";
+    // Strip IDT/Twist inline modification codes (`/5Phos/`, `/56-FAM/`, `/3BHQ_1/`, `[Phos]`, `*`)
+    const strippedSeq = rawSeqCell
+      .replace(/\/[^/\s]+\//g, "")
+      .replace(/\[[^\]]+\]/g, "")
+      .replace(/\*/g, "");
+    const sequence = strippedSeq.replace(/[^A-Za-z]/g, "").toUpperCase();
     if (!name || !sequence) continue;
 
     const tmVal = tmIdx >= 0 ? parseFloat(cells[tmIdx] ?? "") : NaN;
@@ -274,7 +297,7 @@ export function writeOligoTable(
     boxLocation?: string;
     registryId?: string;
   }>,
-  delimiter: "," | "\t" = ","
+  delimiter: TableDelimiter = ","
 ): string {
   const rows: string[][] = [
     ["Name", "Sequence", "Length", "Tm", "Box Location", "Registry ID", "Notes"],
@@ -296,7 +319,7 @@ export function writeOligoTable(
 /** Parse a Feature Library CSV/TSV table (e.g. Benchling Feature Library export). */
 export function parseFeatureTable(
   input: Uint8Array | ArrayBuffer | string,
-  delimiter?: "," | "\t"
+  delimiter?: TableDelimiter
 ): FeatureTableRow[] {
   const rows = parseDelimitedRows(input, delimiter);
   if (rows.length < 2) return [];
@@ -370,7 +393,7 @@ export function writeFeatureTable(
     strand?: Strand;
     notes?: string;
   }>,
-  delimiter: "," | "\t" = ","
+  delimiter: TableDelimiter = ","
 ): string {
   const rows: string[][] = [
     ["Name", "Type", "Match Type", "Pattern", "Color", "Strand", "Description"],
@@ -392,7 +415,7 @@ export function writeFeatureTable(
 /** Parse a construct collection / registry metadata CSV/TSV table. */
 export function parseCollectionTable(
   input: Uint8Array | ArrayBuffer | string,
-  delimiter?: "," | "\t"
+  delimiter?: TableDelimiter
 ): CollectionMetadataRow[] {
   const rows = parseDelimitedRows(input, delimiter);
   if (rows.length < 2) return [];
@@ -477,7 +500,7 @@ export function collectionRowsToConstructs(rows: CollectionMetadataRow[]): Const
 /** Parse a CRISPR guides CSV/TSV table (e.g., Benchling CRISPR Guide RNA export). */
 export function parseCrisprTable(
   input: Uint8Array | ArrayBuffer | string,
-  delimiter?: "," | "\t"
+  delimiter?: TableDelimiter
 ): CrisprTableRow[] {
   const rows = parseDelimitedRows(input, delimiter);
   if (rows.length < 2) return [];

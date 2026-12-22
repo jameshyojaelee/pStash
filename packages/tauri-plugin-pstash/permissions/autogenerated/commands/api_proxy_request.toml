@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-api-proxy-request"
+description = "Enables the api_proxy_request command without any pre-configured scope."
+commands.allow = ["api_proxy_request"]
+
+[[permission]]
+identifier = "deny-api-proxy-request"
+description = "Denies the api_proxy_request command without any pre-configured scope."
+commands.deny = ["api_proxy_request"]

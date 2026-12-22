@@ -255,18 +255,79 @@ function sniffZipSubtype(bytes: Uint8Array, ext: string): DetectedFormatInfo {
 }
 
 function sniffCsvSubtype(text: string): DetectedFormatId | null {
-  const firstLine = text.split(/\r\n|\n|\r/, 1)[0]?.trim() ?? "";
-  if (!firstLine) return null;
-  const delim = firstLine.includes("\t") ? "\t" : firstLine.includes(",") ? "," : null;
+  // Scan the first logical CSV row (respecting quotes across embedded newlines)
+  let inQuotes = false;
+  let rowEnd = text.length;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (inQuotes && text[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && (ch === "\n" || ch === "\r")) {
+      rowEnd = i;
+      break;
+    }
+  }
+  const firstRow = text.slice(0, rowEnd).trim();
+  if (!firstRow) return null;
+
+  let tabs = 0;
+  let commas = 0;
+  let semis = 0;
+  inQuotes = false;
+  for (let i = 0; i < firstRow.length; i++) {
+    const ch = firstRow[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (!inQuotes) {
+      if (ch === "\t") tabs++;
+      else if (ch === ",") commas++;
+      else if (ch === ";") semis++;
+    }
+  }
+  const delim =
+    tabs > 0 && tabs >= commas && tabs >= semis
+      ? "\t"
+      : semis > 0 && semis > commas
+        ? ";"
+        : commas > 0
+          ? ","
+          : null;
   if (!delim) return null;
-  const cols = firstLine
-    .split(delim)
-    .map((c) => c.trim().replace(/^"|"$/g, "").toLowerCase());
+
+  const cols: string[] = [];
+  let cell = "";
+  inQuotes = false;
+  for (let i = 0; i < firstRow.length; i++) {
+    const ch = firstRow[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (firstRow[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"' && cell.length === 0) {
+      inQuotes = true;
+    } else if (ch === delim) {
+      cols.push(cell.replace(/\s+/g, " ").trim().toLowerCase());
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+  cols.push(cell.replace(/\s+/g, " ").trim().toLowerCase());
   if (cols.length < 2) return null;
 
-  const hasName = cols.some((c) => /^(name|primer|oligo|feature|construct|id|label)$/.test(c));
+  const hasName = cols.some((c) => /^(name|primer|oligo|feature|construct|id|label)(\s*name)?$/.test(c));
   const hasSeq = cols.some((c) =>
-    /^(sequence|bases|oligo sequence|primer sequence|pattern|dna sequence)$/.test(c)
+    /^(sequence|bases|oligo sequence|primer sequence|pattern|dna sequence|sequence\s*\()/.test(c)
   );
   if (!hasName && !hasSeq) return null;
 
@@ -291,6 +352,45 @@ function sniffCsvSubtype(text: string): DetectedFormatId | null {
   return null;
 }
 
+function isHeaderlessGff3Text(text: string): boolean {
+  const lines = text.split("\n");
+  let validRows = 0;
+  let sawKeyValueAttr = false;
+
+  for (let i = 0; i < lines.length && validRows < 10; i++) {
+    const raw = lines[i].trim();
+    if (!raw) continue;
+    if (/^##FASTA\b/i.test(raw)) break;
+    if (raw.startsWith("#")) continue;
+
+    const cols = raw.split("\t");
+    if (cols.length !== 9) return false;
+
+    const [seqId, source, type, startStr, endStr, score, strand, phase, attrs] = cols;
+    if (!seqId || /\s/.test(seqId) || !source || !type || /\s/.test(type)) return false;
+    if (!/^\d+$/.test(startStr) || !/^\d+$/.test(endStr)) return false;
+    const start1 = parseInt(startStr, 10);
+    const end1 = parseInt(endStr, 10);
+    if (start1 < 1 || end1 < start1) return false;
+    if (score !== "." && !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(score)) {
+      return false;
+    }
+    if (strand !== "+" && strand !== "-" && strand !== "." && strand !== "?") return false;
+    if (phase !== "." && phase !== "0" && phase !== "1" && phase !== "2") return false;
+    if (!attrs) return false;
+    if (attrs !== ".") {
+      if (/(?:^|;)\s*[^;=\s]+=[^;]+/.test(attrs)) {
+        sawKeyValueAttr = true;
+      } else {
+        return false;
+      }
+    }
+    validRows++;
+  }
+
+  return validRows > 0 && (sawKeyValueAttr || validRows >= 2);
+}
+
 function isFastqText(text: string): boolean {
   const lines = text.split(/\r\n|\n|\r/);
   let idx = 0;
@@ -302,17 +402,17 @@ function isFastqText(text: string): boolean {
     while (idx < lines.length && lines[idx].trim() === "") idx++;
     if (idx >= lines.length) break;
     const header = lines[idx].trim();
-    if (!header.startsWith("@") || header.length < 2) return false;
+    if (!header.startsWith("@")) return false;
     idx++;
 
     // Scan past 0 or more wrapped sequence lines until '+' separator
     let seqLen = 0;
-    while (idx < lines.length && idx < 2048) {
+    while (idx < lines.length) {
       const rawLine = lines[idx];
       if (rawLine.startsWith("+")) {
         break;
       }
-      if (!rawLine.trim()) {
+      if (rawLine === "") {
         idx++;
         continue;
       }
@@ -349,8 +449,8 @@ function isFastqText(text: string): boolean {
 function isPureIupacText(text: string): boolean {
   const stripped = text.replace(/[\s0-9\r\n]/g, "");
   if (stripped.length < 4) return false;
-  // Valid IUPAC nucleotides + standard 20 amino acids + B/Z/J/X + stop `*`
-  if (!/^[ACGTURYSWKMBDHVNacgturyswkmbdhvnEFILPQZJXefilpqzjx*]+$/.test(stripped)) {
+  // Valid IUPAC nucleotides + standard 20 amino acids + pyrrolysine O + B/Z/J/X + stop `*`
+  if (!/^[ACGTURYSWKMBDHVNacgturyswkmbdhvnEFILOPQZJXefilopqzjx*]+$/.test(stripped)) {
     return false;
   }
 
@@ -552,6 +652,22 @@ function detectFormatInternal(
     }
   }
 
+  // OLE2 / Compound File Binary (Vector NTI binary .ma4 database)
+  if (
+    matchesBytes(bytes, 0, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) &&
+    (ext === ".ma4" || ext === ".pa4" || ext === ".gb4")
+  ) {
+    return {
+      format: "unsupported-proprietary",
+      tier: 3,
+      mimeType: "application/octet-stream",
+      extension: ext,
+      software: "Vector NTI Binary Database",
+      guidance:
+        "Binary OLE2 Vector NTI files cannot be decoded directly; export as GenBank (.gb) from Vector NTI.",
+    };
+  }
+
   // DNA Strider / SerialCloner (.xdna)
   if (isXdnaBinary(bytes)) {
     return {
@@ -576,10 +692,14 @@ function detectFormatInternal(
     };
   }
 
-  // 2. Text header inspection (normalize CR/CRLF -> LF so classic Mac `\r` works with multiline regexes)
-  const text = (typeof input === "string" ? input : toText(bytes))
-    .replace(/\r\n|\r/g, "\n")
-    .trimStart();
+  // 2. Text header inspection (bound sniff decode to 256 KiB for large non-JSON files; normalize CR/CRLF -> LF)
+  const rawString =
+    typeof input === "string"
+      ? input
+      : bytes.length > 262_144 && bytes[0] !== 0x7b /* '{' */
+        ? toText(bytes.subarray(0, 262_144))
+        : toText(bytes);
+  const text = rawString.replace(/\r\n|\r/g, "\n").trimStart();
   if (!text) {
     return { format: "unknown", tier: 3, mimeType: "application/octet-stream", extension: ext || undefined };
   }
@@ -607,9 +727,49 @@ function detectFormatInternal(
     }
   }
 
-  // GenBank / ApE / Vector NTI (.gb, .gbk, .ape, .ma4, .pa4)
-  if (/^LOCUS\s+/m.test(text.slice(0, 2048))) {
-    if (text.includes("/ApEinfo_") || ext === ".ape") {
+  // Raw XML Geneious (.geneious) and SBOL 1/2/3 XML MUST run before `VNTNAME|` text substring checks
+  // so SBOL2 XML comments mentioning `VNTNAME|` are never misclassified as Vector NTI.
+  const headText = text.slice(0, 65536);
+  if (
+    (headText.startsWith("<?xml") ||
+      headText.startsWith("<geneious") ||
+      headText.startsWith("<rdf:RDF") ||
+      headText.includes("<sbol:"))
+  ) {
+    if (
+      headText.includes("<geneiousDocument") ||
+      headText.includes("<geneious ") ||
+      (ext === ".geneious" && headText.includes("<charSequence"))
+    ) {
+      return {
+        format: "geneious",
+        tier: 2,
+        mimeType: "application/xml",
+        extension: ext || ".geneious",
+        software: "Geneious Prime",
+      };
+    }
+    if (
+      headText.includes("sbols.org") ||
+      headText.includes("<sbol:Sequence") ||
+      headText.includes("<sbol:Component") ||
+      headText.includes("<DnaComponent")
+    ) {
+      return {
+        format: "sbol",
+        tier: 2,
+        mimeType: "application/rdf+xml",
+        extension: ext || ".sbol",
+        software: "SBOL",
+      };
+    }
+  }
+
+  // GenBank / ApE / Vector NTI (.gb, .gbk, .ape, .ma4, .pa4) — scan up to 64 KB for NCBI FTP preambles
+  if (/^LOCUS\s+/m.test(headText)) {
+    const featStart = text.indexOf("\nFEATURES");
+    const featSample = featStart >= 0 ? text.slice(featStart, featStart + 65536) : "";
+    if (ext === ".ape" || featSample.includes("/ApEinfo_")) {
       return {
         format: "ape",
         tier: 1,
@@ -619,10 +779,11 @@ function detectFormatInternal(
       };
     }
     if (
-      text.includes("VNTNAME|") ||
-      text.includes("Vector NTI") ||
       ext === ".ma4" ||
-      ext === ".pa4"
+      ext === ".pa4" ||
+      headText.includes("VNTNAME|") ||
+      headText.includes("This file is created by Vector NTI") ||
+      featSample.includes("/vntifkey=")
     ) {
       return {
         format: "vector-nti",
@@ -640,22 +801,11 @@ function detectFormatInternal(
     };
   }
 
-  // Standalone Vector NTI VNTNAME| text record
-  if (text.includes("VNTNAME|") || ext === ".ma4" || ext === ".pa4") {
-    return {
-      format: "vector-nti",
-      tier: 2,
-      mimeType: "text/plain",
-      extension: ext || ".ma4",
-      software: "Vector NTI",
-    };
-  }
-
   // EMBL / UniProt
   if (/^ID\s{2,}/m.test(text.slice(0, 512)) && (/^SQ(?:\s{2,}|\s*$)/m.test(text) || /^FT\s{2,}/m.test(text))) {
     if (
       /^DE\s+RecName:/m.test(text) ||
-      /^SQ\s+SEQUENCE\s+\d+\s+AA/m.test(text) ||
+      /^SQ\s+SEQUENCE\s+\d+\s+AA/im.test(text) ||
       ext === ".uniprot" ||
       ext === ".swiss"
     ) {
@@ -675,8 +825,8 @@ function detectFormatInternal(
     };
   }
 
-  // GFF3
-  if (/^##gff-version\s+3/im.test(text) || ext === ".gff3" || ext === ".gff") {
+  // GFF3 explicit header
+  if (/^##gff-version\s+3/im.test(headText)) {
     return {
       format: "gff3",
       tier: 1,
@@ -685,22 +835,8 @@ function detectFormatInternal(
     };
   }
 
-  // SBOL 2 / SBOL 3 XML
-  if (
-    (text.startsWith("<?xml") || text.startsWith("<rdf:RDF") || text.includes("<sbol:")) &&
-    (text.includes("sbols.org") || text.includes("<sbol:Sequence") || text.includes("<sbol:Component"))
-  ) {
-    return {
-      format: "sbol",
-      tier: 2,
-      mimeType: "application/rdf+xml",
-      extension: ext || ".sbol",
-      software: "SBOL",
-    };
-  }
-
-  // Clustal alignment (.aln, .clustal)
-  if (/^CLUSTAL\b/i.test(text) || ext === ".aln" || ext === ".clustal") {
+  // Clustal explicit header
+  if (/^CLUSTAL\b/i.test(headText)) {
     return {
       format: "clustal",
       tier: 2,
@@ -710,8 +846,8 @@ function detectFormatInternal(
     };
   }
 
-  // GCG Wisconsin format (.gcg)
-  if (/Length:\s*\d+[\s\S]{0,120}Check:\s*\d+\s*\.\./m.test(text.slice(0, 4096)) || ext === ".gcg") {
+  // GCG Wisconsin explicit header
+  if (/Length:\s*\d+[\s\S]{0,120}Check:\s*\d+\s*\.\./m.test(text.slice(0, 4096))) {
     return {
       format: "gcg",
       tier: 2,
@@ -721,12 +857,27 @@ function detectFormatInternal(
     };
   }
 
-  // FASTA (including leading `;`-commented FASTA)
-  const firstNonCommentLine = text
-    .split(/\r\n|\n|\r/)
-    .map((l) => l.trim())
-    .find((l) => l.length > 0 && !l.startsWith(";"));
+  // FASTA (including leading `;`-commented FASTA and Pearson FASTA with short pre-header prose)
+  // Checked before extension-only `.aln`/`.gff`/`.gcg` fallbacks.
+  const headLines = headText.split("\n").map((l) => l.trim());
+  const firstNonCommentLine = headLines.find((l) => l.length > 0 && !l.startsWith(";"));
   if (firstNonCommentLine?.startsWith(">")) {
+    return {
+      format: "fasta",
+      tier: 1,
+      mimeType: "text/plain",
+      extension: ext || ".fasta",
+    };
+  }
+  // Pearson FASTA: a few non-empty pre-header prose lines followed by `>id` and sequence
+  const nonEmptyHeadLines = headLines.filter((l) => l.length > 0 && !l.startsWith(";"));
+  const firstGtIdx = nonEmptyHeadLines.findIndex((l) => l.startsWith(">") && l.length > 1);
+  if (
+    firstGtIdx > 0 &&
+    firstGtIdx <= 10 &&
+    firstGtIdx + 1 < nonEmptyHeadLines.length &&
+    /^[A-Za-z*.\-\s]+$/.test(nonEmptyHeadLines[firstGtIdx + 1])
+  ) {
     return {
       format: "fasta",
       tier: 1,
@@ -745,8 +896,53 @@ function detectFormatInternal(
     };
   }
 
+  // Standalone Vector NTI VNTNAME| text record
+  if (headText.includes("VNTNAME|") || ext === ".ma4" || ext === ".pa4") {
+    return {
+      format: "vector-nti",
+      tier: 2,
+      mimeType: "text/plain",
+      extension: ext || ".ma4",
+      software: "Vector NTI",
+    };
+  }
+
+  // Extension & headerless content fallbacks for GFF3 / Clustal / GCG
+  if (ext === ".gff3" || ext === ".gff" || isHeaderlessGff3Text(headText)) {
+    return {
+      format: "gff3",
+      tier: 1,
+      mimeType: "text/tab-separated-values",
+      extension: ext || ".gff3",
+    };
+  }
+  if (ext === ".aln" || ext === ".clustal") {
+    return {
+      format: "clustal",
+      tier: 2,
+      mimeType: "text/plain",
+      extension: ext,
+      software: "Clustal",
+    };
+  }
+  if (ext === ".gcg") {
+    return {
+      format: "gcg",
+      tier: 2,
+      mimeType: "text/plain",
+      extension: ".gcg",
+      software: "GCG Wisconsin",
+    };
+  }
+
   // CSV/TSV oligo, feature, or collection tables
-  if (ext === ".csv" || ext === ".tsv" || text.includes(",") || text.includes("\t")) {
+  if (
+    ext === ".csv" ||
+    ext === ".tsv" ||
+    text.includes(",") ||
+    text.includes("\t") ||
+    text.includes(";")
+  ) {
     const csvType = sniffCsvSubtype(text);
     if (csvType) {
       return {

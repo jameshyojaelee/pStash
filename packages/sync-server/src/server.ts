@@ -259,6 +259,7 @@ const SyncPushSchema = z.object({
   vectorClock: SafeVectorClockSchema.optional(),
   operations: z.array(CrdtOperationSchema).min(1),
   reasonForChange: z.string().min(1).default("crdt_sync_push"),
+  idempotencyKey: z.string().min(1).max(256).optional(),
 });
 
 const SignatureTransitionSchema = z.object({
@@ -273,6 +274,10 @@ const SignatureTransitionSchema = z.object({
   }),
   reasonForChange: z.string().min(1),
   includeTsaTimestamp: z.boolean().optional(),
+  expectedContentSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/i)
+    .optional(),
 });
 
 const ConflictCheckSchema = z.object({
@@ -399,6 +404,7 @@ export class PstashSyncServer {
   readonly signatureService: ElectronicSignatureService;
 
   private readonly deltas = new Map<string, SyncDeltaRecord[]>();
+  private readonly pushIdempotencyCache = new Map<string, Record<string, unknown>>();
   private readonly wsClients = new Set<WsClientMeta>();
   private readonly signatureDocLocks = new Map<string, Promise<void>>();
   private readonly httpServer: http.Server;
@@ -797,6 +803,18 @@ export class PstashSyncServer {
         const workspaceId = data.workspaceId ?? principal.workspaceId;
         assertTenantAccess(principal, orgId, workspaceId);
 
+        const headerIdem = Array.isArray(req.headers["x-idempotency-key"])
+          ? req.headers["x-idempotency-key"][0]
+          : req.headers["x-idempotency-key"];
+        const rawIdemKey = data.idempotencyKey ?? headerIdem?.trim();
+        const idemCacheKey = rawIdemKey
+          ? JSON.stringify([orgId, workspaceId, data.docId, rawIdemKey])
+          : null;
+        if (idemCacheKey && this.pushIdempotencyCache.has(idemCacheKey)) {
+          sendJson(res, 200, this.pushIdempotencyCache.get(idemCacheKey)!);
+          return;
+        }
+
         const currentLockState = this.signatureService.getState(
           orgId,
           workspaceId,
@@ -911,14 +929,24 @@ export class PstashSyncServer {
           document: materialized,
         });
 
-        sendJson(res, 200, {
+        const responsePayload = {
           accepted: true,
           seq: delta.seq,
           deltaId: delta.id,
           document: materialized,
           lockState: this.signatureService.getState(orgId, workspaceId, data.docId),
           auditEventHash: auditEvent.eventHash,
-        });
+        };
+        if (idemCacheKey) {
+          if (this.pushIdempotencyCache.size >= 10_000) {
+            const oldestKey = this.pushIdempotencyCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              this.pushIdempotencyCache.delete(oldestKey);
+            }
+          }
+          this.pushIdempotencyCache.set(idemCacheKey, responsePayload);
+        }
+        sendJson(res, 200, responsePayload);
         return;
       }
 
@@ -1220,6 +1248,7 @@ export class PstashSyncServer {
               stepUp: data.stepUp,
               reasonForChange: data.reasonForChange,
               includeTsaTimestamp: data.includeTsaTimestamp,
+              expectedContentSha256: data.expectedContentSha256,
             });
           },
         );

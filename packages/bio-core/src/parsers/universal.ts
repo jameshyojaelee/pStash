@@ -21,7 +21,7 @@ import {
   parseXdna,
 } from "./legacy-formats";
 import { parseSnapGene, writeSnapGene } from "./snapgene";
-import { createBaseConstruct, toUint8Array } from "./utils";
+import { createBaseConstruct, detectMoleculeType, makeSlugId, toUint8Array } from "./utils";
 import { gunzip } from "./zip";
 
 export type ExportFormat =
@@ -57,23 +57,43 @@ export function parseMultipleConstructs(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
 ): Construct[] {
-  const detected = detectFormat(input, filename);
   let payload: Uint8Array | ArrayBuffer | string = input;
   let effectiveFilename = filename;
 
-  if (
-    typeof input !== "string" &&
-    detected.format !== "unsupported-proprietary" &&
-    detected.format !== "unknown"
-  ) {
+  // Gunzip ONCE upfront before format detection to avoid decompressing multi-MB `.gz` files twice
+  if (typeof input !== "string") {
     const rawBytes = toUint8Array(input);
     if (rawBytes.length >= 2 && rawBytes[0] === 0x1f && rawBytes[1] === 0x8b) {
-      payload = gunzip(rawBytes);
+      const lowerFile = (filename?.split(/[\\/]/).pop() ?? "").toLowerCase();
+      if (lowerFile.endsWith(".bam")) {
+        throw new UnsupportedProprietaryFormatError(
+          "BAM Binary Alignment",
+          ".bam",
+          "Convert BAM to SAM or FASTQ using `samtools fastq` or `samtools view` before importing."
+        );
+      }
+      const decompressed = gunzip(rawBytes);
+      if (
+        decompressed.length >= 4 &&
+        decompressed[0] === 0x42 &&
+        decompressed[1] === 0x41 &&
+        decompressed[2] === 0x4d &&
+        decompressed[3] === 0x01
+      ) {
+        throw new UnsupportedProprietaryFormatError(
+          "BAM Binary Alignment",
+          ".bam",
+          "Convert BAM to SAM or FASTQ using `samtools fastq` or `samtools view` before importing."
+        );
+      }
+      payload = decompressed;
       effectiveFilename = filename
         ? filename.replace(/\.(?:gz|bgz|bgzf)$/i, "")
         : undefined;
     }
   }
+
+  const detected = detectFormat(payload, effectiveFilename);
 
   switch (detected.format) {
     case "pstash":
@@ -119,13 +139,15 @@ export function parseMultipleConstructs(
 
     case "fastq":
     case "fastq-gz":
-      return parseFastq(payload).map((read) =>
+      return parseFastq(payload).map((read, idx) =>
         createBaseConstruct({
+          id: makeSlugId("fastq", read.id, idx),
           name: read.id,
           description: read.description,
           sequence: read.sequence,
           topology: "linear",
-          moleculeType: "dsDNA",
+          moleculeType: detectMoleculeType(read.sequence),
+          sourceFormat: "fastq",
           tags: ["fastq"],
         })
       );

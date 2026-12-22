@@ -1,5 +1,9 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { PstashSyncClient, type WebSocketLike } from "./client";
+import { JsonFileOutboxStorage, PersistentOutboxQueue } from "./outbox";
 
 class MockWebSocket implements WebSocketLike {
   readonly url: string;
@@ -351,5 +355,274 @@ describe("@pstash/sync-client H2.5 & M2.11", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("Batch 1: JsonFileOutboxStorage handles 25 concurrent enqueues atomically, pullDeltas(docIdFilter) isolates cursor, cyclic afterId materializes, and flushOutbox sends idempotencyKey", async () => {
+    // 1. 25 concurrent enqueue() calls on JsonFileOutboxStorage
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pstash-outbox-b1-"));
+    try {
+      const outboxFile = path.join(tmpDir, "outbox.json");
+      const queue = new PersistentOutboxQueue(new JsonFileOutboxStorage(outboxFile));
+      await Promise.all(
+        Array.from({ length: 25 }, (_, i) =>
+          queue.enqueue({
+            orgId: "org-1",
+            workspaceId: "ws-1",
+            docId: `doc-${i}`,
+            docType: "eln_entry",
+            clientId: "c1",
+            vectorClock: { c1: i + 1 },
+            operations: [],
+            reasonForChange: `op-${i}`,
+          }),
+        ),
+      );
+      const persisted = JSON.parse(await fs.readFile(outboxFile, "utf8")) as unknown[];
+      expect(persisted).toHaveLength(25);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2. pullDeltas(docIdFilter) does not advance global lastPulledSeq + cyclic afterId materializes + flushOutbox sends idempotencyKey
+    const seenUrls: string[] = [];
+    const pushedBodies: Array<Record<string, unknown>> = [];
+    const allDeltas = [
+      {
+        id: "d1",
+        seq: 1,
+        docId: "doc-other",
+        docType: "eln_entry",
+        clientId: "peer-1",
+        vectorClock: { "peer-1": 1 },
+        operations: [
+          {
+            type: "set_field",
+            key: "title",
+            value: "OtherDoc",
+            stamp: { lamport: 1, wallTimeMs: 1000, clientId: "peer-1" },
+          },
+        ],
+      },
+      {
+        id: "d2",
+        seq: 5,
+        docId: "doc-target",
+        docType: "eln_entry",
+        clientId: "peer-1",
+        vectorClock: { "peer-1": 5 },
+        operations: [
+          {
+            type: "insert_block",
+            blockId: "cyc1",
+            afterId: "cyc2",
+            kind: "step",
+            fields: { text: "1" },
+            stamp: { lamport: 2, wallTimeMs: 2000, clientId: "peer-1" },
+          },
+          {
+            type: "insert_block",
+            blockId: "cyc2",
+            afterId: "cyc1",
+            kind: "step",
+            fields: { text: "2" },
+            stamp: { lamport: 3, wallTimeMs: 3000, clientId: "peer-1" },
+          },
+        ],
+      },
+    ];
+
+    const client = new PstashSyncClient({
+      baseUrl: "http://127.0.0.1:8787",
+      token: "jwt.token.abc",
+      orgId: "org-1",
+      workspaceId: "ws-1",
+      clientId: "client-local",
+      fetchImpl: async (url, init) => {
+        const urlStr = typeof url === "string" ? url : url.toString();
+        const u = new URL(urlStr);
+        if (u.pathname === "/v1/sync/pull") {
+          seenUrls.push(urlStr);
+          const since = Number(u.searchParams.get("sinceSeq") ?? "0");
+          const filter = u.searchParams.get("docId");
+          const filtered = allDeltas.filter(
+            (d) => d.seq > since && (!filter || d.docId === filter),
+          );
+          return new Response(JSON.stringify({ headSeq: 5, deltas: filtered }), {
+            status: 200,
+          });
+        }
+        pushedBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        return new Response(
+          JSON.stringify({ document: {}, lockState: "draft" }),
+          { status: 200 },
+        );
+      },
+    });
+
+    await client.pullDeltas("doc-target");
+    expect(client.getDocumentSnapshot("doc-target")?.blocks.map((b) => b.blockId)).toEqual(
+      expect.arrayContaining(["cyc1", "cyc2"]),
+    );
+    // Unfiltered pull MUST still fetch seq=1 for doc-other!
+    await client.pullDeltas();
+    expect(seenUrls[1]).toContain("sinceSeq=0");
+    expect(client.getDocumentSnapshot("doc-other")?.fields.title).toBe("OtherDoc");
+
+    await client.enqueueEdit({
+      docId: "doc-target",
+      docType: "eln_entry",
+      operations: [{ type: "set_field", key: "k", value: "v" }],
+      reasonForChange: "idem test",
+    });
+    await client.flushOutbox();
+    expect(typeof pushedBodies[0].idempotencyKey).toBe("string");
+    expect((pushedBodies[0].idempotencyKey as string).length).toBeGreaterThan(0);
+  });
+
+  it("P1/P2 regressions: SYNC-CLIENT-01 multi-hunk 3-way merge parity, SYNC-CRDT-05 sorted vectorClock, and SYNC-OUTBOX-02 permanent 4xx dead-lettering", async () => {
+    // SYNC-CLIENT-01: disjoint multi-hunk remote edit (bp 50 & bp 9940) + local middle edit (bp 5000) auto-merges with 0 conflicts
+    const bases = ["A", "C", "G", "T"];
+    let seed = 1337;
+    const baseSeq = Array.from({ length: 10_000 }, () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return bases[seed & 3];
+    }).join("");
+    const remoteTwoHunks =
+      baseSeq.slice(0, 50) +
+      "AAAAA" +
+      baseSeq.slice(55, baseSeq.length - 55) +
+      "TTTTT" +
+      baseSeq.slice(baseSeq.length - 50);
+    const localMidEdit =
+      baseSeq.slice(0, 5000) + "CCCCC" + baseSeq.slice(5005);
+    const expectedMerged =
+      baseSeq.slice(0, 50) +
+      "AAAAA" +
+      baseSeq.slice(55, 5000) +
+      "CCCCC" +
+      baseSeq.slice(5005, baseSeq.length - 55) +
+      "TTTTT" +
+      baseSeq.slice(baseSeq.length - 50);
+
+    const multiClient = new PstashSyncClient({
+      baseUrl: "http://127.0.0.1:8787",
+      token: "jwt.token.abc",
+      orgId: "org-1",
+      workspaceId: "ws-1",
+      clientId: "client-m2",
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            headSeq: 1,
+            deltas: [
+              {
+                id: "delta-multi-1",
+                seq: 1,
+                docId: "doc-multi",
+                docType: "construct_sequence",
+                clientId: "client-m1",
+                vectorClock: { "client-z": 2, "client-a": 1 },
+                operations: [
+                  {
+                    type: "set_field",
+                    key: "sequence",
+                    value: remoteTwoHunks,
+                    stamp: { lamport: 5, wallTimeMs: 5000, clientId: "client-m1" },
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+    });
+    multiClient.setBaseSequence("doc-multi", baseSeq);
+    await multiClient.enqueueEdit({
+      docId: "doc-multi",
+      docType: "construct_sequence",
+      operations: [{ type: "set_field", key: "sequence", value: localMidEdit }],
+      reasonForChange: "Middle edit",
+    });
+    await multiClient.pullDeltas("doc-multi");
+    expect(multiClient.getConflicts()).toHaveLength(0);
+    const snap = multiClient.getDocumentSnapshot("doc-multi");
+    expect(snap?.fields.sequence).toBe(expectedMerged);
+
+    // SYNC-CRDT-05: vectorClock keys are canonically sorted
+    expect(Object.keys(snap!.vectorClock)).toEqual([
+      "client-a",
+      "client-m1",
+      "client-m2",
+      "client-z",
+    ]);
+
+    // SYNC-OUTBOX-02: permanent 4xx (423) dead-letters without infinite retry and blocks same-doc jumps
+    const pushCalls: Array<{ docId: string; reason: string }> = [];
+    const ooClient = new PstashSyncClient({
+      baseUrl: "http://127.0.0.1:8787",
+      token: "jwt.token.abc",
+      orgId: "org-1",
+      workspaceId: "ws-1",
+      clientId: "oo-c",
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          docId: string;
+          reasonForChange: string;
+        };
+        pushCalls.push({ docId: body.docId, reason: body.reasonForChange });
+        if (body.docId === "doc-locked") {
+          return new Response(JSON.stringify({ error: "document_locked" }), {
+            status: 423,
+          });
+        }
+        return new Response(
+          JSON.stringify({ document: {}, lockState: "draft" }),
+          { status: 200 },
+        );
+      },
+    });
+    await ooClient.enqueueEdit({
+      docId: "doc-locked",
+      operations: [{ type: "set_field", key: "x", value: 1 }],
+      reasonForChange: "locked-1",
+    });
+    await ooClient.enqueueEdit({
+      docId: "doc-locked",
+      operations: [{ type: "set_field", key: "x", value: 2 }],
+      reasonForChange: "locked-2-must-not-jump",
+    });
+    await ooClient.enqueueEdit({
+      docId: "doc-draft",
+      operations: [{ type: "set_field", key: "y", value: 1 }],
+      reasonForChange: "draft-ok",
+    });
+
+    const flush1 = await ooClient.flushOutbox();
+    expect(flush1.pushed).toBe(1);
+    expect(flush1.failed).toBe(1);
+    expect(flush1.deadLettered).toBe(1);
+    // locked-2 stayed queued without jumping ahead of locked-1 in flush1
+    expect(flush1.remaining).toBe(1);
+    expect(pushCalls).toEqual([
+      { docId: "doc-locked", reason: "locked-1" },
+      { docId: "doc-draft", reason: "draft-ok" },
+    ]);
+
+    // Flush 2 dead-letters locked-2; flush 3 does zero retries (no infinite loop!)
+    const flush2 = await ooClient.flushOutbox();
+    expect(flush2.deadLettered).toBe(1);
+    expect(flush2.remaining).toBe(0);
+    expect(ooClient.getDeadLetterEntries()).toHaveLength(2);
+
+    const callsBeforeFlush3 = pushCalls.length;
+    const flush3 = await ooClient.flushOutbox();
+    expect(flush3).toEqual({
+      pushed: 0,
+      failed: 0,
+      deadLettered: 0,
+      remaining: 0,
+      errors: [],
+    });
+    expect(pushCalls.length).toBe(callsBeforeFlush3);
   });
 });

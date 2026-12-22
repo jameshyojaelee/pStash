@@ -19,6 +19,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { saveExportFile } from "../lib/file-export";
 import type { PhyloNode, PhyloTreeResult } from "@pstash/bio-core";
 import {
   type CanvasThemeMode,
@@ -331,16 +332,7 @@ export function downloadPhyloFile(
   fileName: string,
   mimeType: string,
 ): void {
-  if (typeof document === "undefined") return;
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  void saveExportFile({ filename: fileName, content, mimeType });
 }
 
 export const PhyloTreeCanvas = forwardRef<PhyloTreeCanvasHandle, PhyloTreeCanvasProps>(

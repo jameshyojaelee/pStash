@@ -22,12 +22,14 @@ import type {
 } from "../types/construct";
 import type { ThermoParams } from "../types/thermo";
 import { simulateDigest } from "../enzymes/digest";
-import { reverseComplement } from "../sequence/iupac";
+import { gcContent, reverseComplement } from "../sequence/iupac";
 import { designPcrPrimers } from "../thermodynamics/primer-design";
+import { calculateTm } from "../thermodynamics/tm";
 import { createHistoryNode, mergeHistories, pickProvenanceColor } from "./history";
 import {
   buildAssembledConstruct,
   buildPrimerOrderEntry,
+  makeUniqueId,
   remapFeaturesFromSpan,
   remapPrimersFromSpan,
 } from "./utils";
@@ -135,9 +137,32 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
   const insSeq = insert.sequence.toUpperCase();
   const vecSeq = vector.sequence.toUpperCase();
 
-  const start = Math.max(0, options.insertStart ?? 0);
-  const end = Math.min(insSeq.length, options.insertEnd ?? insSeq.length);
-  const rawPayload = insSeq.slice(start, end);
+  const insLen = insSeq.length;
+  const mod = (n: number, m: number) => (m === 0 ? 0 : ((n % m) + m) % m);
+  let start: number;
+  let end: number;
+  let insertWrapsOrigin = false;
+  let rawPayload: string;
+
+  if (
+    insert.topology === "circular" &&
+    insLen > 0 &&
+    options.insertStart !== undefined &&
+    options.insertEnd !== undefined &&
+    options.insertStart > options.insertEnd
+  ) {
+    start = mod(options.insertStart, insLen);
+    end = mod(options.insertEnd, insLen);
+    insertWrapsOrigin = start > end;
+    rawPayload = insertWrapsOrigin
+      ? insSeq.slice(start) + insSeq.slice(0, end)
+      : insSeq.slice(start, end);
+  } else {
+    start = Math.max(0, options.insertStart ?? 0);
+    end = Math.min(insLen, options.insertEnd ?? insLen);
+    rawPayload = insSeq.slice(start, end);
+  }
+
   if (rawPayload.length < 6) {
     throw new Error("TOPO/TA insert sequence must be at least 6 bp.");
   }
@@ -157,7 +182,12 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
   const built = buildOrientedSequence(vecSeq, insSite, rawPayload, mode, orientation);
   const afterOffset = insSite + (built.assembled.length - vecSeq.length);
 
-  const pcrPairs = designPcrPrimers(insSeq, start, end, { thermo: options.thermo });
+  const pcrPairs = insertWrapsOrigin
+    ? designPcrPrimers(rawPayload, 0, rawPayload.length, {
+        topology: "linear",
+        thermo: options.thermo,
+      })
+    : designPcrPrimers(insSeq, start, end, { thermo: options.thermo });
   const bestPair = pcrPairs[0];
   const fwdAnneal = bestPair?.forward.sequence ?? rawPayload.slice(0, Math.min(20, rawPayload.length));
   const revAnneal =
@@ -165,54 +195,121 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
     reverseComplement(rawPayload.slice(Math.max(0, rawPayload.length - 20)), false);
   const fwdTail = mode === "directional_topo" && !rawPayload.startsWith("CACC") ? "CACC" : "";
 
-  const primerOrders: PrimerOrderEntry[] = [
-    buildPrimerOrderEntry(
-      {
-        name: `${insert.name}_${mode}_F`,
-        sequence: fwdTail + fwdAnneal,
-        notes:
-          mode === "directional_topo"
-            ? "Directional TOPO forward primer with 5'-CACC overhang tail"
-            : `${mode.toUpperCase()} forward PCR primer`,
-      },
-      options.thermo,
-    ),
-    buildPrimerOrderEntry(
-      {
-        name: `${insert.name}_${mode}_R`,
-        sequence: revAnneal,
-        notes: `${mode.toUpperCase()} reverse PCR primer`,
-      },
-      options.thermo,
-    ),
-  ];
-
+  const fwdSeq = fwdTail + fwdAnneal;
+  const revSeq = revAnneal;
+  const thermoParams: ThermoParams = { polymerase: "q5", ...options.thermo };
   const isRev = orientation === "reverse";
-  const features: Feature[] = [
-    ...remapFeaturesFromSpan(vector, 0, insSite, insSite, false, false, 0, "vec1"),
-    ...remapFeaturesFromSpan(
-      insert,
-      start,
-      end,
-      rawPayload.length,
-      false,
-      isRev,
-      built.insertOffset,
-      "ins",
-    ),
-    ...remapFeaturesFromSpan(
-      vector,
-      insSite,
-      vecSeq.length,
-      vecSeq.length - insSite,
-      false,
-      false,
-      afterOffset,
-      "vec2",
-    ),
+
+  const designedPrimers: Primer[] = [
+    {
+      id: makeUniqueId("primer-topo-f"),
+      name: `${insert.name}_${mode}_F`,
+      sequence: fwdSeq,
+      start: isRev ? built.insertOffset + rawPayload.length - fwdAnneal.length : built.insertOffset,
+      end: isRev ? built.insertOffset + rawPayload.length : built.insertOffset + fwdAnneal.length,
+      strand: isRev ? -1 : 1,
+      tailLength: fwdTail.length,
+      tm: Number(calculateTm(fwdAnneal, thermoParams).tm.toFixed(1)),
+      tmFull: Number(calculateTm(fwdSeq, thermoParams).tm.toFixed(1)),
+      gcPercent: Number(gcContent(fwdSeq).toFixed(1)),
+      color: "#14B8A6",
+      notes:
+        mode === "directional_topo"
+          ? "Directional TOPO forward primer with 5'-CACC overhang tail"
+          : `${mode.toUpperCase()} forward PCR primer`,
+    },
+    {
+      id: makeUniqueId("primer-topo-r"),
+      name: `${insert.name}_${mode}_R`,
+      sequence: revSeq,
+      start: isRev ? built.insertOffset : built.insertOffset + rawPayload.length - revAnneal.length,
+      end: isRev ? built.insertOffset + revAnneal.length : built.insertOffset + rawPayload.length,
+      strand: isRev ? 1 : -1,
+      tailLength: 0,
+      tm: Number(calculateTm(revAnneal, thermoParams).tm.toFixed(1)),
+      tmFull: Number(calculateTm(revSeq, thermoParams).tm.toFixed(1)),
+      gcPercent: Number(gcContent(revSeq).toFixed(1)),
+      color: "#14B8A6",
+      notes: `${mode.toUpperCase()} reverse PCR primer`,
+    },
   ];
 
-  const primers: Primer[] = [
+  const primerOrders: PrimerOrderEntry[] = designedPrimers.map((p) =>
+    buildPrimerOrderEntry(p, options.thermo),
+  );
+
+  // Remap vector features and merge any circular origin-wrapping vector features split across vec2 + vec1
+  const vec1Features = remapFeaturesFromSpan(vector, 0, insSite, insSite, false, false, 0, "");
+  const insertFeatures = remapFeaturesFromSpan(
+    insert,
+    start,
+    end,
+    rawPayload.length,
+    insertWrapsOrigin,
+    isRev,
+    built.insertOffset,
+    "ins",
+  );
+  const vec2Features = remapFeaturesFromSpan(
+    vector,
+    insSite,
+    vecSeq.length,
+    vecSeq.length - insSite,
+    false,
+    false,
+    afterOffset,
+    "",
+  );
+
+  const totalLen = built.assembled.length;
+  const vec2ById = new Map<string, Feature>();
+  for (const f2 of vec2Features) {
+    vec2ById.set(f2.id, f2);
+  }
+  const mergedOriginIds = new Set<string>();
+  const features: Feature[] = [];
+
+  for (const f1 of vec1Features) {
+    const f2 = vec2ById.get(f1.id);
+    if (
+      vector.topology === "circular" &&
+      f2 &&
+      f2.segments.length > 0 &&
+      f1.segments.length > 0 &&
+      f2.segments[f2.segments.length - 1].end === totalLen &&
+      f1.segments[0].start === 0
+    ) {
+      const vec2Last = f2.segments[f2.segments.length - 1];
+      const vec1First = f1.segments[0];
+      features.push({
+        ...f1,
+        id: `${f1.id}-vec`,
+        segments: [
+          ...f2.segments.slice(0, -1),
+          { start: vec2Last.start, end: vec1First.end },
+          ...f1.segments.slice(1),
+        ],
+      });
+      mergedOriginIds.add(f1.id);
+    } else {
+      features.push({
+        ...f1,
+        id: `${f1.id}-vec1`,
+      });
+    }
+  }
+
+  features.push(...insertFeatures);
+
+  for (const f2 of vec2Features) {
+    if (mergedOriginIds.has(f2.id)) continue;
+    features.push({
+      ...f2,
+      id: `${f2.id}-vec2`,
+    });
+  }
+
+  const remappedVectorPrimers: Primer[] = [
     ...remapPrimersFromSpan(vector, 0, insSite, insSite, false, false, 0, "vec1"),
     ...remapPrimersFromSpan(
       vector,
@@ -225,6 +322,7 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
       "vec2",
     ),
   ];
+  const primers: Primer[] = [...remappedVectorPrimers, ...designedPrimers];
 
   const sourceSpans: HistorySourceSpan[] = [
     {

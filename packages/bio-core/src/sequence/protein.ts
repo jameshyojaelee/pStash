@@ -32,6 +32,15 @@ const AA_RESIDUE_MW: Readonly<Record<string, number>> = {
   V: 99.1311,
 };
 
+const NONSTANDARD_AA_MW: Readonly<Record<string, number>> = {
+  U: 150.0388, // Selenocysteine
+  O: 237.298, // Pyrrolysine
+  B: 114.595, // Asp or Asn average
+  Z: 128.6216, // Glu or Gln average
+  J: 113.1576, // Ile or Leu
+  X: 111.1, // Unknown / average residue
+};
+
 const WATER_MW = 18.01528;
 
 /** Kyte & Doolittle (1982) hydropathy scale. */
@@ -157,11 +166,51 @@ export interface ProteinAnalysis {
   aromaticity: number;
   composition: Record<string, { count: number; percent: number }>;
   counts: Record<string, number>;
+  /** Number of internal stop codons ('*') encountered before truncation (excluding trailing '*'). */
+  internalStopCount?: number;
+  /** Counts of preserved non-standard IUPAC amino acid codes (U, O, X, B, Z, J) when present. */
+  nonStandardResidues?: Record<string, number>;
 }
 
-/** Clean a protein sequence (remove whitespace, trailing/internal '*', keep standard AAs). */
+/**
+ * Clean a protein sequence:
+ * - Uppercase and strip whitespace / digits / formatting characters
+ * - Strip trailing '*' stop symbols, and truncate at the first internal '*' so post-stop residues are not concatenated
+ * - Preserve standard 20 AAs plus non-standard IUPAC amino acid codes (U, O, X, B, Z, J)
+ */
+function parseProteinInput(aaSeq: string): {
+  clean: string;
+  internalStopCount: number;
+  nonStandardResidues: Record<string, number>;
+} {
+  const raw = aaSeq.toUpperCase().replace(/[^A-Z*]/g, "");
+  const withoutTrailingStops = raw.replace(/\*+$/, "");
+  const firstInternalStop = withoutTrailingStops.indexOf("*");
+  let internalStopCount = 0;
+  let preStop = withoutTrailingStops;
+  if (firstInternalStop !== -1) {
+    for (let i = firstInternalStop; i < withoutTrailingStops.length; i++) {
+      if (withoutTrailingStops[i] === "*") internalStopCount++;
+    }
+    preStop = withoutTrailingStops.slice(0, firstInternalStop);
+  }
+
+  let clean = "";
+  const nonStandardResidues: Record<string, number> = {};
+  for (let i = 0; i < preStop.length; i++) {
+    const ch = preStop[i];
+    if (ch in AA_RESIDUE_MW) {
+      clean += ch;
+    } else if (ch in NONSTANDARD_AA_MW) {
+      clean += ch;
+      nonStandardResidues[ch] = (nonStandardResidues[ch] ?? 0) + 1;
+    }
+  }
+  return { clean, internalStopCount, nonStandardResidues };
+}
+
 function cleanProteinSequence(aaSeq: string): string {
-  return aaSeq.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY]/g, "");
+  return parseProteinInput(aaSeq).clean;
 }
 
 /**
@@ -236,7 +285,7 @@ function calculateIsoelectricPoint(cleanSeq: string): number {
  * Compute comprehensive physicochemical properties of an amino acid sequence.
  */
 export function analyzeProtein(aaSeq: string): ProteinAnalysis {
-  const clean = cleanProteinSequence(aaSeq);
+  const { clean, internalStopCount, nonStandardResidues } = parseProteinInput(aaSeq);
   const length = clean.length;
 
   const counts: Record<string, number> = {};
@@ -246,13 +295,20 @@ export function analyzeProtein(aaSeq: string): ProteinAnalysis {
 
   let mwSum = length > 0 ? WATER_MW : 0;
   let gravySum = 0;
+  let gravyCount = 0;
   let diwvSum = 0;
 
   for (let i = 0; i < length; i++) {
     const aa = clean[i];
     counts[aa] = (counts[aa] ?? 0) + 1;
-    mwSum += AA_RESIDUE_MW[aa] ?? 0;
-    gravySum += KYTE_DOOLITTLE[aa] ?? 0;
+    mwSum += AA_RESIDUE_MW[aa] ?? NONSTANDARD_AA_MW[aa] ?? 0;
+    if (aa in KYTE_DOOLITTLE) {
+      gravySum += KYTE_DOOLITTLE[aa];
+      gravyCount++;
+    } else if (aa === "U") {
+      gravySum += KYTE_DOOLITTLE.C;
+      gravyCount++;
+    }
     if (i + 1 < length) {
       const pair = aa + clean[i + 1];
       diwvSum += DIWV[pair] ?? 1.0;
@@ -277,7 +333,7 @@ export function analyzeProtein(aaSeq: string): ProteinAnalysis {
   const abs01PercentReduced = mwSum > 0 ? extinctionCoeffReduced / mwSum : 0;
   const abs01PercentOxidized = mwSum > 0 ? extinctionCoeffOxidized / mwSum : 0;
 
-  const gravy = length > 0 ? gravySum / length : 0;
+  const gravy = gravyCount > 0 ? gravySum / gravyCount : 0;
   const instabilityIndex = length > 1 ? (10 / length) * diwvSum : 0;
 
   const pctA = length > 0 ? (counts.A / length) * 100 : 0;
@@ -305,6 +361,8 @@ export function analyzeProtein(aaSeq: string): ProteinAnalysis {
     aromaticity: Number(aromaticity.toFixed(4)),
     composition,
     counts,
+    ...(internalStopCount > 0 ? { internalStopCount } : {}),
+    ...(Object.keys(nonStandardResidues).length > 0 ? { nonStandardResidues } : {}),
   };
 }
 
@@ -386,16 +444,28 @@ export function computeHydropathyProfile(aaSeq: string, windowSize = 9): Hydropa
     }
   }
 
-  // N-terminal signal peptide heuristic: positively charged N-region + >=10-aa hydrophobic core within first 30 aa
+  // N-terminal signal peptide heuristic: positively charged N-region + >=10-aa hydrophobic core
+  // (free of charged residues, strictly in-bounds with >=3 C-region residues remaining) within first 30 aa
   let hasSignalPeptideHeuristic = false;
   if (n >= 22) {
     const nRegion = clean.slice(0, 6);
     const hasPos = /[KR]/.test(nRegion);
+    const maxStart = Math.min(14, n - 13);
     let maxCoreMean = -Infinity;
-    for (let i = 2; i <= 14; i++) {
+    for (let i = 2; i <= maxStart; i++) {
       let s = 0;
-      for (let j = i; j < i + 10; j++) s += KYTE_DOOLITTLE[clean[j]] ?? 0;
-      maxCoreMean = Math.max(maxCoreMean, s / 10);
+      let hasCharged = false;
+      for (let j = i; j < i + 10; j++) {
+        const aa = clean[j];
+        if (aa === "D" || aa === "E" || aa === "K" || aa === "R") {
+          hasCharged = true;
+          break;
+        }
+        s += KYTE_DOOLITTLE[aa] ?? 0;
+      }
+      if (!hasCharged) {
+        maxCoreMean = Math.max(maxCoreMean, s / 10);
+      }
     }
     hasSignalPeptideHeuristic = hasPos && maxCoreMean >= 1.8;
   }

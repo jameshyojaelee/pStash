@@ -285,7 +285,8 @@ export function registerPrimersCommand(program: Command): void {
             }
           }
 
-          const content = exportPrimerOrder(entries, orderFormat);
+          const warnings: string[] = [];
+          const content = exportPrimerOrder(entries, orderFormat, { warnings });
           let outputPath: string | undefined;
           if (opts.output) {
             outputPath = path.resolve(opts.output);
@@ -299,6 +300,7 @@ export function registerPrimersCommand(program: Command): void {
             count: entries.length,
             outputPath,
             content,
+            ...(warnings.length > 0 ? { warnings } : {}),
           };
 
           if (opts.json) {
@@ -306,6 +308,9 @@ export function registerPrimersCommand(program: Command): void {
             return;
           }
 
+          for (const w of warnings) {
+            console.error(`${ansi.boldYellow("Warning:")} ${w}`);
+          }
           if (outputPath) {
             console.log(`${ansi.boldGreen("Exported")} ${entries.length} primer(s) → ${outputPath}`);
           } else {

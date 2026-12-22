@@ -1,12 +1,15 @@
-//! Lightweight GitHub Releases update checker & verified browser launcher.
+//! Lightweight Open Science Infra / GitHub Releases update checker & verified browser launcher.
 //!
-//! Queries `api.github.com/repos/jameshyojaelee/pStash/releases/latest` on demand
+//! Queries `openscienceinfra.com/api/updates/pstash` (with automatic fallback to
+//! `api.github.com/repos/jameshyojaelee/pStash/releases/latest`) on demand
 //! (or on throttled 24h startup check) and opens only verified `https://github.com/jameshyojaelee/pStash/...`
 //! installer URLs in the user's system browser.
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+pub const OPENSCIENCEINFRA_UPDATES_URL: &str =
+    "https://openscienceinfra.com/api/updates/pstash";
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/jameshyojaelee/pStash/releases/latest";
 pub const GITHUB_RELEASES_FALLBACK_URL: &str =
@@ -127,7 +130,9 @@ fn is_allowed_api_redirect_url(raw: &url::Url) -> bool {
     let Some(host) = raw.host_str() else {
         return false;
     };
-    host.eq_ignore_ascii_case("api.github.com") && matches!(raw.port(), None | Some(443))
+    (host.eq_ignore_ascii_case("api.github.com")
+        || host.eq_ignore_ascii_case("openscienceinfra.com"))
+        && matches!(raw.port(), None | Some(443))
 }
 
 pub fn current_platform() -> &'static str {
@@ -143,6 +148,31 @@ pub fn current_platform() -> &'static str {
     {
         "linux"
     }
+}
+
+pub fn current_arch() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "arm64"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x64"
+    }
+    #[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64")))]
+    {
+        "unknown"
+    }
+}
+
+pub fn build_osi_update_check_url(current_version: &str, platform: &str, arch: &str) -> String {
+    format!(
+        "{}?v={}&os={}&arch={}",
+        OPENSCIENCEINFRA_UPDATES_URL,
+        current_version.trim(),
+        platform.trim(),
+        arch.trim()
+    )
 }
 
 /// Select the best verified installer asset for `platform` (`macos`, `windows`, or `linux`).
@@ -187,33 +217,32 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
-/// Query GitHub Releases (`latest`) without automatic cross-host redirects and match the OS installer.
-#[tauri::command]
-pub async fn check_for_updates(
-    http_state: State<'_, crate::integrations::IntegrationHttpClient>,
-) -> Result<UpdateCheckResult, String> {
-    let client = http_state.client();
-    let mut current_url = url::Url::parse(GITHUB_LATEST_RELEASE_URL)
-        .map_err(|e| format!("Invalid GitHub release endpoint: {}", e))?;
-    let user_agent = format!("pStash/{}", env!("CARGO_PKG_VERSION"));
+async fn fetch_release_payload_from_url(
+    client: &reqwest::Client,
+    endpoint_url: &str,
+    user_agent: &str,
+    timeout_secs: u64,
+) -> Result<GitHubReleasePayload, String> {
+    let mut current_url = url::Url::parse(endpoint_url)
+        .map_err(|e| format!("Invalid release endpoint: {}", e))?;
 
     let mut resp = None;
     for hop in 0..=MAX_REDIRECT_HOPS {
         let candidate = client
             .get(current_url.as_str())
-            .header(reqwest::header::USER_AGENT, &user_agent)
+            .header(reqwest::header::USER_AGENT, user_agent)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(timeout_secs))
             .send()
             .await
-            .map_err(|e| format!("Failed to reach GitHub Releases: {}", e))?;
+            .map_err(|e| format!("Failed to reach release endpoint: {}", e))?;
 
         let status = candidate.status();
         if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             if hop >= MAX_REDIRECT_HOPS {
                 return Err(format!(
-                    "Too many GitHub API redirects (maximum {})",
+                    "Too many API redirects (maximum {})",
                     MAX_REDIRECT_HOPS
                 ));
             }
@@ -223,13 +252,13 @@ pub async fn check_for_updates(
             };
             let loc_str = loc_header
                 .to_str()
-                .map_err(|_| "GitHub redirect Location header is invalid ASCII".to_string())?;
+                .map_err(|_| "Redirect Location header is invalid ASCII".to_string())?;
             let next_url = current_url
                 .join(loc_str)
-                .map_err(|e| format!("Invalid GitHub redirect Location: {}", e))?;
+                .map_err(|e| format!("Invalid redirect Location: {}", e))?;
             if !is_allowed_api_redirect_url(&next_url) {
                 return Err(format!(
-                    "Blocked untrusted GitHub API redirect host '{}'",
+                    "Blocked untrusted API redirect host '{}'",
                     next_url.host_str().unwrap_or("<unknown>")
                 ));
             }
@@ -241,7 +270,7 @@ pub async fn check_for_updates(
         break;
     }
 
-    let mut resp = resp.ok_or_else(|| "GitHub Releases request returned no response".to_string())?;
+    let mut resp = resp.ok_or_else(|| "Releases request returned no response".to_string())?;
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
         return Err(
@@ -251,14 +280,14 @@ pub async fn check_for_updates(
     }
     if !status.is_success() {
         return Err(format!(
-            "GitHub Releases returned HTTP {} while checking for updates",
+            "Releases endpoint returned HTTP {} while checking for updates",
             status.as_u16()
         ));
     }
 
     if let Some(cl) = resp.content_length() {
         if cl > MAX_RELEASE_JSON_BYTES as u64 {
-            return Err("GitHub release metadata exceeded size limit".to_string());
+            return Err("Release metadata exceeded size limit".to_string());
         }
     }
 
@@ -266,18 +295,39 @@ pub async fn check_for_updates(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Failed to read GitHub release response: {}", e))?
+        .map_err(|e| format!("Failed to read release response: {}", e))?
     {
         if body_bytes.len().saturating_add(chunk.len()) > MAX_RELEASE_JSON_BYTES {
-            return Err("GitHub release metadata exceeded 512 KiB size limit".to_string());
+            return Err("Release metadata exceeded 512 KiB size limit".to_string());
         }
         body_bytes.extend_from_slice(&chunk);
     }
 
-    let payload: GitHubReleasePayload = serde_json::from_slice(&body_bytes)
-        .map_err(|e| format!("Failed to parse GitHub release metadata: {}", e))?;
+    serde_json::from_slice(&body_bytes)
+        .map_err(|e| format!("Failed to parse release metadata: {}", e))
+}
 
+/// Query Open Science Infra edge proxy (`openscienceinfra.com/api/updates/pstash`) with
+/// automatic fallback to GitHub Releases (`api.github.com`), then match the OS installer.
+#[tauri::command]
+pub async fn check_for_updates(
+    http_state: State<'_, crate::integrations::IntegrationHttpClient>,
+) -> Result<UpdateCheckResult, String> {
+    let client = http_state.client();
     let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let platform = current_platform().to_string();
+    let arch = current_arch();
+    let user_agent = format!("pStash/{}", current_version);
+
+    let osi_url = build_osi_update_check_url(&current_version, &platform, arch);
+    let payload = match fetch_release_payload_from_url(client, &osi_url, &user_agent, 5).await {
+        Ok(p) => p,
+        Err(_) => {
+            fetch_release_payload_from_url(client, GITHUB_LATEST_RELEASE_URL, &user_agent, 12)
+                .await?
+        }
+    };
+
     let tag_name = payload.tag_name.trim().to_string();
     let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
     let update_available =
@@ -300,7 +350,6 @@ pub async fn check_for_updates(
         })
         .collect();
 
-    let platform = current_platform().to_string();
     let matched_asset = select_platform_asset(&assets, &platform);
     let download_url = matched_asset
         .map(|a| a.download_url.clone())
@@ -417,5 +466,21 @@ mod tests {
             "https://user@github.com/jameshyojaelee/pStash/releases/latest"
         ));
         assert!(!is_allowed_release_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn builds_osi_update_check_url_with_version_os_and_arch() {
+        let built = build_osi_update_check_url("0.2.1", "macos", "arm64");
+        assert_eq!(
+            built,
+            "https://openscienceinfra.com/api/updates/pstash?v=0.2.1&os=macos&arch=arm64"
+        );
+        assert!(is_allowed_api_redirect_url(&url::Url::parse(&built).unwrap()));
+        assert!(is_allowed_api_redirect_url(
+            &url::Url::parse(GITHUB_LATEST_RELEASE_URL).unwrap()
+        ));
+        assert!(!is_allowed_api_redirect_url(
+            &url::Url::parse("https://evil.example.com/api/updates/pstash").unwrap()
+        ));
     }
 }

@@ -311,8 +311,8 @@ export function detectMoleculeType(seq: string): MoleculeType {
   const clean = seq.replace(/[^A-Za-z*]/g, "").toUpperCase();
   if (clean.length === 0) return "dsDNA";
 
-  // Protein-exclusive amino acid letters (never valid IUPAC DNA/RNA ambiguity codes)
-  const proteinOnly = /[EFILPQZJ*]/;
+  // Protein-exclusive amino acid letters (including pyrrolysine 'O'; never valid IUPAC DNA/RNA codes)
+  const proteinOnly = /[EFILOPQZJ*]/;
   if (proteinOnly.test(clean)) {
     return "protein";
   }
@@ -320,20 +320,37 @@ export function detectMoleculeType(seq: string): MoleculeType {
   let uCount = 0;
   let tCount = 0;
   let coreNuc = 0;
+  let iupacNuc = 0;
   for (let i = 0; i < clean.length; i++) {
     const c = clean[i];
     if (c === "U") {
       uCount++;
       coreNuc++;
+      iupacNuc++;
     } else if (c === "T") {
       tCount++;
       coreNuc++;
+      iupacNuc++;
     } else if (c === "A" || c === "C" || c === "G" || c === "N") {
       coreNuc++;
+      iupacNuc++;
+    } else if (
+      c === "R" ||
+      c === "Y" ||
+      c === "S" ||
+      c === "W" ||
+      c === "K" ||
+      c === "M" ||
+      c === "B" ||
+      c === "D" ||
+      c === "H" ||
+      c === "V"
+    ) {
+      iupacNuc++;
     }
   }
 
-  if (coreNuc / clean.length < 0.75) {
+  if (iupacNuc / clean.length < 0.75 || coreNuc === 0) {
     return "protein";
   }
   if (uCount > 0 && uCount >= tCount) {
@@ -680,15 +697,22 @@ export function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-/** Unescape XML entities (named & numeric). */
+/** Unescape XML entities (named & numeric, safely guarding invalid/out-of-range Unicode code points). */
 export function unescapeXml(value: string): string {
+  const safeFromCodePoint = (cp: number): string => {
+    if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      return "\uFFFD";
+    }
+    return String.fromCodePoint(cp);
+  };
   return value
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) =>
-      String.fromCodePoint(parseInt(hex, 16))
+      safeFromCodePoint(parseInt(hex, 16))
     )
     .replace(/&#(\d+);/g, (_, dec: string) =>
-      String.fromCodePoint(parseInt(dec, 10))
+      safeFromCodePoint(parseInt(dec, 10))
     )
+    .replace(/&nbsp;/g, " ")
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
@@ -697,8 +721,9 @@ export function unescapeXml(value: string): string {
 }
 
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const HTML_STYLE_BLOCK_RE = /<style\b[^>]*>[\s\S]*?<\/style>/gi;
 const REAL_HTML_TAG_RE =
-  /<\/?(?:html|head|body|div|span|p|br|b|i|u|em|strong|a|font|ul|ol|li|sup|sub|table|tr|td|th)\b[^>]*>/gi;
+  /<\/?(?:html|head|meta|style|body|div|span|p|br|b|i|u|em|strong|a|font|ul|ol|li|sup|sub|table|tr|td|th)\b[^>]*>/gi;
 
 /**
  * Strip simple HTML comments and HTML tags (SnapGene often wraps feature notes in `<html><body>...</body></html>`).
@@ -716,6 +741,7 @@ export function stripHtmlTags(raw: string): string {
   }
   const stripped = raw
     .replace(HTML_COMMENT_RE, "")
+    .replace(HTML_STYLE_BLOCK_RE, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/p>/gi, "\n")
     .replace(REAL_HTML_TAG_RE, "");

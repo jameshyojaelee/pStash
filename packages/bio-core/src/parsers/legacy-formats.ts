@@ -263,7 +263,24 @@ export function parseVectorNtiMulti(
   input: Uint8Array | ArrayBuffer | string,
   filename?: string
 ): Construct[] {
-  const text = toText(input);
+  const bytes = toUint8Array(input);
+  // Reject binary Microsoft OLE2/Compound File Binary (.ma4 database) instead of scraping ASCII noise
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  ) {
+    throw new Error(
+      `Binary OLE2 Vector NTI file "${filename ?? "input.ma4"}" is a proprietary database format; export as GenBank (.gb) from Vector NTI first.`
+    );
+  }
+  const text = toText(bytes);
 
   // Standard Vector NTI text .ma4/.pa4 is GenBank-formatted with VNTNAME| or Vector NTI comments
   if (/^LOCUS\s+/m.test(text)) {
@@ -504,21 +521,40 @@ function parseGeneiousXmlDocument(
   xml: string,
   entryPath: string
 ): GeneiousParsedDocument | null {
-  const rootBody = extractRootElementBody(xml);
-  const seqRaw = extractDirectChildTagValue(rootBody, "charSequence") ?? xmlTagValue(xml, "charSequence");
+  let rootBody = extractRootElementBody(xml);
+  // Real Geneious Prime exports wrap `<geneiousDocument>` inside `<geneious version="...">`
+  const innerDoc = extractDirectChildTagValue(rootBody, "geneiousDocument");
+  if (innerDoc !== undefined) {
+    rootBody = innerDoc;
+  }
+
+  const seqRaw =
+    extractDirectChildTagValue(rootBody, "charSequence") ??
+    xmlTagValue(rootBody, "charSequence") ??
+    xmlTagValue(xml, "charSequence");
   if (!seqRaw) return null;
 
   const sequence = seqRaw.replace(/\s+/g, "").toUpperCase();
+  const hiddenFields = xmlTagValue(rootBody, "hiddenFields") ?? "";
   const name =
     extractDirectChildTagValue(rootBody, "name") ||
+    xmlTagValue(hiddenFields, "override_cache_name") ||
     fileStem(entryPath) ||
     "Geneious Construct";
-  const description = extractDirectChildTagValue(rootBody, "description");
-  const isCircularStr = extractDirectChildTagValue(rootBody, "isCircular");
-  const topology: Topology = isCircularStr?.toLowerCase() === "true" ? "circular" : "linear";
+  const description =
+    extractDirectChildTagValue(rootBody, "description") ||
+    xmlTagValue(hiddenFields, "override_description");
+  const isCircularStr =
+    extractDirectChildTagValue(rootBody, "isCircular") ??
+    xmlTagValue(rootBody, "isCircular");
+  const fieldsTopology = xmlTagValue(rootBody, "topology")?.toLowerCase();
+  const topology: Topology =
+    isCircularStr?.toLowerCase() === "true" || fieldsTopology === "circular"
+      ? "circular"
+      : "linear";
 
   const isOligoDocument =
-    /OligoSequenceDocument|oligo/i.test(xml.slice(0, 512)) &&
+    /OligoSequenceDocument|OligoDocument/i.test(xml.slice(0, 1024)) &&
     topology === "linear" &&
     sequence.length <= 200;
 
@@ -538,13 +574,21 @@ function parseGeneiousXmlDocument(
   const features: Feature[] = [];
   const primers: Primer[] = [];
 
-  const annContainer = xmlTagValue(xml, "sequenceAnnotations") ?? xml;
+  const annContainer = xmlTagValue(rootBody, "sequenceAnnotations") ?? rootBody;
   const annBlocks = xmlAllBlocks(annContainer, "annotation");
 
   for (let i = 0; i < annBlocks.length; i++) {
     const block = annBlocks[i];
-    const annName = xmlTagValue(block, "name") || `Annotation_${i + 1}`;
-    const rawType = xmlTagValue(block, "type") || "misc_feature";
+    // Real Geneious Prime stores annotation labels in direct child `<description>`,
+    // while synthetic/older XML may use direct child `<name>`. Never dive into `<qualifiers><qualifier><name>`!
+    const annName =
+      extractDirectChildTagValue(block, "description") ||
+      extractDirectChildTagValue(block, "name") ||
+      `Annotation_${i + 1}`;
+    const rawType =
+      extractDirectChildTagValue(block, "type") ||
+      xmlTagValue(block, "type") ||
+      "misc_feature";
     const type = normalizeFeatureType(rawType);
 
     // Intervals
@@ -690,8 +734,46 @@ function extractAttr(tagHeader: string, attrName: string): string | undefined {
   return m ? unescapeXml(m[1] ?? m[2] ?? "") : undefined;
 }
 
+function extractXmlElementBlocks(
+  xml: string,
+  tagName: string
+): Array<{ header: string; body: string }> {
+  const out: Array<{ header: string; body: string }> = [];
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  const lowerXml = xml.toLowerCase();
+  const lowerOpen = openToken.toLowerCase();
+  const lowerClose = closeToken.toLowerCase();
+  let pos = 0;
+  while (pos < xml.length) {
+    const idx = lowerXml.indexOf(lowerOpen, pos);
+    if (idx === -1) break;
+    const afterName = xml[idx + openToken.length];
+    if (
+      afterName !== undefined &&
+      !/[\s/>]/.test(afterName)
+    ) {
+      pos = idx + openToken.length;
+      continue;
+    }
+    const openEnd = findXmlTagEnd(xml, idx + openToken.length);
+    if (openEnd === -1) break;
+    const header = xml.slice(idx + openToken.length, openEnd);
+    if (header.trimEnd().endsWith("/")) {
+      // Self-closing reference tag (e.g. `<sbol:Sequence rdf:about="..."/>`) — skip!
+      pos = openEnd + 1;
+      continue;
+    }
+    const closeIdx = lowerXml.indexOf(lowerClose, openEnd + 1);
+    if (closeIdx === -1) break;
+    out.push({ header, body: xml.slice(openEnd + 1, closeIdx) });
+    pos = closeIdx + closeToken.length;
+  }
+  return out;
+}
+
 /**
- * Parse an SBOL 2 or SBOL 3 RDF/XML document into `Construct[]`.
+ * Parse an SBOL 1, SBOL 2, or SBOL 3 RDF/XML document into `Construct[]`.
  */
 export function parseSbol(
   input: Uint8Array | ArrayBuffer | string,
@@ -699,18 +781,18 @@ export function parseSbol(
 ): Construct[] {
   const xml = toText(input);
 
-  // 1. Index all <sbol:Sequence> elements by rdf:about URI
+  // 1. Index all non-self-closing <sbol:Sequence> elements by rdf:about URI
   const seqMap = new Map<string, { elements: string; displayId?: string; encoding?: string }>();
-  const seqRe = /<sbol:Sequence(\s[^>]*)?>([\s\S]*?)<\/sbol:Sequence>/gi;
-  let sm: RegExpExecArray | null;
-  while ((sm = seqRe.exec(xml)) !== null) {
-    const uri = extractAttr(sm[1] ?? "", "rdf:about") ?? `seq_${seqMap.size}`;
-    const body = sm[2];
-    const elements = (xmlTagValue(body, "sbol:elements") ?? "")
+  for (const el of extractXmlElementBlocks(xml, "sbol:Sequence")) {
+    const uri = extractAttr(el.header, "rdf:about") ?? `seq_${seqMap.size}`;
+    const elements = (xmlTagValue(el.body, "sbol:elements") ?? "")
       .replace(/\s+/g, "")
       .toUpperCase();
-    const displayId = xmlTagValue(body, "sbol:displayId");
-    const encMatch = /<sbol:encoding[^>]*rdf:resource="([^"]+)"/i.exec(body);
+    if (!elements) continue;
+    const displayId =
+      xmlTagValue(el.body, "sbol:displayId") ??
+      xmlTagValue(el.body, "sbol:name");
+    const encMatch = /<sbol:(?:encoding|hasEncoding)[^>]*rdf:resource="([^"]+)"/i.exec(el.body);
     seqMap.set(uri, {
       elements,
       ...(displayId ? { displayId } : {}),
@@ -718,24 +800,30 @@ export function parseSbol(
     });
   }
 
-  // 2. Parse <sbol:ComponentDefinition> (SBOL2) or <sbol:Component> (SBOL3)
+  // 2. Parse <sbol:ComponentDefinition> (SBOL2) and <sbol:Component> (SBOL3)
   const constructs: Construct[] = [];
-  const compRe =
-    /<sbol:(?:ComponentDefinition|Component)(\s[^>]*)?>([\s\S]*?)<\/sbol:(?:ComponentDefinition|Component)>/gi;
-  let cm: RegExpExecArray | null;
+  const compElements = [
+    ...extractXmlElementBlocks(xml, "sbol:ComponentDefinition"),
+    ...extractXmlElementBlocks(xml, "sbol:Component"),
+  ];
   const usedSeqUris = new Set<string>();
 
-  while ((cm = compRe.exec(xml)) !== null) {
-    const body = cm[2];
+  for (const comp of compElements) {
+    const body = comp.body;
     const displayId =
       xmlTagValue(body, "dcterms:title") ??
+      xmlTagValue(body, "sbol:name") ??
       xmlTagValue(body, "sbol:displayId") ??
       fileStem(filename);
-    const description = xmlTagValue(body, "dcterms:description");
+    const description =
+      xmlTagValue(body, "dcterms:description") ??
+      xmlTagValue(body, "sbol:description");
 
-    // Link sequence URI via <sbol:sequence rdf:resource="..."/> or <sbol:hasSequence>
+    // Link sequence URI via `<sbol:sequence rdf:resource="..."/>`, `<sbol:hasSequence rdf:resource="..."/>`,
+    // or SBOL3 nested `<sbol:hasSequence><sbol:Sequence rdf:about="..."/></sbol:hasSequence>`
     const seqRefMatch =
-      /<sbol:(?:sequence|hasSequence)[^>]*rdf:resource="([^"]+)"/i.exec(body);
+      /<sbol:(?:sequence|hasSequence)[^>]*rdf:resource="([^"]+)"/i.exec(body) ??
+      /<sbol:hasSequence[^>]*>[\s\S]*?<sbol:Sequence[^>]*rdf:about="([^"]+)"/i.exec(body);
     const seqUri = seqRefMatch?.[1];
     const seqEntry = seqUri ? seqMap.get(seqUri) : undefined;
     if (seqUri && seqEntry) usedSeqUris.add(seqUri);
@@ -761,43 +849,57 @@ export function parseSbol(
       tags: ["sbol"],
     });
 
-    // Parse <sbol:SequenceAnnotation> or <sbol:Feature> blocks
-    const annBlocks = xmlAllBlocks(body, "sbol:SequenceAnnotation");
+    // Parse SBOL2 <sbol:SequenceAnnotation> and SBOL3 <sbol:SequenceFeature> / <sbol:SubComponent>
+    const annBlocks = [
+      ...extractXmlElementBlocks(body, "sbol:SequenceAnnotation").map((b) => b.body),
+      ...extractXmlElementBlocks(body, "sbol:SequenceFeature").map((b) => b.body),
+      ...extractXmlElementBlocks(body, "sbol:SubComponent").map((b) => b.body),
+    ];
     for (let i = 0; i < annBlocks.length; i++) {
       const ab = annBlocks[i];
       const fName =
         xmlTagValue(ab, "dcterms:title") ??
+        xmlTagValue(ab, "sbol:name") ??
         xmlTagValue(ab, "sbol:displayId") ??
         `Part_${i + 1}`;
       const roleMatch = /<sbol:role[^>]*rdf:resource="([^"]+)"/i.exec(ab);
       const type = normalizeFeatureType(roleMatch?.[1]);
 
-      const startStr = xmlTagValue(ab, "sbol:start");
-      const endStr = xmlTagValue(ab, "sbol:end");
-      const orientMatch = /<sbol:orientation[^>]*rdf:resource="([^"]+)"/i.exec(ab);
-      const strand: Strand =
-        orientMatch && /reverseComplement/i.test(orientMatch[1]) ? -1 : 1;
-
-      if (startStr && endStr) {
-        const s1 = parseInt(startStr, 10);
-        const e1 = parseInt(endStr, 10);
-        if (!Number.isNaN(s1) && !Number.isNaN(e1)) {
-          construct.features.push({
-            id: makeSlugId("sbol-feat", fName, i),
-            name: fName,
-            type,
-            segments: normalizeOneBasedRange(s1, e1, sequence.length, circular),
-            strand,
-            color: defaultFeatureColor(type),
-          });
+      const rangeBlocks = extractXmlElementBlocks(ab, "sbol:Range");
+      const locSources = rangeBlocks.length > 0 ? rangeBlocks.map((r) => r.body) : [ab];
+      const segments: FeatureSegment[] = [];
+      let strand: Strand = 1;
+      for (const loc of locSources) {
+        const startStr = xmlTagValue(loc, "sbol:start");
+        const endStr = xmlTagValue(loc, "sbol:end");
+        const orientMatch = /<sbol:orientation[^>]*rdf:resource="([^"]+)"/i.exec(loc);
+        if (orientMatch && /reverseComplement/i.test(orientMatch[1])) {
+          strand = -1;
         }
+        if (startStr && endStr) {
+          const s1 = parseInt(startStr, 10);
+          const e1 = parseInt(endStr, 10);
+          if (!Number.isNaN(s1) && !Number.isNaN(e1)) {
+            segments.push(...normalizeOneBasedRange(s1, e1, sequence.length, circular));
+          }
+        }
+      }
+      if (segments.length > 0) {
+        construct.features.push({
+          id: makeSlugId("sbol-feat", fName, i),
+          name: fName,
+          type,
+          segments,
+          strand,
+          color: defaultFeatureColor(type),
+        });
       }
     }
 
     constructs.push(construct);
   }
 
-  // 3. Emit any standalone <sbol:Sequence> not referenced by a ComponentDefinition
+  // 3. Emit any standalone <sbol:Sequence> not referenced by a ComponentDefinition / Component
   for (const [uri, entry] of seqMap.entries()) {
     if (usedSeqUris.has(uri) || !entry.elements) continue;
     constructs.push(
@@ -809,6 +911,78 @@ export function parseSbol(
         tags: ["sbol"],
       })
     );
+  }
+
+  // 4. Fallback: SBOL 1.x (`<DnaComponent>` / `<DnaSequence>` / `<nucleotides>`)
+  if (constructs.length === 0) {
+    const dnaComponents = extractXmlElementBlocks(xml, "DnaComponent");
+    for (let cIdx = 0; cIdx < dnaComponents.length; cIdx++) {
+      const body = dnaComponents[cIdx].body;
+      const nucs = (xmlTagValue(body, "nucleotides") ?? "")
+        .replace(/\s+/g, "")
+        .toUpperCase();
+      if (!nucs) continue;
+      const name =
+        extractDirectChildTagValue(body, "name") ||
+        extractDirectChildTagValue(body, "displayId") ||
+        xmlTagValue(body, "name") ||
+        xmlTagValue(body, "displayId") ||
+        fileStem(filename) ||
+        `SBOL1_${cIdx + 1}`;
+      const desc =
+        extractDirectChildTagValue(body, "description") ||
+        xmlTagValue(body, "description");
+      const construct = createBaseConstruct({
+        name,
+        description: desc || undefined,
+        sequence: nucs,
+        topology: "linear",
+        moleculeType: detectMoleculeType(nucs),
+        tags: ["sbol", "sbol1"],
+      });
+      const anns = extractXmlElementBlocks(body, "SequenceAnnotation");
+      for (let i = 0; i < anns.length; i++) {
+        const ab = anns[i].body;
+        const sStr = xmlTagValue(ab, "bioStart");
+        const eStr = xmlTagValue(ab, "bioEnd");
+        if (!sStr || !eStr) continue;
+        const s1 = parseInt(sStr, 10);
+        const e1 = parseInt(eStr, 10);
+        if (Number.isNaN(s1) || Number.isNaN(e1)) continue;
+        const subName =
+          xmlTagValue(ab, "name") ??
+          xmlTagValue(ab, "displayId") ??
+          `Part_${i + 1}`;
+        const strandVal = xmlTagValue(ab, "strand")?.trim();
+        const strand: Strand = strandVal === "-" || strandVal === "-1" ? -1 : 1;
+        construct.features.push({
+          id: makeSlugId("sbol1-feat", subName, i),
+          name: subName,
+          type: "misc_feature",
+          segments: normalizeOneBasedRange(s1, e1, nucs.length, false),
+          strand,
+          color: defaultFeatureColor("misc_feature"),
+        });
+      }
+      constructs.push(construct);
+    }
+    if (constructs.length === 0) {
+      for (const ds of extractXmlElementBlocks(xml, "DnaSequence")) {
+        const nucs = (xmlTagValue(ds.body, "nucleotides") ?? "")
+          .replace(/\s+/g, "")
+          .toUpperCase();
+        if (!nucs) continue;
+        constructs.push(
+          createBaseConstruct({
+            name: fileStem(filename) || "SBOL1 Sequence",
+            sequence: nucs,
+            topology: "linear",
+            moleculeType: detectMoleculeType(nucs),
+            tags: ["sbol", "sbol1"],
+          })
+        );
+      }
+    }
   }
 
   if (constructs.length === 0) {

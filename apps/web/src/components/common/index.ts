@@ -12,13 +12,32 @@ export { ShortcutsModal, type ShortcutsModalProps } from "./ShortcutsModal";
 export { VerificationStatusIcon, type VerificationStatusIconProps } from "./StatusIcons";
 export { useModalFocusTrap, type UseModalFocusTrapOptions } from "./useModalFocusTrap";
 export {
+  OsiMobileHostBar,
+  type OsiMobileHostBarProps,
+} from "./OsiMobileHostBar";
+export {
   detectPlatform,
   formatShortcut,
+  getOsiHost,
   getTauriInvoke,
   getTauriListen,
+  initOsiMobileDocument,
+  invokeOsiPlatform,
+  isIosPlatform,
   isMacPlatform,
+  isOsiMobileHost,
   isTauriEnvironment,
+  listenOsiEvent,
+  osiPlatform,
+  type OsiCreateHandoffInput,
+  type OsiHandoffPayload,
+  type OsiHapticStyle,
+  type OsiHostContext,
+  type OsiPickedFile,
+  type OsiSaveOrShareOptions,
+  type OsiSystemInfo,
   type PlatformKey,
+  type SafeAreaInsets,
   type TauriInvokeFn,
   type TauriListenFn,
 } from "./platform";

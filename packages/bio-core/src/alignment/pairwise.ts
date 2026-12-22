@@ -774,7 +774,7 @@ export function extractAlignmentVariants(
         type: "deletion",
         impact: "non_coding",
       });
-    } else if (rCh === qCh) {
+    } else if (rCh === qCh && rCh !== "N") {
       matchChars[k] = "|";
       matches++;
       rPos++;
@@ -848,42 +848,31 @@ function alignSingleStrand(
   // Full unbanded DP for small problems or explicit global alignment of similar lengths
   const isSmall = refSearch.length * qLen <= 160_000;
   if (mode === "global") {
-    const targetRef = refIndex.ref;
-    const lenDiff = Math.abs(targetRef.length - qLen);
-    const minRequiredBand = Math.ceil(lenDiff / 2) + 8;
-    const defaultBand =
-      options.bandWidth !== undefined
-        ? Math.max(options.bandWidth, minRequiredBand)
-        : Math.max(
-            48,
-            minRequiredBand,
-            lenDiff + Math.min(256, Math.ceil(Math.max(targetRef.length, qLen) * 0.05)),
-          );
+    const alignGlobalAtRotation = (rot: number): AlignmentResult => {
+      const targetRef =
+        rot === 0 ? refIndex.ref : refIndex.ref.slice(rot) + refIndex.ref.slice(0, rot);
+      const lenDiff = Math.abs(targetRef.length - qLen);
+      const minRequiredBand = Math.ceil(lenDiff / 2) + 8;
+      const defaultBand =
+        options.bandWidth !== undefined
+          ? Math.max(options.bandWidth, minRequiredBand)
+          : Math.max(
+              48,
+              minRequiredBand,
+              lenDiff + Math.min(256, Math.ceil(Math.max(targetRef.length, qLen) * 0.05)),
+            );
 
-    // Try ungapped fast path first when lengths are identical
-    let raw =
-      targetRef.length === qLen
-        ? tryUngappedFastPath(targetRef, 0, query, matchScore, mismatchScore, "global")
-        : null;
+      // Try ungapped fast path first when lengths are identical
+      let raw =
+        targetRef.length === qLen
+          ? tryUngappedFastPath(targetRef, 0, query, matchScore, mismatchScore, "global")
+          : null;
 
-    if (!raw) {
-      const maxLen = Math.max(targetRef.length, qLen);
-      let band = isSmall ? maxLen : Math.min(maxLen, defaultBand);
-      band = Math.max(band, minRequiredBand);
-      const diagCenter = Math.floor((targetRef.length - qLen) / 2);
-      raw = runBandedGotoh(
-        targetRef,
-        query,
-        diagCenter,
-        band,
-        matchScore,
-        mismatchScore,
-        gapOpen,
-        gapExtend,
-        "global",
-      );
-      if (raw.hitBandBoundary && band < maxLen) {
-        band = Math.min(maxLen, Math.max(band * 4, lenDiff + 128));
+      if (!raw) {
+        const maxLen = Math.max(targetRef.length, qLen);
+        let band = targetRef.length * qLen <= 160_000 ? maxLen : Math.min(maxLen, defaultBand);
+        band = Math.max(band, minRequiredBand);
+        const diagCenter = Math.floor((targetRef.length - qLen) / 2);
         raw = runBandedGotoh(
           targetRef,
           query,
@@ -895,10 +884,56 @@ function alignSingleStrand(
           gapExtend,
           "global",
         );
+        if (raw.hitBandBoundary && band < maxLen) {
+          band = Math.min(maxLen, Math.max(band * 4, lenDiff + 128));
+          raw = runBandedGotoh(
+            targetRef,
+            query,
+            diagCenter,
+            band,
+            matchScore,
+            mismatchScore,
+            gapOpen,
+            gapExtend,
+            "global",
+          );
+        }
       }
+
+      return buildAlignmentResult(raw, rot, refLen, circularReference, strand, readName);
+    };
+
+    if (!circularReference || refLen === 0) {
+      return alignGlobalAtRotation(0);
     }
 
-    return buildAlignmentResult(raw, 0, refLen, false, strand, readName);
+    // For circular global alignment, discover candidate rotation offsets via k-mer seed clusters
+    let clusters = findSeedClusters(refIndex, query, 3);
+    if (clusters.length === 0 && qLen >= 7 && refLen >= 7) {
+      const fallbackIdx = createReferenceKmerIndex(refIndex.ref, true, 7);
+      clusters = findSeedClusters(fallbackIdx, query, 3);
+    }
+    const candidateRots: number[] = [];
+    const seenRots = new Set<number>();
+    for (const c of clusters.slice(0, 3)) {
+      const r = mod(c.diagonal, refLen);
+      if (!seenRots.has(r)) {
+        seenRots.add(r);
+        candidateRots.push(r);
+      }
+    }
+    if (!seenRots.has(0)) {
+      candidateRots.push(0);
+    }
+
+    let bestGlobal: AlignmentResult | null = null;
+    for (const rot of candidateRots) {
+      const cand = alignGlobalAtRotation(rot);
+      if (!bestGlobal || cand.score > bestGlobal.score) {
+        bestGlobal = cand;
+      }
+    }
+    return bestGlobal!;
   }
 
   if (isSmall) {
@@ -1000,7 +1035,7 @@ function alignSingleStrand(
       );
       cand = buildAlignmentResult(raw, winStart, refLen, circularReference, strand, readName);
 
-      const maxAllowedBand = Math.min(1024, Math.max(refLen, qLen));
+      const maxAllowedBand = Math.min(4096, Math.max(refLen, qLen));
       const lenDiff = Math.abs(refLen - qLen);
       const minClusterHits = Math.max(6, clusters[0].hits * 0.08);
       const hasFlankingClusters =
@@ -1019,8 +1054,9 @@ function alignSingleStrand(
         }
       }
       const lenDiffHint =
-        lenDiff <= Math.min(1024, Math.max(refLen, qLen) * 0.25) ||
-        (hasFlankingClusters && lenDiff <= maxAllowedBand)
+        (hasFlankingClusters || raw.hitBandBoundary) &&
+        (lenDiff <= Math.min(1024, Math.max(refLen, qLen) * 0.25) ||
+          (hasFlankingClusters && lenDiff <= maxAllowedBand))
           ? Math.min(maxAllowedBand, lenDiff)
           : 0;
       const effectiveBandHint = Math.max(lenDiffHint, clusterGapHint);
@@ -1032,7 +1068,7 @@ function alignSingleStrand(
       const shouldWiden =
         !isWeakSecondaryCluster &&
         (raw.hitBandBoundary ||
-          cand.identityPercent < 90 ||
+          cand.identityPercent < 72 ||
           (effectiveBandHint > baseBand && cand.variants.length > 0 && cand.identityPercent < 99.5));
 
       if (shouldWiden) {
@@ -1261,8 +1297,8 @@ export function alignPairwise(
 
   const rcRead = reverseComplement(cleanRead, false);
 
-  // Quick seed-based orientation pre-screen for large sequences, with low-identity fallback
-  if (mode !== "global" && refSearch.length * cleanRead.length > 160_000) {
+  // Quick seed-based orientation pre-screen for large sequences (all modes incl. global), with low-identity fallback
+  if (refSearch.length * cleanRead.length > 160_000) {
     const fwdSeeds = findSeedClusters(refIndex, cleanRead, 1);
     const revSeeds = findSeedClusters(refIndex, rcRead, 1);
     const fwdHits = fwdSeeds[0]?.hits ?? 0;

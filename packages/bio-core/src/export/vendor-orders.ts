@@ -125,15 +125,18 @@ function tsvCell(v: string | number | undefined): string {
 function checkNames(entries: readonly { name: string }[], issues: string[]): void {
   const seen = new Set<string>();
   entries.forEach((e, i) => {
-    const n = typeof e.name === "string" ? e.name.trim() : "";
+    const raw = typeof e.name === "string" ? e.name : "";
+    const n = raw.trim();
     // eslint-disable-next-line no-control-regex
-    if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(typeof e.name === "string" ? e.name : "")) {
+    if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(raw)) {
       issues.push(`entry ${i + 1}: name contains control characters or line breaks (would corrupt CSV/FASTA rows)`);
-    } else if (/^[=+\-@]/.test(n)) {
-      issues.push(`${n}: names may not start with = + - @ (spreadsheet formula injection)`);
-    } else if (!n) issues.push(`entry ${i + 1}: empty name`);
-    else if (n.startsWith(">")) issues.push(`${n}: names may not start with ">"`);
-    else if (seen.has(n)) issues.push(`duplicate name "${n}"`);
+    } else if (!n) {
+      issues.push(`entry ${i + 1}: empty name`);
+    } else if (isUnsafeItemName(raw)) {
+      issues.push(`${n}: unsafe formula name (starts with = + - @ > even after leading quotes/spaces)`);
+    } else if (seen.has(n)) {
+      issues.push(`duplicate name "${n}"`);
+    }
     seen.add(n);
   });
 }
@@ -296,7 +299,9 @@ export function exportIdtOpoolsCsv(
 ): { csv: string; keyTsv: string } {
   const issues: string[] = [];
   if (!poolName || !poolName.trim()) issues.push("pool name is required");
-  else if (/[\u0000-\u001f\u007f]/.test(poolName) || /^[=+\-@>]/.test(poolName.trim())) issues.push("pool name contains control characters or starts with = + - @ >");
+  else if (isUnsafeItemName(poolName) || poolName.trim().startsWith(">")) {
+    issues.push("pool name contains control characters or starts with = + - @ >");
+  }
   checkNames(entries, issues);
   const rows: { name: string; sequence: string; length: number; notes: string }[] = [];
   for (const e of entries) {
@@ -315,6 +320,10 @@ export function exportIdtOpoolsCsv(
       continue;
     }
     const length = seq.length;
+    if (length === 0) {
+      issues.push(`${e.name}: oPool sequence cannot be empty`);
+      continue;
+    }
     if (length > OPOOL_MAX_NT) {
       issues.push(`${e.name}: ${length} nt exceeds the oPool limit of ${OPOOL_MAX_NT} nt`);
       continue;

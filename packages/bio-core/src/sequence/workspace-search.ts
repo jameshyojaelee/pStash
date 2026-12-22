@@ -40,12 +40,55 @@ export interface WorkspaceSearchOptions {
 }
 
 /**
+ * Common >= 8-letter English words composed solely of IUPAC nucleotide letters (`ACGTRYSWKMBDHVNU`)
+ * that should not trigger degenerate DNA motif search unless explicitly marked with 5'/3' ends.
+ */
+const IUPAC_ENGLISH_WORDS = new Set([
+  "ABSTRACT",
+  "ABSTRACTS",
+  "ARCHWAYS",
+  "BACKYARD",
+  "BACKYARDS",
+  "BARNYARD",
+  "BARNYARDS",
+  "CARAVANS",
+  "CATAMARAN",
+  "CATARACT",
+  "CATARACTS",
+  "CHARLATAN",
+  "GANGWAYS",
+  "GRAMMARS",
+  "GUARANTY",
+  "HANDYMAN",
+  "HATCHWAY",
+  "MASCARAS",
+  "MUSTANGS",
+  "RAMPARTS",
+  "SABBATHS",
+  "SAVANNAH",
+  "SCABBARD",
+  "SCRATCHY",
+  "STANDARD",
+  "STANDARDS",
+  "STARCHYS",
+  "TRAMWAYS",
+  "TRASHCAN",
+  "VANGUARD",
+  "WARPATHS",
+  "WARRANTY",
+  "WATCHMAN",
+  "YARDARMS",
+]);
+
+/**
  * Determine whether a raw user search query looks like a nucleic acid motif (>= minLen bases)
- * rather than English text (e.g. "terminator" or "promoter" must NOT trigger IUPAC motif search).
+ * rather than English text (e.g. "terminator", "STANDARD", or "CATARACT" must NOT trigger IUPAC motif search).
  */
 function extractDnaMotifQuery(rawQuery: string, minLen: number): string | null {
   const trimmed = rawQuery.trim();
   if (trimmed.length < minLen) return null;
+
+  const hasStrandMarker = /[53]['′`´]/.test(trimmed);
 
   // Strip 5'- / -3' markers, whitespace, digits, and common separators
   const stripped = trimmed
@@ -60,8 +103,6 @@ function extractDnaMotifQuery(rawQuery: string, minLen: number): string | null {
     return null;
   }
 
-  // Guard against short degenerate English words composed solely of IUPAC letters (e.g. "STANDARD")
-  // by requiring at least 75% canonical A/C/G/T/U characters.
   const upper = stripped.toUpperCase();
   let canonicalCount = 0;
   for (let i = 0; i < upper.length; i++) {
@@ -70,8 +111,22 @@ function extractDnaMotifQuery(rawQuery: string, minLen: number): string | null {
       canonicalCount++;
     }
   }
-  if (canonicalCount / upper.length < 0.75) {
-    return null;
+
+  const isPureCanonical = canonicalCount === upper.length;
+  if (!isPureCanonical && !hasStrandMarker) {
+    // Reject known English words spellable in IUPAC letters (e.g. "CATARACT", "STANDARD")
+    if (IUPAC_ENGLISH_WORDS.has(upper)) {
+      return null;
+    }
+    // Degenerate IUPAC queries entered as lowercase/TitleCase prose (e.g. "Cataract", "standard")
+    // are treated as text searches; genuine degenerate motifs (e.g. "GGNRRYYW", "CCANNNNNNTGG")
+    // use uppercase IUPAC notation and contain >= 25% (and >= 2) canonical A/C/G/T/U bases.
+    if (stripped !== upper) {
+      return null;
+    }
+    if (canonicalCount < 2 || canonicalCount / upper.length < 0.25) {
+      return null;
+    }
   }
 
   const cleaned = cleanPastedDna(trimmed, true).sequence;

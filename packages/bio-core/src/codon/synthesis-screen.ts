@@ -95,6 +95,32 @@ export function screenForSynthesis(
   }
 
   const globalGc = gcContent(seq);
+  const effectiveMinRepeat = Math.max(8, Math.floor(minRepeat));
+
+  // 0. Ambiguous / degenerate bases (N, R, Y, etc.) are not directly synthesizable by Twist/IDT
+  let ambiguousCount = 0;
+  let firstAmbig = -1;
+  for (let i = 0; i < len; i++) {
+    const ch = seq[i];
+    if (ch !== "A" && ch !== "C" && ch !== "G" && ch !== "T") {
+      ambiguousCount++;
+      if (firstAmbig === -1) firstAmbig = i;
+    }
+  }
+  if (ambiguousCount > 0) {
+    const ambigPct = (ambiguousCount / len) * 100;
+    issues.push({
+      id: "syn-ambiguous-bases",
+      kind: "global_gc",
+      severity: "error",
+      start: firstAmbig,
+      end: len,
+      title: `Contains ${ambiguousCount} ambiguous/degenerate base(s) (${ambigPct.toFixed(1)}%)`,
+      details: "Commercial dsDNA gene synthesis (Twist/IDT/GenScript) requires resolved A/C/G/T bases.",
+      penalty: ambigPct >= 50 ? 100 : Math.min(80, 25 + Math.ceil(ambigPct)),
+    });
+  }
+
   if (globalGc < 30 || globalGc > 65) {
     issues.push({
       id: "syn-global-gc",
@@ -130,12 +156,25 @@ export function screenForSynthesis(
     runStart = i;
   }
 
-  // 2. Sliding 50 bp GC windows (< 24% or > 72%)
+  // 2. Sliding 50 bp GC windows (< 24% or > 72%) scanned at 1-bp resolution in O(N)
   if (len >= 50) {
+    let gcSum = 0;
+    let acgtSum = 0;
+    const isGcAt = (idx: number) => (seq[idx] === "G" || seq[idx] === "C" ? 1 : 0);
+    const isAcgtAt = (idx: number) =>
+      seq[idx] === "A" || seq[idx] === "C" || seq[idx] === "G" || seq[idx] === "T" ? 1 : 0;
+    for (let k = 0; k < 50; k++) {
+      gcSum += isGcAt(k);
+      acgtSum += isAcgtAt(k);
+    }
     let lastFlagEnd = -1;
-    for (let i = 0; i <= len - 50; i += 25) {
-      if (i < lastFlagEnd) continue;
-      const wGc = gcContent(seq.slice(i, i + 50));
+    for (let i = 0; i <= len - 50; i++) {
+      if (i > 0) {
+        gcSum += isGcAt(i + 49) - isGcAt(i - 1);
+        acgtSum += isAcgtAt(i + 49) - isAcgtAt(i - 1);
+      }
+      if (i < lastFlagEnd || acgtSum === 0) continue;
+      const wGc = (gcSum * 100) / acgtSum;
       if (wGc > 72 || wGc < 24) {
         const isHigh = wGc > 72;
         issues.push({
@@ -153,48 +192,48 @@ export function screenForSynthesis(
     }
   }
 
-  // 3. Direct & Inverted Repeats (>= minRepeat bp), scanning every single-base offset (i += 1)
-  if (len >= minRepeat * 2) {
+  // 3. Direct & Inverted Repeats (>= effectiveMinRepeat bp), scanning every single-base offset (i += 1)
+  if (len >= effectiveMinRepeat * 2) {
     const seen = new Map<string, number>();
     let repeatFlags = 0;
     let lastFlagEnd = -1;
-    for (let i = 0; i <= len - minRepeat && repeatFlags < 8; i += 1) {
-      const kmer = seq.slice(i, i + minRepeat);
+    for (let i = 0; i <= len - effectiveMinRepeat && repeatFlags < 8; i += 1) {
+      const kmer = seq.slice(i, i + effectiveMinRepeat);
       if (kmer.includes("N")) continue;
       const prev = seen.get(kmer);
-      if (prev !== undefined && i - prev >= minRepeat) {
+      if (prev !== undefined && i - prev >= effectiveMinRepeat) {
         if (i >= lastFlagEnd) {
           issues.push({
             id: `syn-drep-${prev}-${i}`,
             kind: "direct_repeat",
             severity: "error",
             start: i,
-            end: i + minRepeat,
-            title: `${minRepeat} bp direct repeat (bp ${prev + 1} & ${i + 1})`,
+            end: i + effectiveMinRepeat,
+            title: `${effectiveMinRepeat} bp direct repeat (bp ${prev + 1} & ${i + 1})`,
             details: "Long direct repeats cause homologous recombination and synthesis assembly mispriming.",
             penalty: 18,
           });
           repeatFlags++;
-          lastFlagEnd = i + minRepeat;
+          lastFlagEnd = i + effectiveMinRepeat;
         }
         continue;
       }
       const rc = reverseComplement(kmer);
       const prevRc = seen.get(rc);
-      if (prevRc !== undefined && i - prevRc >= minRepeat) {
+      if (prevRc !== undefined && i - prevRc >= effectiveMinRepeat) {
         if (i >= lastFlagEnd) {
           issues.push({
             id: `syn-irep-${prevRc}-${i}`,
             kind: "inverted_repeat",
             severity: "error",
             start: i,
-            end: i + minRepeat,
-            title: `${minRepeat} bp inverted repeat / stem-loop (bp ${prevRc + 1} & ${i + 1})`,
+            end: i + effectiveMinRepeat,
+            title: `${effectiveMinRepeat} bp inverted repeat / stem-loop (bp ${prevRc + 1} & ${i + 1})`,
             details: "Inverted repeats form stable hairpins that block oligo synthesis and PCR.",
             penalty: 20,
           });
           repeatFlags++;
-          lastFlagEnd = i + minRepeat;
+          lastFlagEnd = i + effectiveMinRepeat;
         }
       }
       if (prev === undefined) seen.set(kmer, i);
@@ -324,28 +363,25 @@ export function makeSynthesizable(
   const beforeReport = screenForSynthesis(codingDna, { forbiddenEnzymes: forbidden });
   const translationTable = targetFeat.translationTable ?? 1;
 
-  // Try deterministic seeds and keep the highest manufacturability score with 100% protein identity
-  let bestOpt = optimizeCodons(codingDna, {
+  // Pass the full Construct to optimizeCodons so CDS-flank boundary restriction sites
+  // (e.g. BsaI/BsmBI straddling a CDS junction) are eliminated alongside internal issues.
+  const optBaseOpts = {
     organism,
     avoidEnzymes: forbidden,
     minGcPercent: 38,
     maxGcPercent: 62,
     maxHomopolymer: 4,
     translationTable,
-    seed: 101,
-  });
+    featureId: targetFeat.id || undefined,
+    featureName: targetFeat.name,
+    strand: (targetFeat.strand === -1 ? -1 : 1) as 1 | -1,
+  };
+
+  let bestOpt = optimizeCodons(construct, { ...optBaseOpts, seed: 101 });
   let bestReport = screenForSynthesis(bestOpt.optimizedSequence, { forbiddenEnzymes: forbidden });
 
   for (const seed of [202, 303, 404, 505]) {
-    const candidate = optimizeCodons(codingDna, {
-      organism,
-      avoidEnzymes: forbidden,
-      minGcPercent: 38,
-      maxGcPercent: 62,
-      maxHomopolymer: 4,
-      translationTable,
-      seed,
-    });
+    const candidate = optimizeCodons(construct, { ...optBaseOpts, seed });
     const rep = screenForSynthesis(candidate.optimizedSequence, { forbiddenEnzymes: forbidden });
     if (rep.manufacturabilityScore > bestReport.manufacturabilityScore) {
       bestOpt = candidate;
@@ -354,16 +390,18 @@ export function makeSynthesizable(
     if (bestReport.manufacturabilityScore >= 95) break;
   }
 
-  const updatedConstruct = spliceOptimizedCdsIntoConstruct(
-    construct,
-    bestOpt.optimizedSequence,
-    extracted.start,
-    extracted.end,
-    extracted.strand,
-    extracted.segments,
-    organism,
-    bestOpt.codonsChanged,
-  );
+  const updatedConstruct =
+    bestOpt.updatedConstruct ??
+    spliceOptimizedCdsIntoConstruct(
+      construct,
+      bestOpt.optimizedSequence,
+      extracted.start,
+      extracted.end,
+      extracted.strand,
+      extracted.segments,
+      organism,
+      bestOpt.codonsChanged,
+    );
 
   const proposal = createBioProposal({
     title: `Make ${targetFeat.name} Twist/IDT-Synthesizable (${beforeReport.manufacturabilityScore} → ${bestReport.manufacturabilityScore}/100)`,
@@ -374,7 +412,6 @@ export function makeSynthesizable(
     invariants: {
       preserveProteinIdentity: true,
       noNewFrameshiftsOrStops: true,
-      forbiddenEnzymes: forbidden,
     },
   });
 

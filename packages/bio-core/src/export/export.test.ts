@@ -8,10 +8,12 @@ import type { PrimerOrderEntry } from "../types/cloning";
 import {
   assignWellCoordinates,
   exportCircularMapSvg,
+  exportConstructPdf,
   exportGelSvg,
   exportLinearMapSvg,
   exportPrimerOrder,
   generateBenchProtocol,
+  indexToWellCoordinate,
 } from "./index";
 
 describe("Publication SVG Exporters (svg-map.ts)", () => {
@@ -322,5 +324,166 @@ describe("v0.1.6 Hardening Regressions (M4.6, M4.7)", () => {
     const leftArc = svg.match(/<path d="M [^"]+ A ([\d.]+) [\d.]+[^"]+"[^>]*><title>LeftRegion/);
     const rightArc = svg.match(/<path d="M [^"]+ A ([\d.]+) [\d.]+[^"]+"[^>]*><title>RightRegion/);
     expect(leftArc?.[1]).toBe(rightArc?.[1]);
+  });
+
+  it("Batch 2: sanitizes SVG XSS payloads in fontSans, fontMono, and feature.color", () => {
+    const hostile = {
+      ...PUC19_CONSTRUCT,
+      features: [
+        {
+          id: "f-xss",
+          name: "HostileFeature",
+          type: "CDS" as const,
+          segments: [{ start: 100, end: 400 }],
+          strand: 1 as const,
+          color: 'red" onload="alert(1)',
+        },
+      ],
+    };
+    const circ = exportCircularMapSvg(hostile, {
+      fontSans: 'Arial}</style><script>alert(1)</script>',
+      fontMono: 'Mono}</style><img src=x onerror=alert(1)>',
+    });
+    const lin = exportLinearMapSvg(hostile, {
+      fontSans: 'Arial}</style><script>alert(1)</script>',
+      fontMono: 'Mono}</style><script>alert(2)</script>',
+    });
+    const gel = exportGelSvg(
+      simulateAgaroseGel([{ label: "pUC19", kind: "pcr", bandSizesBp: [2686] }]),
+      { fontSans: 'Arial}</style><script>alert(3)</script>' },
+    );
+
+    for (const svg of [circ, lin, gel]) {
+      expect(svg).not.toContain("<script>");
+      expect(svg).not.toContain("onload=");
+      expect(svg).not.toContain("onerror=");
+    }
+    expect(circ).toContain('fill="#6366F1"');
+    expect(lin).toContain('fill="#6366F1"');
+  });
+
+  it("Batch 2: renders linear SVG origin-wrapping features across both ends and clamps dense circular SVG", () => {
+    const wrappingConstruct = {
+      ...PUC19_CONSTRUCT,
+      features: [
+        {
+          id: "f-wrap",
+          name: "WrapGene",
+          type: "CDS" as const,
+          segments: [{ start: 2400, end: 250 }],
+          strand: 1 as const,
+          color: "#10B981",
+        },
+      ],
+    };
+    const linSvg = exportLinearMapSvg(wrappingConstruct, { showEnzymes: false });
+    const wrapPolys = linSvg.match(/<polygon[^>]*><title>WrapGene \(2401\.\.250 \(wraps origin\)\)<\/title><\/polygon>/g) ?? [];
+    expect(wrapPolys).toHaveLength(2);
+    expect(linSvg).not.toContain("2401..2401");
+
+    // Dense construct with 120 overlapping features stays bounded in viewBox & caps label pile-up
+    const denseConstruct = {
+      ...PUC19_CONSTRUCT,
+      features: Array.from({ length: 120 }, (_, i) => ({
+        id: `df-${i}`,
+        name: `Feat_${i}`,
+        type: "CDS" as const,
+        segments: [{ start: (i * 19) % 2400, end: ((i * 19) % 2400) + 220 }],
+        strand: (i % 2 === 0 ? 1 : -1) as 1 | -1,
+        color: "#6366F1",
+      })),
+    };
+    const circSvg = exportCircularMapSvg(denseConstruct, { width: 840, height: 720, showEnzymes: false });
+    const labelYs = [...circSvg.matchAll(/<g class="labels">[\s\S]*?<\/g>/g)][0][0]
+      .match(/\by="([\d.]+)"/g)!
+      .map((m) => Number(m.slice(3, -1)));
+    expect(labelYs.length).toBeLessThanOrEqual(80);
+    expect(Math.min(...labelYs)).toBeGreaterThanOrEqual(20);
+    expect(Math.max(...labelYs)).toBeLessThanOrEqual(710);
+  });
+
+  it("Batch 2: hardens primer CSV formulas, well indices, and pre-assigned well collisions", () => {
+    const csv = exportPrimerOrder(
+      [
+        { name: ' "=1+1"', sequence: "ATGCATGCATGCATGCATGC", length: 20, scale: "25nm", purification: "STD" },
+        { name: " =SUM(A1)", sequence: "GCTAGCTAGCTAGCTAGCTA", length: 20, scale: "25nm", purification: "STD" },
+      ],
+      "idt_bulk_csv",
+    );
+    expect(csv).not.toMatch(/^\s*"?=/m);
+    expect(csv).toContain(`' ""=1+1""`);
+    expect(csv).toContain(`' =SUM(A1)`);
+
+    expect(indexToWellCoordinate(Number.NaN)).toEqual({ plateNumber: 1, wellPosition: "A1" });
+    expect(indexToWellCoordinate(-5)).toEqual({ plateNumber: 1, wellPosition: "A1" });
+
+    const assigned = assignWellCoordinates([
+      { name: "p1", sequence: "ATGCATGCATGCATGCATGC", length: 20, scale: "25nm", purification: "STD" },
+      { name: "p2", sequence: "GCTAGCTAGCTAGCTAGCTA", length: 20, scale: "25nm", purification: "STD", plateNumber: 1, wellPosition: "A1" },
+      { name: "p3", sequence: "TTAAAGGCCCTTTAAAGGCC", length: 20, scale: "25nm", purification: "STD" },
+    ]);
+    const keys = assigned.map((e) => `${e.plateNumber}:${e.wellPosition}`);
+    expect(new Set(keys).size).toBe(3);
+    expect(assigned[1].wellPosition).toBe("A1");
+  });
+
+  it("Batch 2: preserves protocol rows with '---' / '|' and guards NaN temperatures", () => {
+    const input = {
+      kind: "pcr" as const,
+      title: "PCR | Test --- Run",
+      productName: "pUC19 --- v1 | ref",
+      annealingTempC: Number.NaN,
+      ampliconLengthBp: Number.NaN,
+      primers: [
+        { name: "Fwd---A|B", sequence: "ATGCATGCATGCATGCATGC", tm: Number.NaN },
+      ],
+    };
+    const md = generateBenchProtocol(input, { format: "markdown" });
+    const html = generateBenchProtocol(input, { format: "html" });
+    expect(html).toContain("Fwd---A|B");
+    expect(html).toContain("PCR | Test --- Run");
+    expect(html).not.toContain("NaN°C");
+    expect(md).not.toContain("NaN°C");
+  });
+
+  it("Batch 2: transliterates bio Unicode in PDF and emits truncation notice on large constructs", () => {
+    const bigConstruct = {
+      ...PUC19_CONSTRUCT,
+      name: "pβ-Galα (10µL 37°C 100Ω)",
+      features: Array.from({ length: 60 }, (_, i) => ({
+        id: `pf-${i}`,
+        name: `β-CDS_${i}`,
+        type: "CDS" as const,
+        segments: [{ start: i * 40, end: i * 40 + 35 }],
+        strand: 1 as const,
+        color: "#2563EB",
+      })),
+    };
+    const pdfBytes = exportConstructPdf(bigConstruct);
+    const pdfText = new TextDecoder("latin1").decode(pdfBytes);
+    expect(pdfText).toContain("pbeta-Galalpha");
+    expect(pdfText).toContain("10uL");
+    expect(pdfText).toContain("37 degC");
+    expect(pdfText).toContain("100Ohm");
+    expect(pdfText).toContain("26 more features omitted");
+  });
+
+  it("Batch 2 P2: emits synthesis length warnings for >200 bp and >300 bp oligos in exportPrimerOrder", () => {
+    const warnings: string[] = [];
+    const seen: string[] = [];
+    const csv = exportPrimerOrder(
+      [
+        { name: "short_p", sequence: "ATGC".repeat(6), length: 24, scale: "25nm", purification: "STD" },
+        { name: "long_250", sequence: "ATGC".repeat(63), length: 252, scale: "100nm", purification: "PAGE" },
+        { name: "huge_320", sequence: "ATGC".repeat(80), length: 320, scale: "100nm", purification: "PAGE" },
+      ],
+      "idt_bulk_csv",
+      { warnings, onWarning: (w) => seen.push(w) },
+    );
+    expect(csv).toContain("huge_320");
+    expect(warnings).toHaveLength(2);
+    expect(seen).toEqual(warnings);
+    expect(warnings[0]).toMatch(/long_250.*252 bp.*200 bp/);
+    expect(warnings[1]).toMatch(/huge_320.*320 bp.*300 bp/);
   });
 });

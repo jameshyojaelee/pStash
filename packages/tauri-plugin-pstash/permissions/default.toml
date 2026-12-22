@@ -1,0 +1,16 @@
+[default]
+description = "Default permissions for the pStash mobile studio plugin"
+permissions = [
+  "allow-api-proxy-request",
+  "allow-vault-set-root",
+  "allow-vault-list",
+  "allow-vault-read-dir",
+  "allow-vault-read-file",
+  "allow-vault-write-file",
+  "allow-vault-delete-file",
+  "allow-crispr-list-genomes",
+  "allow-crispr-search-offtargets",
+  "allow-crispr-build-genome-index",
+  "allow-get-pending-open-files",
+  "allow-get-platform-info",
+]

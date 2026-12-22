@@ -436,4 +436,54 @@ describe("@pstash/genome-api HTTP microservice", () => {
       }
     }
   });
+
+  it("Batch 1: validates casEnzyme enum (rejects toString/constructor/unknown with 400) and returns 400 for non-20bp spacer against binary index", async () => {
+    const genomesDir = makeTempDir("pstash-genomes-b1-");
+    // Build minimal synthetic .pvgenome header (v1, SpCas9, spacerLen=20)
+    const hdr = Buffer.alloc(48);
+    hdr.write("PVGENOM1", 0, "ascii");
+    hdr.writeUInt32LE(1, 8);
+    hdr.writeUInt8(0, 12); // SpCas9
+    hdr.writeUInt8(20, 13); // spacerLen=20
+    hdr.writeUInt32LE(1, 16);
+    hdr.writeBigUInt64LE(1n, 24);
+    const gid = Buffer.from("mock_bin", "utf8");
+    hdr.writeUInt32LE(gid.length, 32);
+    gid.copy(hdr, 36);
+    fs.writeFileSync(path.join(genomesDir, "mock_bin.pvgenome"), hdr);
+
+    const srv = await createGenomeApiServer({
+      port: 0,
+      genomesDir,
+      binaryPath: "/usr/bin/true",
+    });
+    activeServers.push(srv);
+
+    for (const badEnzyme of ["toString", "constructor", "UnknownCas99"]) {
+      const res = await fetch(`${srv.url}/v1/offtargets`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          genomeId: "inline",
+          fastaText: fasta,
+          casEnzyme: badEnzyme,
+          guides: [{ id: "g1", spacer }],
+        }),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    // 18-bp spacer against 20-bp binary index returns 400 (not 500)
+    const shortSpacerRes = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        genomeId: "mock_bin",
+        guides: [{ id: "g1", spacer: "ACGTACGTACGTACGTAC" }],
+      }),
+    });
+    expect(shortSpacerRes.status).toBe(400);
+    const shortJson = (await shortSpacerRes.json()) as { error: string };
+    expect(shortJson.error).toMatch(/20-nt/i);
+  });
 });

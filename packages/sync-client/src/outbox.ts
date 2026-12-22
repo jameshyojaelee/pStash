@@ -103,6 +103,7 @@ export class BrowserLocalOutboxStorage implements OutboxStorage {
 
 export class JsonFileOutboxStorage implements OutboxStorage {
   private readonly filePath: string;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -120,13 +121,27 @@ export class JsonFileOutboxStorage implements OutboxStorage {
   }
 
   async save(entries: readonly OutboxEntry[]): Promise<void> {
-    const fs = await import("node:fs/promises");
-    const path = await import("node:path");
-    const dir = path.dirname(this.filePath);
-    await fs.mkdir(dir, { recursive: true });
-    const tmp = `${this.filePath}.${Date.now()}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(entries, null, 2), "utf8");
-    await fs.rename(tmp, this.filePath);
+    const serialized = JSON.stringify(entries, null, 2);
+    const next = this.writeQueue.then(async () => {
+      const fs = await import("node:fs/promises");
+      const path = await import("node:path");
+      const dir = path.dirname(this.filePath);
+      await fs.mkdir(dir, { recursive: true });
+      const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${makeId()}.tmp`;
+      try {
+        await fs.writeFile(tmp, serialized, "utf8");
+        await fs.rename(tmp, this.filePath);
+      } catch (err) {
+        try {
+          await fs.unlink(tmp);
+        } catch {
+          // ignore cleanup failure
+        }
+        throw err;
+      }
+    });
+    this.writeQueue = next.catch(() => {});
+    return next;
   }
 }
 
@@ -144,6 +159,7 @@ export class PersistentOutboxQueue {
   private readonly storage: OutboxStorage;
   private entries: OutboxEntry[] = [];
   private loaded = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(storage: OutboxStorage = new InMemoryOutboxStorage()) {
     this.storage = storage;
@@ -151,8 +167,15 @@ export class PersistentOutboxQueue {
 
   async init(): Promise<void> {
     if (this.loaded) return;
-    this.entries = await this.storage.load();
-    this.loaded = true;
+    if (!this.initPromise) {
+      this.initPromise = this.storage.load().then((loadedEntries) => {
+        this.entries = loadedEntries;
+        this.loaded = true;
+      }).finally(() => {
+        this.initPromise = null;
+      });
+    }
+    await this.initPromise;
   }
 
   async enqueue(

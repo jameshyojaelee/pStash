@@ -234,7 +234,7 @@ export function registerOrderCommand(program: Command): void {
   order
     .command("plan <spec>")
     .description("Plan every oligo, fragment and PCR for a batch of constructs from a manifest (.json) or a construct table (.csv/.tsv)")
-    .requiredOption("--out <dir>", "Base directory; the run is published as a new run-<time>-<id> subdirectory")
+    .requiredOption("-o, --out <dir>", "Base directory; the run is published as a new run-<time>-<id> subdirectory")
     .option("--vault <dir>", "Vault whose constructs and oligos count as already owned and resolve construct names")
     .option("--inventory <sheet>", "Past order sheet or inventory table (CSV/TSV/FASTA); repeatable", collect, [] as string[])
     .option("--plate-threshold <n>", "Switch IDT tube orders to a 96-well plate at this many oligos", "24")
@@ -358,7 +358,7 @@ export function registerOrderCommand(program: Command): void {
     .command("export <items>")
     .description("Write one validated vendor upload sheet from a list of items (.csv/.tsv/.fasta/.json), skipping what you already own")
     .requiredOption("--format <format>", `Vendor format (${EXPORT_FORMATS.join(", ")})`)
-    .option("--out <file>", "Write the upload sheet here (default: print to stdout)")
+    .option("-o, --out <file>", "Write the upload sheet here (default: print to stdout)")
     .option("--inventory <sheet>", "Past order sheet or inventory table; repeatable", collect, [] as string[])
     .option("--vault <dir>", "Also treat this vault's constructs and oligos as already owned")
     .option("--pool-name <name>", "Pool name (idt_opools_csv)")
@@ -444,7 +444,7 @@ export function registerOrderCommand(program: Command): void {
     .command("check-twist <file>")
     .description("Screen sequences against Twist's published synthesis limits (length, GC, homopolymer, repeats). Offline")
     .option("--kind <kind>", "gene_fragment (300-5000 bp) or clonal_gene (300-7000 bp)", "gene_fragment")
-    .option("--out <file>", "Write the limits table (TSV)")
+    .option("-o, --out <file>", "Write the limits table (TSV)")
     .option("--json", "Output strict JSON")
     .action((file: string, opts: { kind: string; out?: string; json?: boolean }) => {
       try {
@@ -485,7 +485,7 @@ export function registerOrderCommand(program: Command): void {
     .command("check-idt <file>")
     .description("Check sequences against IDT's published guidelines (length, GC, homopolymers, mods). Offline, not IDT's live Complexity Score")
     .option("--kind <kind>", `One of ${IDT_KINDS.join(", ")}`, "gblock")
-    .option("--out <file>", "Write the limits table (TSV)")
+    .option("-o, --out <file>", "Write the limits table (TSV)")
     .option("--json", "Output strict JSON")
     .action((file: string, opts: { kind: string; out?: string; json?: boolean }) => {
       try {

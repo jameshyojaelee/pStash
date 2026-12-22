@@ -81,7 +81,7 @@ export const COMMON_FEATURES: CommonFeature[] = [
     id: "lacuv5-promoter",
     name: "lacUV5 promoter",
     type: "promoter",
-    sequence: "TTTACACTTTATGCTTCCGGCTCGTATAATGTGTGGAATTGTGAGCGGATAACAATT",
+    sequence: "TTTACACTTTATGCTTCCGGCTCGTATAATGTGTG",
     color: "#F59E0B",
     aliases: ["PlacUV5"],
     description: "CAP-independent mutated E. coli lac promoter with consensus -10 TATAAT box.",
@@ -599,7 +599,7 @@ export const COMMON_FEATURES: CommonFeature[] = [
       "CCCGTATCGTAGTTATCTACACGACGGGGAGTCAGGCAACTATGGATGAACGAAATAGACAGATCGCTGAGATAGG" +
       "TGCCTCACTGATTAAGCATTGGTAA",
     color: "#10B981",
-    aliases: ["bla","TEM-1","Ampicillin resistance"],
+    aliases: ["bla", "TEM-1", "Ampicillin resistance", "beta-lactamase"],
     description: "Beta-lactamase conferring resistance to ampicillin and carbenicillin (861 bp).",
   },
   {
@@ -1591,7 +1591,7 @@ export const COMMON_FEATURES: CommonFeature[] = [
     name: "SpCas9",
     type: "CDS",
     sequence: 
-      "GACAAGAAGTACAGCATCGGCCTGGACATCGGCACCAACTCTGTGGGCTGGGCCGTGATCACCGACGAGTACAAGG" +
+      "ATGGACAAGAAGTACAGCATCGGCCTGGACATCGGCACCAACTCTGTGGGCTGGGCCGTGATCACCGACGAGTACAAGG" +
       "TGCCCAGCAAGAAATTCAAGGTGCTGGGCAACACCGACCGGCACAGCATCAAGAAGAACCTGATCGGAGCCCTGCT" +
       "GTTCGACAGCGGCGAAACAGCCGAGGCCACCCGGCTGAAGAGAACCGCCAGAAGAAGATACACCAGACGGAAGAAC" +
       "CGGATCTGCTATCTGCAAGAGATCTTCAGCAACGAGATGGCCAAGGTGGACGACAGCTTCTTCCACAGACTGGAAG" +

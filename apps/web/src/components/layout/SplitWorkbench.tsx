@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { saveDataUrlFile } from "../../lib/file-export";
 import {
   ArrowLeftRight,
   BookOpen,
@@ -326,11 +327,18 @@ export const SplitWorkbench: React.FC<SplitWorkbenchProps> = ({
       addToast({ kind: "warning", title: "Switch to Circular Map to snapshot PNG" });
       return;
     }
-    const a = document.createElement("a");
-    a.href = dataUrl;
-    a.download = `${construct.name.replace(/[^a-zA-Z0-9._-]+/g, "_")}.png`;
-    a.click();
-    addToast({ kind: "success", title: `Saved ${construct.name}.png` });
+    const safeName = construct.name.replace(/[^a-zA-Z0-9._-]+/g, "_");
+    void saveDataUrlFile(dataUrl, `${safeName}.png`).then((res) => {
+      if (res.status === "saved") {
+        addToast({
+          kind: "success",
+          title: `Saved ${construct.name}.png`,
+          ...(res.path ? { description: res.path } : {}),
+        });
+      } else if (res.status === "error") {
+        addToast({ kind: "error", title: `Could not save ${construct.name}.png`, description: res.error });
+      }
+    });
   }, [construct, addToast]);
 
   // Listen for TitleBar Export -> Retina PNG event

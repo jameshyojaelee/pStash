@@ -15,7 +15,7 @@ import type {
   GelSimulationResult,
   RestrictionEnzyme,
 } from "../types/enzymes";
-import { simulateDigest } from "./digest";
+import { findRestrictionSites, simulateDigest } from "./digest";
 
 /** Apparent size multipliers for circular plasmid conformations relative to linear DNA. */
 const SUPERCOILED_APPARENT_FACTOR = 0.72;
@@ -97,21 +97,32 @@ export function computeGelMigration(
   voltageV = 100,
   runTimeMin = 45,
 ): number {
-  const clampedGel = Math.max(0.5, Math.min(3.0, agarosePercent));
-  const clampedSize = Math.max(20, apparentSizeBp);
-  const runScale = Math.max(0.2, (voltageV * runTimeMin) / (100 * 45));
+  if (!Number.isFinite(apparentSizeBp) || apparentSizeBp <= 0) return 0;
+  if (
+    !Number.isFinite(voltageV) ||
+    !Number.isFinite(runTimeMin) ||
+    voltageV <= 0 ||
+    runTimeMin <= 0
+  ) {
+    return 0;
+  }
 
-  // Ferguson retardation coefficient K_R(L) increases smoothly and monotonically with log10(L)
-  const logTerm = Math.max(0.05, Math.log10(clampedSize) - 1.15);
-  const kr = 0.06 + 0.36 * Math.pow(logTerm, 1.18);
+  const safeGel = Number.isFinite(agarosePercent) ? agarosePercent : 1.0;
+  const clampedGel = Math.max(0.5, Math.min(3.0, safeGel));
+  const clampedSize = Math.max(1, apparentSizeBp);
+  const runScale = (voltageV * runTimeMin) / (100 * 45);
 
-  // Relative electrophoretic mobility mu = mu0 * 10^(-K_R * C^0.82 * 0.68)
-  const rawMobility = Math.pow(10, -kr * Math.pow(clampedGel, 0.82) * 0.68);
+  // Ferguson retardation coefficient K_R(L) increases smoothly and strictly monotonically for all L >= 1 bp
+  const logTerm = Math.log10(clampedSize + 5);
+  const kr = 0.04 + 0.16 * Math.pow(logTerm, 1.15);
 
-  // Scale by run progress (V * t) and soft-bound into (0.02, 0.98) while preserving strict monotonicity
+  // Relative electrophoretic mobility mu = mu0 * 10^(-K_R * C^0.72 * 0.52)
+  const rawMobility = Math.pow(10, -kr * Math.pow(clampedGel, 0.72) * 0.52);
+
+  // Scale by run progress (V * t) and soft-bound into (0, 1) without flat-clamping large/small fragments
   const scaled = rawMobility * Math.pow(runScale, 0.55);
   const normalized = scaled / (scaled + 0.22);
-  return Number(Math.max(0.02, Math.min(0.98, normalized)).toFixed(4));
+  return Number(Math.max(0.0001, Math.min(0.9999, normalized)).toFixed(6));
 }
 
 function makeBand(
@@ -284,8 +295,28 @@ export function simulateAgaroseGel(
       !fragments[0].leftEnzyme &&
       !fragments[0].rightEnzyme;
 
+    // Check whether an active nicking endonuclease relaxed supercoiled plasmid DNA into open-circular (OC)
+    const isNickedCircular =
+      isUncutCircular &&
+      input.construct !== undefined &&
+      (input.enzymes?.length ?? 0) > 0 &&
+      findRestrictionSites(input.construct, {
+        enzymes: options.enzymes,
+        enzymeNames: input.enzymes,
+        includeBlocked: false,
+        includeNicking: true,
+      }).length > 0;
+
     let bands: GelBand[];
-    if (isUncutCircular) {
+    if (isNickedCircular) {
+      const sizeBp = fragments[0].length;
+      bands = [
+        makeBand(sizeBp, "nicked_circular", 0.9, agarosePercent, voltageV, runTimeMin, {
+          label: `${formatBandSize(sizeBp)} (OC)`,
+          fragmentIndex: 0,
+        }),
+      ];
+    } else if (isUncutCircular) {
       const sizeBp = fragments[0].length;
       bands = [
         makeBand(sizeBp, "supercoiled", 0.8, agarosePercent, voltageV, runTimeMin, {

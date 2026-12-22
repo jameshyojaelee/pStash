@@ -21,6 +21,7 @@ import type {
 } from "../types/construct";
 import type { ThermoParams } from "../types/thermo";
 import { reverseComplement } from "../sequence/iupac";
+import { rotateOrigin } from "../sequence/operations";
 import { translateDna } from "../sequence/translation";
 import { designPcrPrimers } from "../thermodynamics/primer-design";
 import { createHistoryNode, mergeHistories, pickProvenanceColor } from "./history";
@@ -93,6 +94,33 @@ export interface GatewayCloningResult extends CloningResult {
   scarSites: Array<{ name: string; start: number; end: number; sequence: string }>;
 }
 
+const P_ARM_SIGNATURE = "GTTGCAACAAATTGATGAGCAATGCTTTTTTATAATGCCAAC";
+const P2_ARM_SIGNATURE = "GTTGCAACAAATTGATGAGCAATTAATTTTTTATAATGCCAAC";
+const R_ARM_SIGNATURE = "TGAACGAGAAACGTAAAATGATATAAATATCAATATATT";
+
+function seqIdentity(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return 0;
+  let matches = 0;
+  for (let i = 0; i < n; i++) {
+    if (a[i] === b[i]) matches++;
+  }
+  return matches / n;
+}
+
+function classifyArmIdentity(
+  upstream5: string,
+  downstream3: string,
+  isSite2: boolean,
+): { hasPArm: boolean; hasRArm: boolean } {
+  const pSig = isSite2 ? P2_ARM_SIGNATURE : P_ARM_SIGNATURE;
+  const upSlice = upstream5.slice(-pSig.length);
+  const dnSlice = downstream3.slice(0, R_ARM_SIGNATURE.length);
+  const pId = upSlice.length >= 20 ? seqIdentity(upSlice, pSig.slice(-upSlice.length)) : 0;
+  const rId = dnSlice.length >= 20 ? seqIdentity(dnSlice, R_ARM_SIGNATURE.slice(0, dnSlice.length)) : 0;
+  return { hasPArm: pId >= 0.7, hasRArm: rId >= 0.7 };
+}
+
 export function findGatewaySite(
   seq: string,
   fullMotif: string,
@@ -100,56 +128,195 @@ export function findGatewaySite(
   siteName: string,
 ): GatewaySiteMatch | null {
   const upper = seq.toUpperCase();
-  const fullIdx = upper.indexOf(fullMotif);
-  if (fullIdx >= 0) {
+  const fullLen = fullMotif.length;
+  const coreLen = coreMotif.length;
+  const coreOffsetInFull = Math.max(0, fullMotif.indexOf(coreMotif));
+  const rightLenInFull = fullLen - coreOffsetInFull - coreLen;
+
+  const isAttP = siteName.startsWith("attP");
+  const isAttL = siteName.startsWith("attL");
+  const isAttR = siteName.startsWith("attR");
+  const isAttB = siteName.startsWith("attB");
+  const isSite2 = siteName.endsWith("2");
+
+  const validateCandidate = (
+    siteStart: number,
+    siteEnd: number,
+    strand: 1 | -1,
+    corePos: number,
+  ): GatewaySiteMatch | null => {
+    const rawWindow = upper.slice(Math.max(0, siteStart), Math.min(upper.length, siteEnd));
+    const oriented = strand === 1 ? rawWindow : reverseComplement(rawWindow, false);
+
+    // Check flanking P-arm and R-arm signatures around the 15-bp core in site's 5'->3' orientation
+    const upStart = strand === 1 ? Math.max(0, corePos - 45) : corePos + coreLen;
+    const upEnd = strand === 1 ? corePos : Math.min(upper.length, corePos + coreLen + 45);
+    const dnStart = strand === 1 ? corePos + coreLen : Math.max(0, corePos - 45);
+    const dnEnd = strand === 1 ? Math.min(upper.length, corePos + coreLen + 45) : corePos;
+
+    const upstream5 =
+      strand === 1 ? upper.slice(upStart, upEnd) : reverseComplement(upper.slice(upStart, upEnd), false);
+    const downstream3 =
+      strand === 1 ? upper.slice(dnStart, dnEnd) : reverseComplement(upper.slice(dnStart, dnEnd), false);
+    const { hasPArm, hasRArm } = classifyArmIdentity(upstream5, downstream3, isSite2);
+
+    if (isAttP && (!hasPArm || !hasRArm)) return null;
+    if (isAttL && (!hasPArm || hasRArm)) return null;
+    if (isAttR && (!hasRArm || hasPArm)) return null;
+    if (isAttB && (hasPArm || hasRArm)) return null;
+
+    // Verify high overall identity against the full expected site motif (allows real NCBI SNP variants
+    // while cutting at the true full attP/attR/attL/attB boundaries rather than the 15-bp core).
+    const trimmedFull =
+      siteStart < 0
+        ? fullMotif.slice(-siteStart)
+        : siteEnd > upper.length
+          ? fullMotif.slice(0, fullLen - (siteEnd - upper.length))
+          : fullMotif;
+    const minId = isAttB ? 0.8 : 0.72;
+    if (oriented.length < Math.min(fullLen, 20) || seqIdentity(oriented, trimmedFull) < minId) {
+      return null;
+    }
+
     return {
       siteName,
-      start: fullIdx,
-      end: fullIdx + fullMotif.length,
-      strand: 1,
-      coreOffset: Math.max(0, fullMotif.indexOf(coreMotif)),
+      start: Math.max(0, siteStart),
+      end: Math.min(upper.length, siteEnd),
+      strand,
+      coreOffset: strand === 1 ? coreOffsetInFull : rightLenInFull,
     };
+  };
+
+  // 1. Fast exact full-motif checks (+1 and -1), still validating site class (e.g. attR must not be inside attP)
+  let searchFrom = 0;
+  while (searchFrom <= upper.length - fullLen) {
+    const fullIdx = upper.indexOf(fullMotif, searchFrom);
+    if (fullIdx === -1) break;
+    const hit = validateCandidate(fullIdx, fullIdx + fullLen, 1, fullIdx + coreOffsetInFull);
+    if (hit) return hit;
+    searchFrom = fullIdx + 1;
   }
+
   const rcFull = reverseComplement(fullMotif, false);
-  const rcIdx = upper.indexOf(rcFull);
-  if (rcIdx >= 0) {
-    return {
-      siteName,
-      start: rcIdx,
-      end: rcIdx + rcFull.length,
-      strand: -1,
-      coreOffset: Math.max(0, rcFull.indexOf(reverseComplement(coreMotif, false))),
-    };
+  searchFrom = 0;
+  while (searchFrom <= upper.length - fullLen) {
+    const rcIdx = upper.indexOf(rcFull, searchFrom);
+    if (rcIdx === -1) break;
+    const hit = validateCandidate(rcIdx, rcIdx + fullLen, -1, rcIdx + rightLenInFull);
+    if (hit) return hit;
+    searchFrom = rcIdx + 1;
   }
-  const coreIdx = upper.indexOf(coreMotif);
-  if (coreIdx >= 0) {
-    return {
-      siteName,
-      start: coreIdx,
-      end: coreIdx + coreMotif.length,
-      strand: 1,
-      coreOffset: 0,
-    };
+
+  // 2. Core-anchored mismatch-tolerant scan: finds real NCBI Gateway variants (e.g. 1-5 SNPs in attP1/attR2)
+  //    at their TRUE full boundaries while rejecting cross-class vectors (e.g. pDEST in BP, pDONR in LR).
+  searchFrom = 0;
+  while (searchFrom <= upper.length - coreLen) {
+    const cIdx = upper.indexOf(coreMotif, searchFrom);
+    if (cIdx === -1) break;
+    const hit = validateCandidate(cIdx - coreOffsetInFull, cIdx + coreLen + rightLenInFull, 1, cIdx);
+    if (hit) return hit;
+    searchFrom = cIdx + 1;
   }
+
   const rcCore = reverseComplement(coreMotif, false);
-  const rcCoreIdx = upper.indexOf(rcCore);
-  if (rcCoreIdx >= 0) {
-    return {
-      siteName,
-      start: rcCoreIdx,
-      end: rcCoreIdx + rcCore.length,
-      strand: -1,
-      coreOffset: 0,
-    };
+  searchFrom = 0;
+  while (searchFrom <= upper.length - coreLen) {
+    const rcCIdx = upper.indexOf(rcCore, searchFrom);
+    if (rcCIdx === -1) break;
+    const hit = validateCandidate(rcCIdx - rightLenInFull, rcCIdx + coreLen + coreOffsetInFull, -1, rcCIdx);
+    if (hit) return hit;
+    searchFrom = rcCIdx + 1;
   }
+
   return null;
+}
+
+/**
+ * Resolve a pair of Gateway recombination sites on a circular or linear vector, automatically
+ * rotating circular vectors when either site or the excised ccdB cassette wraps across origin 0.
+ */
+function orientGatewayVectorForExcision(
+  vector: Construct,
+  motif1: string,
+  core1: string,
+  name1: string,
+  motif2: string,
+  core2: string,
+  name2: string,
+): { vector: Construct; site1: GatewaySiteMatch; site2: GatewaySiteMatch } | null {
+  let activeVec = vector;
+  let seq = activeVec.sequence.toUpperCase();
+  let s1 = findGatewaySite(seq, motif1, core1, name1);
+  let s2 = findGatewaySite(seq, motif2, core2, name2);
+
+  // If circular and either site wrapped across coordinate 0, rotate by half-length and retry
+  if ((!s1 || !s2) && activeVec.topology === "circular" && seq.length > 0) {
+    const rotated = rotateOrigin(activeVec, Math.floor(seq.length / 2));
+    const rSeq = rotated.sequence.toUpperCase();
+    const rs1 = findGatewaySite(rSeq, motif1, core1, name1);
+    const rs2 = findGatewaySite(rSeq, motif2, core2, name2);
+    if (rs1 && rs2) {
+      activeVec = rotated;
+      seq = rSeq;
+      s1 = rs1;
+      s2 = rs2;
+    }
+  }
+
+  if (!s1 || !s2) return null;
+
+  if (activeVec.topology === "circular" && seq.length > 0) {
+    const first = s1.start <= s2.start ? s1 : s2;
+    const second = s1.start <= s2.start ? s2 : s1;
+    const linearInterior = seq.slice(first.start, second.end);
+    const wrapInterior = seq.slice(second.start) + seq.slice(0, first.end);
+    const ccdBMotif = "ATGCAGTTTAAGGTTTACACCTAT";
+    const ccdBInLinear =
+      linearInterior.includes(ccdBMotif) ||
+      linearInterior.includes(reverseComplement(ccdBMotif, false)) ||
+      activeVec.features.some(
+        (f) =>
+          f.name.toLowerCase().includes("ccdb") &&
+          f.segments.some((sg) => sg.start >= first.start && sg.end <= second.end),
+      );
+    const ccdBInWrap =
+      wrapInterior.includes(ccdBMotif) ||
+      wrapInterior.includes(reverseComplement(ccdBMotif, false)) ||
+      activeVec.features.some(
+        (f) =>
+          f.name.toLowerCase().includes("ccdb") &&
+          f.segments.some((sg) => sg.start >= second.start || sg.end <= first.end),
+      );
+
+    // Check canonical convergent orientation (att1 +1 -> att2 -1 clockwise) if ccdB is ambiguous
+    const orientationWraps =
+      (s1.strand === 1 && s2.strand === -1 && s1.start > s2.start) ||
+      (s1.strand === -1 && s2.strand === 1 && s2.start > s1.start);
+
+    const exciseWrapsOrigin =
+      (ccdBInWrap && !ccdBInLinear) || (!ccdBInLinear && !ccdBInWrap && orientationWraps);
+
+    if (exciseWrapsOrigin && second.start > first.end) {
+      // Rotate origin to the midpoint of the retained backbone [first.end, second.start)
+      const shift = Math.floor((first.end + second.start) / 2);
+      const rotated = rotateOrigin(activeVec, shift);
+      const rSeq = rotated.sequence.toUpperCase();
+      const rs1 = findGatewaySite(rSeq, motif1, core1, name1);
+      const rs2 = findGatewaySite(rSeq, motif2, core2, name2);
+      if (rs1 && rs2) {
+        return { vector: rotated, site1: rs1, site2: rs2 };
+      }
+    }
+  }
+
+  return { vector: activeVec, site1: s1, site2: s2 };
 }
 
 export function designGatewayAttBPrimers(
   insert: Construct,
   start: number,
   end: number,
-  options?: { addKozak?: boolean; thermo?: ThermoParams },
+  options?: { addKozak?: boolean; maintainFrame?: boolean; thermo?: ThermoParams },
 ): {
   forward: PrimerOrderEntry;
   reverse: PrimerOrderEntry;
@@ -162,8 +329,10 @@ export function designGatewayAttBPrimers(
     thermo: options?.thermo,
   });
   const bestPair = pcrPairs[0];
+  // Canonical attB1 is 25 bp (25 % 3 === 1); 2-bp non-stop pad "TC" (T+TC = Phe) keeps N-term fusions in-frame (27 bp)
+  const framePad = options?.maintainFrame ? "TC" : "";
   const kozak = options?.addKozak ? "GCCACC" : "";
-  const attB1Tail = `GGGG${GATEWAY_ATT_SITES.attB1}${kozak}`;
+  const attB1Tail = `GGGG${GATEWAY_ATT_SITES.attB1}${framePad}${kozak}`;
   const attB2Tail = `GGGG${GATEWAY_ATT_SITES.attB2}`;
 
   const fwdAnneal = bestPair?.forward.sequence ?? seq.slice(0, Math.min(20, seq.length));
@@ -193,23 +362,33 @@ export function designGatewayAttBPrimers(
 }
 
 export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResult {
-  const { insert, donorVector } = options;
+  const { insert } = options;
   const warnings: string[] = [];
   const primerOrders: PrimerOrderEntry[] = [];
 
   const insSeq = insert.sequence.toUpperCase();
-  const donorSeq = donorVector.sequence.toUpperCase();
 
   const start = options.insertStart ?? 0;
   const end = options.insertEnd ?? insSeq.length;
 
-  const attP1 = findGatewaySite(donorSeq, GATEWAY_ATT_SITES.attP1, GATEWAY_ATT_SITES.core1, "attP1");
-  const attP2 = findGatewaySite(donorSeq, GATEWAY_ATT_SITES.attP2, GATEWAY_ATT_SITES.core2, "attP2");
-  if (!attP1 || !attP2) {
+  const orientedDonor = orientGatewayVectorForExcision(
+    options.donorVector,
+    GATEWAY_ATT_SITES.attP1,
+    GATEWAY_ATT_SITES.core1,
+    "attP1",
+    GATEWAY_ATT_SITES.attP2,
+    GATEWAY_ATT_SITES.core2,
+    "attP2",
+  );
+  if (!orientedDonor) {
     throw new Error(
-      `Donor vector "${donorVector.name}" must contain canonical attP1 and attP2 recombination sites.`,
+      `Donor vector "${options.donorVector.name}" must contain canonical attP1 and attP2 recombination sites.`,
     );
   }
+  const donorVector = orientedDonor.vector;
+  const attP1 = orientedDonor.site1;
+  const attP2 = orientedDonor.site2;
+  const donorSeq = donorVector.sequence.toUpperCase();
 
   const existingB1 = findGatewaySite(insSeq, GATEWAY_ATT_SITES.attB1, GATEWAY_ATT_SITES.core1, "attB1");
   const existingB2 = findGatewaySite(insSeq, GATEWAY_ATT_SITES.attB2, GATEWAY_ATT_SITES.core2, "attB2");
@@ -217,7 +396,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
   let payloadSeq: string;
   let payloadStart = start;
   let payloadEnd = end;
-  let kozakPrepended = false;
+  let prefixOffset = 0;
   if (existingB1 && existingB2 && existingB1.end < existingB2.start) {
     payloadStart = existingB1.end;
     payloadEnd = existingB2.start;
@@ -225,11 +404,14 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
   } else {
     const designed = designGatewayAttBPrimers(insert, start, end, {
       addKozak: options.addKozak,
+      maintainFrame: options.maintainFrame,
       thermo: options.thermo,
     });
     primerOrders.push(designed.forward, designed.reverse);
-    kozakPrepended = Boolean(options.addKozak);
-    payloadSeq = (kozakPrepended ? "GCCACC" : "") + insSeq.slice(start, end);
+    const framePad = options.maintainFrame ? "TC" : "";
+    const kozak = options.addKozak ? "GCCACC" : "";
+    prefixOffset = framePad.length + kozak.length;
+    payloadSeq = framePad + kozak + insSeq.slice(start, end);
   }
 
   const leftCut = Math.min(attP1.start, attP2.start);
@@ -276,7 +458,7 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
       payloadEnd - payloadStart,
       false,
       false,
-      payloadOffset + (kozakPrepended ? 6 : 0),
+      payloadOffset + prefixOffset,
       "ins",
     ),
     {
@@ -420,21 +602,31 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
 }
 
 export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResult {
-  const { entryClones, destinationVector } = options;
+  const { entryClones } = options;
   if (entryClones.length === 0 || entryClones.length > 4) {
     throw new Error("Gateway LR requires between 1 and 4 entry clones.");
   }
   const warnings: string[] = [];
-  const destSeq = destinationVector.sequence.toUpperCase();
   const isMultiSite = entryClones.length > 1;
 
-  const attR1 = findGatewaySite(destSeq, GATEWAY_ATT_SITES.attR1, GATEWAY_ATT_SITES.core1, "attR1");
-  const attR2 = findGatewaySite(destSeq, GATEWAY_ATT_SITES.attR2, GATEWAY_ATT_SITES.core2, "attR2");
-  if (!attR1 || !attR2) {
+  const orientedDest = orientGatewayVectorForExcision(
+    options.destinationVector,
+    GATEWAY_ATT_SITES.attR1,
+    GATEWAY_ATT_SITES.core1,
+    "attR1",
+    GATEWAY_ATT_SITES.attR2,
+    GATEWAY_ATT_SITES.core2,
+    "attR2",
+  );
+  if (!orientedDest) {
     throw new Error(
-      `Destination vector "${destinationVector.name}" must contain canonical attR1 and attR2 recombination sites.`,
+      `Destination vector "${options.destinationVector.name}" must contain canonical attR1 and attR2 recombination sites.`,
     );
   }
+  const destinationVector = orientedDest.vector;
+  const attR1 = orientedDest.site1;
+  const attR2 = orientedDest.site2;
+  const destSeq = destinationVector.sequence.toUpperCase();
 
   const leftCut = Math.min(attR1.start, attR2.start);
   const rightCut = Math.max(attR1.end, attR2.end);

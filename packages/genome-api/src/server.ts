@@ -49,6 +49,7 @@ export interface GenomeEntry {
   id: string;
   name: string;
   enzyme?: string;
+  spacerLen?: number;
   numChroms?: number;
   numSites?: number;
   path: string;
@@ -74,6 +75,16 @@ const ENZYME_BY_ID: Record<number, string> = {
   1: "SaCas9",
   2: "Cas12a",
 };
+const VALID_CAS_ENZYMES = new Set<CasEnzymeType>([
+  "SpCas9",
+  "SaCas9",
+  "Cas12a",
+  "SpRY",
+  "xCas9",
+  "RfxCas13d",
+  "LwaCas13a",
+  "PspCas13b",
+]);
 
 function extractHostHeaderHostname(rawHostHeader: string): string | null {
   const trimmed = rawHostHeader.trim().toLowerCase();
@@ -207,6 +218,7 @@ function sanitizeGenomeId(raw: string): string {
 function readPvgenomeHeader(filePath: string): {
   id: string;
   enzyme: string;
+  spacerLen: number;
   numChroms: number;
   numSites: number;
 } | null {
@@ -220,6 +232,7 @@ function readPvgenomeHeader(filePath: string): {
       const version = header.readUInt32LE(8);
       if (version !== 1) return null;
       const enzymeId = header.readUInt8(12);
+      const spacerLen = header.readUInt8(13) || 20;
       const numChroms = header.readUInt32LE(16);
       const numSitesBig = header.readBigUInt64LE(24);
       // Header offsets: 0..8 magic, 8..12 version, 12 enzyme, 13 spacer_len,
@@ -238,6 +251,7 @@ function readPvgenomeHeader(filePath: string): {
       return {
         id,
         enzyme: ENZYME_BY_ID[enzymeId] ?? "SpCas9",
+        spacerLen,
         numChroms,
         numSites: Number(numSitesBig),
       };
@@ -300,6 +314,7 @@ export function scanGenomesDir(genomesDir: string): GenomeEntry[] {
         id: hdr?.id ?? stem,
         name: hdr?.id ?? stem,
         enzyme: hdr?.enzyme,
+        spacerLen: hdr?.spacerLen,
         numChroms: hdr?.numChroms,
         numSites: hdr?.numSites,
         path: full,
@@ -428,8 +443,15 @@ function validateOffTargetPayload(
         `Guide at index ${idx} has invalid spacer (expected 15-35 ACGTU bases)`,
       );
     }
-    if (obj.casEnzyme !== undefined && typeof obj.casEnzyme !== "string") {
-      throw new Error(`Guide at index ${idx} has invalid 'casEnzyme' field`);
+    if (obj.casEnzyme !== undefined) {
+      if (
+        typeof obj.casEnzyme !== "string" ||
+        !VALID_CAS_ENZYMES.has(obj.casEnzyme as CasEnzymeType)
+      ) {
+        throw new Error(
+          `Guide at index ${idx} has invalid 'casEnzyme' "${String(obj.casEnzyme)}" (expected one of: ${[...VALID_CAS_ENZYMES].join(", ")})`,
+        );
+      }
     }
     return {
       ...(typeof obj.id === "string" ? { id: obj.id } : {}),
@@ -440,8 +462,15 @@ function validateOffTargetPayload(
     };
   });
 
-  if (raw.casEnzyme !== undefined && typeof raw.casEnzyme !== "string") {
-    throw new Error("Field 'casEnzyme' must be a string");
+  if (raw.casEnzyme !== undefined) {
+    if (
+      typeof raw.casEnzyme !== "string" ||
+      !VALID_CAS_ENZYMES.has(raw.casEnzyme as CasEnzymeType)
+    ) {
+      throw new Error(
+        `Invalid 'casEnzyme' "${String(raw.casEnzyme)}" (expected one of: ${[...VALID_CAS_ENZYMES].join(", ")})`,
+      );
+    }
   }
 
   let maxMismatches = 4;
@@ -758,24 +787,43 @@ export async function createGenomeApiServer(
 
         if (binaryMatch && binaryPath) {
           const indexEnzyme = binaryMatch.enzyme;
+          const requiredSpacerLen = binaryMatch.spacerLen ?? 20;
           const binaryCompatible =
             requestedEnzymes.size === 0 ||
             (Boolean(indexEnzyme) &&
               [...requestedEnzymes].every((e) => e === indexEnzyme));
 
           if (binaryCompatible) {
-            const reports = await runBinaryQuery(
-              binaryPath,
-              binaryMatch.path,
-              payload,
+            const badSpacer = payload.guides.find(
+              (g) => g.spacer.length !== requiredSpacerLen,
             );
-            sendJson(
-              res,
-              200,
-              { ok: true, genomeId: payload.genomeId, reports },
-              corsOrigin,
-            );
-            return;
+            if (badSpacer) {
+              if (!fastaMatch) {
+                sendJson(
+                  res,
+                  400,
+                  {
+                    ok: false,
+                    error: `Genome '${payload.genomeId}' binary index requires ${requiredSpacerLen}-nt spacers (received ${badSpacer.spacer.length}-nt spacer).`,
+                  },
+                  corsOrigin,
+                );
+                return;
+              }
+            } else {
+              const reports = await runBinaryQuery(
+                binaryPath,
+                binaryMatch.path,
+                payload,
+              );
+              sendJson(
+                res,
+                200,
+                { ok: true, genomeId: payload.genomeId, reports },
+                corsOrigin,
+              );
+              return;
+            }
           }
           if (!fastaMatch) {
             sendJson(

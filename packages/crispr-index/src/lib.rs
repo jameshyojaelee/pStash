@@ -25,9 +25,13 @@ pub enum CasEnzyme {
 impl CasEnzyme {
     pub fn from_str_name(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "spcas9" | "cas9" | "spry" | "xcas9" => Ok(CasEnzyme::SpCas9),
+            "spcas9" | "cas9" => Ok(CasEnzyme::SpCas9),
             "sacas9" => Ok(CasEnzyme::SaCas9),
             "cas12a" | "cpf1" => Ok(CasEnzyme::Cas12a),
+            "spry" | "xcas9" => Err(format!(
+                "Enzyme '{}' is not supported by .pvgenome binary index (only SpCas9, SaCas9, Cas12a are indexed; use FASTA screening instead)",
+                s.trim()
+            )),
             other => Err(format!("Unsupported Cas enzyme for .pvgenome index: {}", other)),
         }
     }
@@ -388,7 +392,7 @@ fn extract_4mer_bucket(spacer_2bit: u64, offset: usize) -> usize {
     ((spacer_2bit >> (2 * offset)) & 0xFF) as usize
 }
 
-/// Check 1-bp DNA or RNA bulge alignment between 2-bit packed guide and target.
+/// Check 1-bp DNA or RNA bulge alignment between 2-bit packed guide and target (3'-PAM default).
 /// Returns `(mismatches, bulge_type, bulge_position, mismatch_positions_in_guide)`.
 pub fn detect_1bp_bulge_2bit(
     guide: u64,
@@ -396,28 +400,30 @@ pub fn detect_1bp_bulge_2bit(
     len: usize,
     max_mm_with_bulge: u8,
 ) -> Option<(u8, BulgeType, u8, Vec<u8>)> {
+    detect_1bp_bulge_2bit_for_enzyme(guide, target, len, max_mm_with_bulge, false)
+}
+
+/// Enzyme-aware 1-bp DNA/RNA bulge detector supporting both 3'-PAM (SpCas9/SaCas9, 3'-anchored)
+/// and 5'-PAM (Cas12a, 5'-anchored) protospacer orientations.
+pub fn detect_1bp_bulge_2bit_for_enzyme(
+    guide: u64,
+    target: u64,
+    len: usize,
+    max_mm_with_bulge: u8,
+    is_5prime_pam: bool,
+) -> Option<(u8, BulgeType, u8, Vec<u8>)> {
     let mut best: Option<(u8, BulgeType, u8, Vec<u8>)> = None;
 
-    // 1. RNA bulge at guide position `b` (1..len-1): guide has 1 extra base vs target.
-    //    Guide[0..b] aligns to Target[1..b+1]; Guide[b+1..len] aligns to Target[b+1..len].
-    for b in 1..(len.saturating_sub(1)) {
-        let mut mm = 0u8;
-        let mut mm_pos = Vec::new();
-        for i in 0..b {
-            let gb = (guide >> (2 * i)) & 0x03;
-            let tb = (target >> (2 * (i + 1))) & 0x03;
-            if gb != tb {
-                mm += 1;
-                if mm > max_mm_with_bulge {
-                    break;
-                }
-                mm_pos.push(i as u8);
-            }
-        }
-        if mm <= max_mm_with_bulge {
-            for i in (b + 1)..len {
+    if !is_5prime_pam {
+        // 3'-PAM (SpCas9/SaCas9): anchor PAM-proximal 3' suffix, shift 5' prefix
+        // 1. RNA bulge at guide position `b` (1..len-1): guide has 1 extra base vs target.
+        //    Guide[0..b] aligns to Target[1..b+1]; Guide[b+1..len] aligns to Target[b+1..len].
+        for b in 1..(len.saturating_sub(1)) {
+            let mut mm = 0u8;
+            let mut mm_pos = Vec::new();
+            for i in 0..b {
                 let gb = (guide >> (2 * i)) & 0x03;
-                let tb = (target >> (2 * i)) & 0x03;
+                let tb = (target >> (2 * (i + 1))) & 0x03;
                 if gb != tb {
                     mm += 1;
                     if mm > max_mm_with_bulge {
@@ -426,36 +432,77 @@ pub fn detect_1bp_bulge_2bit(
                     mm_pos.push(i as u8);
                 }
             }
-        }
-        if mm <= max_mm_with_bulge {
-            let replace = match &best {
-                None => true,
-                Some((best_mm, _, _, _)) => mm < *best_mm,
-            };
-            if replace {
-                best = Some((mm, BulgeType::Rna, b as u8, mm_pos));
+            if mm <= max_mm_with_bulge {
+                for i in (b + 1)..len {
+                    let gb = (guide >> (2 * i)) & 0x03;
+                    let tb = (target >> (2 * i)) & 0x03;
+                    if gb != tb {
+                        mm += 1;
+                        if mm > max_mm_with_bulge {
+                            break;
+                        }
+                        mm_pos.push(i as u8);
+                    }
+                }
+            }
+            if mm <= max_mm_with_bulge {
+                let replace = match &best {
+                    None => true,
+                    Some((best_mm, _, _, _)) => mm < *best_mm,
+                };
+                if replace {
+                    best = Some((mm, BulgeType::Rna, b as u8, mm_pos));
+                }
             }
         }
-    }
 
-    // 2. DNA bulge at target position `b` (1..len-1): target has 1 extra base vs guide.
-    //    Guide[1..b+1] aligns to Target[0..b]; Guide[b+1..len] aligns to Target[b+1..len].
-    for b in 1..(len.saturating_sub(1)) {
-        let mut mm = 0u8;
-        let mut mm_pos = Vec::new();
-        for i in 0..b {
-            let gb = (guide >> (2 * (i + 1))) & 0x03;
-            let tb = (target >> (2 * i)) & 0x03;
-            if gb != tb {
-                mm += 1;
-                if mm > max_mm_with_bulge {
-                    break;
+        // 2. DNA bulge at target position `b` (1..len-1): target has 1 extra base vs guide.
+        //    Guide[1..b+1] aligns to Target[0..b]; Guide[b+1..len] aligns to Target[b+1..len].
+        for b in 1..(len.saturating_sub(1)) {
+            let mut mm = 0u8;
+            let mut mm_pos = Vec::new();
+            for i in 0..b {
+                let gb = (guide >> (2 * (i + 1))) & 0x03;
+                let tb = (target >> (2 * i)) & 0x03;
+                if gb != tb {
+                    mm += 1;
+                    if mm > max_mm_with_bulge {
+                        break;
+                    }
+                    mm_pos.push((i + 1) as u8);
                 }
-                mm_pos.push((i + 1) as u8);
+            }
+            if mm <= max_mm_with_bulge {
+                for i in (b + 1)..len {
+                    let gb = (guide >> (2 * i)) & 0x03;
+                    let tb = (target >> (2 * i)) & 0x03;
+                    if gb != tb {
+                        mm += 1;
+                        if mm > max_mm_with_bulge {
+                            break;
+                        }
+                        mm_pos.push(i as u8);
+                    }
+                }
+            }
+            if mm <= max_mm_with_bulge {
+                let replace = match &best {
+                    None => true,
+                    Some((best_mm, _, _, _)) => mm < *best_mm,
+                };
+                if replace {
+                    best = Some((mm, BulgeType::Dna, b as u8, mm_pos));
+                }
             }
         }
-        if mm <= max_mm_with_bulge {
-            for i in (b + 1)..len {
+    } else {
+        // 5'-PAM (Cas12a): anchor PAM-proximal 5' prefix `0..b`, shift 3' distal suffix
+        // 1. RNA bulge at guide position `b` (1..len-1): guide has 1 extra base at `b`.
+        //    Guide[0..b] aligns to Target[0..b]; Guide[b+1..len] aligns to Target[b..len-1].
+        for b in 1..(len.saturating_sub(1)) {
+            let mut mm = 0u8;
+            let mut mm_pos = Vec::new();
+            for i in 0..b {
                 let gb = (guide >> (2 * i)) & 0x03;
                 let tb = (target >> (2 * i)) & 0x03;
                 if gb != tb {
@@ -466,14 +513,67 @@ pub fn detect_1bp_bulge_2bit(
                     mm_pos.push(i as u8);
                 }
             }
+            if mm <= max_mm_with_bulge {
+                for i in (b + 1)..len {
+                    let gb = (guide >> (2 * i)) & 0x03;
+                    let tb = (target >> (2 * (i - 1))) & 0x03;
+                    if gb != tb {
+                        mm += 1;
+                        if mm > max_mm_with_bulge {
+                            break;
+                        }
+                        mm_pos.push(i as u8);
+                    }
+                }
+            }
+            if mm <= max_mm_with_bulge {
+                let replace = match &best {
+                    None => true,
+                    Some((best_mm, _, _, _)) => mm < *best_mm,
+                };
+                if replace {
+                    best = Some((mm, BulgeType::Rna, b as u8, mm_pos));
+                }
+            }
         }
-        if mm <= max_mm_with_bulge {
-            let replace = match &best {
-                None => true,
-                Some((best_mm, _, _, _)) => mm < *best_mm,
-            };
-            if replace {
-                best = Some((mm, BulgeType::Dna, b as u8, mm_pos));
+
+        // 2. DNA bulge at target position `b` (1..len-1): target has 1 extra base at `b`.
+        //    Guide[0..b] aligns to Target[0..b]; Guide[b..len-1] aligns to Target[b+1..len].
+        for b in 1..(len.saturating_sub(1)) {
+            let mut mm = 0u8;
+            let mut mm_pos = Vec::new();
+            for i in 0..b {
+                let gb = (guide >> (2 * i)) & 0x03;
+                let tb = (target >> (2 * i)) & 0x03;
+                if gb != tb {
+                    mm += 1;
+                    if mm > max_mm_with_bulge {
+                        break;
+                    }
+                    mm_pos.push(i as u8);
+                }
+            }
+            if mm <= max_mm_with_bulge {
+                for i in b..(len - 1) {
+                    let gb = (guide >> (2 * i)) & 0x03;
+                    let tb = (target >> (2 * (i + 1))) & 0x03;
+                    if gb != tb {
+                        mm += 1;
+                        if mm > max_mm_with_bulge {
+                            break;
+                        }
+                        mm_pos.push(i as u8);
+                    }
+                }
+            }
+            if mm <= max_mm_with_bulge {
+                let replace = match &best {
+                    None => true,
+                    Some((best_mm, _, _, _)) => mm < *best_mm,
+                };
+                if replace {
+                    best = Some((mm, BulgeType::Dna, b as u8, mm_pos));
+                }
             }
         }
     }
@@ -491,12 +591,29 @@ pub const MIT_WEIGHTS: [f64; 20] = [
     0.732, 0.828, 0.615, 0.804, 0.685, 0.583,
 ];
 
-/// Compute single off-target hit MIT score in [0.0, 1.0] (Hsu et al. 2013).
+/// Compute single off-target hit MIT score in [0.0, 1.0] (Hsu et al. 2013, 3'-PAM default).
 pub fn compute_mit_hit_score(
     mismatch_positions: &[u8],
     spacer_len: usize,
     pam_class: PamClass,
     bulge_type: BulgeType,
+) -> f64 {
+    compute_mit_hit_score_for_enzyme(
+        mismatch_positions,
+        spacer_len,
+        pam_class,
+        bulge_type,
+        CasEnzyme::SpCas9,
+    )
+}
+
+/// Enzyme-aware MIT hit score reversing PAM-proximal seed orientation for 5'-PAM Cas12a.
+pub fn compute_mit_hit_score_for_enzyme(
+    mismatch_positions: &[u8],
+    spacer_len: usize,
+    pam_class: PamClass,
+    bulge_type: BulgeType,
+    enzyme: CasEnzyme,
 ) -> f64 {
     let n = mismatch_positions.len();
     let pam_factor = match pam_class {
@@ -513,7 +630,7 @@ pub fn compute_mit_hit_score(
         return pam_factor * bulge_factor;
     }
 
-    // Align 20 PAM-proximal positions into MIT_WEIGHTS[0..20]
+    let is_5prime = enzyme == CasEnzyme::Cas12a;
     let shift = spacer_len.saturating_sub(20);
     let mut t1 = 1.0f64;
     let mut min_p = 19usize;
@@ -521,7 +638,10 @@ pub fn compute_mit_hit_score(
 
     for &pos in mismatch_positions {
         let p_usize = pos as usize;
-        let mapped = if p_usize >= shift {
+        let mapped = if is_5prime {
+            // 5'-PAM Cas12a: pos 0 is PAM-proximal (maps to weight index 19)
+            if p_usize < 20 { 19 - p_usize } else { 0 }
+        } else if p_usize >= shift {
             (p_usize - shift).min(19)
         } else {
             0
@@ -659,6 +779,31 @@ pub fn compute_cfd_hit_score_2bit(
     enzyme: CasEnzyme,
     bulge_type: BulgeType,
 ) -> f64 {
+    compute_cfd_hit_score_2bit_aligned(
+        guide_2bit,
+        target_2bit,
+        spacer_len,
+        mismatch_positions,
+        pam_str,
+        enzyme,
+        bulge_type,
+        None,
+    )
+}
+
+/// Bulge-position-aware CFD hit scorer supporting 5'-PAM Cas12a orientation and shifted
+/// target coordinates across 1-bp DNA/RNA bulges.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cfd_hit_score_2bit_aligned(
+    guide_2bit: u64,
+    target_2bit: u64,
+    spacer_len: usize,
+    mismatch_positions: &[u8],
+    pam_str: &str,
+    enzyme: CasEnzyme,
+    bulge_type: BulgeType,
+    bulge_pos: Option<u8>,
+) -> f64 {
     let mut score = cfd_pam_score(pam_str, enzyme);
     if score == 0.0 {
         return 0.0;
@@ -668,13 +813,35 @@ pub fn compute_cfd_hit_score_2bit(
         score *= 0.25;
     }
 
+    let is_5prime = enzyme == CasEnzyme::Cas12a;
     let shift = spacer_len.saturating_sub(20);
     for &pos in mismatch_positions {
         let p = pos as usize;
+        let target_p = match (bulge_type, bulge_pos) {
+            (BulgeType::Rna, Some(b)) if !is_5prime => {
+                if p < b as usize { p + 1 } else { p }
+            }
+            (BulgeType::Dna, Some(b)) if !is_5prime => {
+                if p <= b as usize { p.saturating_sub(1) } else { p }
+            }
+            (BulgeType::Rna, Some(b)) if is_5prime => {
+                if p > b as usize { p.saturating_sub(1) } else { p }
+            }
+            (BulgeType::Dna, Some(b)) if is_5prime => {
+                if p >= b as usize { (p + 1).min(spacer_len.saturating_sub(1)) } else { p }
+            }
+            _ => p,
+        };
         let r_code = ((guide_2bit >> (2 * p)) & 0x03) as usize;
-        let t_protospacer_code = ((target_2bit >> (2 * p)) & 0x03) as u8;
+        let t_protospacer_code = ((target_2bit >> (2 * target_p)) & 0x03) as u8;
         let d_code = complement_2bit(t_protospacer_code) as usize;
-        let mapped_pos = if p >= shift { (p - shift).min(19) } else { 0 };
+        let mapped_pos = if is_5prime {
+            if p < 20 { 19 - p } else { 0 }
+        } else if p >= shift {
+            (p - shift).min(19)
+        } else {
+            0
+        };
         score *= CFD_MISMATCH_WEIGHTS[r_code][d_code][mapped_pos];
     }
 
@@ -771,31 +938,38 @@ struct ParsedAnnotations {
 }
 
 fn extract_gtf_gene_name(attrs: &str) -> Option<String> {
-    // Support GTF (`gene_name "TP53";` / `gene_id "ENSG..."`) and GFF3 (`Name=TP53;gene=TP53`)
-    for key in ["gene_name", "gene", "Name", "gene_id", "ID"] {
-        if let Some(idx) = attrs.find(key) {
-            let rest = &attrs[idx + key.len()..];
-            let trimmed = rest.trim_start();
-            if let Some(after_eq) = trimmed.strip_prefix('=') {
-                let val = after_eq.split(';').next().unwrap_or("").trim();
-                let clean = val.trim_matches('"').trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_string());
-                }
-            } else if let Some(q_start) = trimmed.find('"') {
-                let inner = &trimmed[q_start + 1..];
-                if let Some(q_end) = inner.find('"') {
-                    let clean = inner[..q_end].trim();
-                    if !clean.is_empty() {
-                        return Some(clean.to_string());
-                    }
-                }
-            } else {
-                let val = trimmed.split(';').next().unwrap_or("").trim();
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
+    // Parse semicolon-delimited GTF (`key "value"`) and GFF3 (`key=value`) attributes by exact key
+    // so `Parent=gene-HI_RS00005` never falsely matches attribute key `gene`.
+    let mut parsed: HashMap<&str, &str> = HashMap::new();
+    for raw_part in attrs.split(';') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let eq_pos = part.find('=');
+        let ws_pos = part.find(char::is_whitespace);
+        if let Some(eq) = eq_pos.filter(|&e| ws_pos.map_or(true, |w| e < w)) {
+            let k = part[..eq].trim();
+            let v = part[eq + 1..].trim().trim_matches('"').trim();
+            if !k.is_empty() && !v.is_empty() {
+                parsed.entry(k).or_insert(v);
             }
+        } else if let Some(ws) = ws_pos {
+            let k = part[..ws].trim();
+            let rest = part[ws..].trim();
+            let v = if let Some(stripped) = rest.strip_prefix('"') {
+                stripped.split('"').next().unwrap_or("").trim()
+            } else {
+                rest.trim_matches('"').trim()
+            };
+            if !k.is_empty() && !v.is_empty() {
+                parsed.entry(k).or_insert(v);
+            }
+        }
+    }
+    for key in ["gene_name", "gene", "Name", "gene_id", "ID"] {
+        if let Some(&val) = parsed.get(key) {
+            return Some(val.to_string());
         }
     }
     None
@@ -1456,6 +1630,7 @@ impl GenomeIndex {
             }
 
             let mm = mismatch_count_2bit(guide_2bit, site.spacer_2bit, expected_len);
+            let is_5prime = self.header.enzyme == CasEnzyme::Cas12a;
             let (final_mm, bulge_type, bulge_pos, mm_positions) = if mm <= max_mm {
                 (
                     mm,
@@ -1465,9 +1640,13 @@ impl GenomeIndex {
                 )
             } else if opts.allow_bulge {
                 // Allow 1-bp bulge with <= 2 additional mismatches
-                if let Some((b_mm, b_type, b_pos, b_mm_pos)) =
-                    detect_1bp_bulge_2bit(guide_2bit, site.spacer_2bit, expected_len, max_mm.min(2))
-                {
+                if let Some((b_mm, b_type, b_pos, b_mm_pos)) = detect_1bp_bulge_2bit_for_enzyme(
+                    guide_2bit,
+                    site.spacer_2bit,
+                    expected_len,
+                    max_mm.min(2),
+                    is_5prime,
+                ) {
                     (b_mm, b_type, Some(b_pos), b_mm_pos)
                 } else {
                     continue;
@@ -1491,13 +1670,14 @@ impl GenomeIndex {
 
             let pam_str = decode_pam_2bit(site.pam_2bit, pam_len);
             let spacer_str = decode_spacer_2bit(site.spacer_2bit, expected_len);
-            let mit_score = compute_mit_hit_score(
+            let mit_score = compute_mit_hit_score_for_enzyme(
                 &mm_positions,
                 expected_len,
                 site.pam_class(),
                 bulge_type,
+                self.header.enzyme,
             );
-            let cfd_score = compute_cfd_hit_score_2bit(
+            let cfd_score = compute_cfd_hit_score_2bit_aligned(
                 guide_2bit,
                 site.spacer_2bit,
                 expected_len,
@@ -1505,6 +1685,7 @@ impl GenomeIndex {
                 &pam_str,
                 self.header.enzyme,
                 bulge_type,
+                bulge_pos,
             );
             let region_class = site.region_class();
             let gene = if site.gene_id > 0 {
@@ -1904,5 +2085,79 @@ mod tests {
         assert!(idx_sa.header.num_sites >= 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cas12a_5prime_weights_bulges_cfd_shift_spry_and_gff3() {
+        // 1. SpRY & xCas9 must NOT silently downgrade to SpCas9
+        assert!(CasEnzyme::from_str_name("SpRY").is_err());
+        assert!(CasEnzyme::from_str_name("xCas9").is_err());
+        assert_eq!(CasEnzyme::from_str_name("SpCas9").unwrap(), CasEnzyme::SpCas9);
+
+        // 2. GFF3 attribute boundary parsing: Parent=gene-HI_RS00005 must NOT match `gene`
+        let attrs = "ID=cds-WP_005646416.1;Parent=gene-HI_RS00005;Name=WP_005646416.1;gbkey=CDS;gene=gap";
+        assert_eq!(extract_gtf_gene_name(attrs).as_deref(), Some("gap"));
+
+        // 3. Cas12a 5'-PAM seed mismatch (pos 1) must be heavily penalized vs distal pos 21
+        let mit_seed = compute_mit_hit_score_for_enzyme(
+            &[1],
+            23,
+            PamClass::Canonical,
+            BulgeType::None,
+            CasEnzyme::Cas12a,
+        );
+        let mit_distal = compute_mit_hit_score_for_enzyme(
+            &[21],
+            23,
+            PamClass::Canonical,
+            BulgeType::None,
+            CasEnzyme::Cas12a,
+        );
+        assert!(mit_seed < 0.35, "Cas12a seed mismatch MIT should be ~0.315, got {}", mit_seed);
+        assert!(mit_distal > 0.95, "Cas12a distal mismatch MIT should be 1.0, got {}", mit_distal);
+
+        // 4. Cas12a 5'-anchored 1-bp DNA & RNA bulge detection
+        let guide_str = b"CTTGTCATTATAGGAAGTGATTG"; // 23 nt
+        let g2 = encode_spacer_2bit(guide_str).unwrap();
+        // DNA bulge at pos 10 (extra 'A' inserted in target at pos 10; 5' 0..10 preserved, 3' shifted right)
+        let dna_bulge_target = b"CTTGTCATTAATAGGAAGTGATT"; // 23 nt
+        let t_dna = encode_spacer_2bit(dna_bulge_target).unwrap();
+        let det_dna = detect_1bp_bulge_2bit_for_enzyme(g2, t_dna, 23, 2, true);
+        assert!(matches!(det_dna, Some((0, BulgeType::Dna, _, _))));
+
+        // RNA bulge at pos 10 (guide[10]='T' bulged out; target skips pos 10 and adds trailing 'C')
+        let rna_bulge_target = b"CTTGTCATTAAGGAAGTGATTGC"; // 23 nt
+        let t_rna = encode_spacer_2bit(rna_bulge_target).unwrap();
+        let det_rna = detect_1bp_bulge_2bit_for_enzyme(g2, t_rna, 23, 2, true);
+        assert!(matches!(det_rna, Some((0, BulgeType::Rna, _, _))));
+
+        // 5. 3'-PAM SpCas9 DNA bulge + pre-bulge mismatch CFD reads shifted target coordinate
+        let sp_guide = b"GAGTCCGAGCAGAAGAAGAA"; // 20 nt
+        let sg = encode_spacer_2bit(sp_guide).unwrap();
+        // DNA bulge at pos 10 (extra 'G' in target at pos 10) + pre-bulge mismatch at guide pos 4 ('C' -> 'G' in target[3])
+        // Guide[1..11] = "AGTCCGAGCA", put mismatch at i=3 (guide pos 4='C', target[3]='G')
+        let sp_target = b"AGTCGAGCAAGAGAAGAAGAA"; // 21 -> first 20: target[0..10]="AGTCGAGCAA", target[10]='G' bulge, target[11..20]="AGAAGAAGAA" wait len=20:
+        // Build exact 20nt target: guide[1..11] with pos3 mutated ('C'->'G') = "AGTGCGAGCA", bulge='T' at 10, guide[11..20]="GAAGAAGAA"
+        let sp_target_20 = b"AGTGCGAGCATGAAGAAGAA";
+        let _ = sp_target;
+        let st = encode_spacer_2bit(sp_target_20).unwrap();
+        let det = detect_1bp_bulge_2bit_for_enzyme(sg, st, 20, 2, false).unwrap();
+        assert_eq!(det.1, BulgeType::Dna);
+        assert_eq!(det.0, 1);
+        let cfd_shifted = compute_cfd_hit_score_2bit_aligned(
+            sg,
+            st,
+            20,
+            &det.3,
+            "AGG",
+            CasEnzyme::SpCas9,
+            det.1,
+            Some(det.2),
+        );
+        assert!(
+            cfd_shifted < 0.24,
+            "Pre-bulge mismatch must reduce CFD below 0.25 bulge-only score, got {}",
+            cfd_shifted
+        );
     }
 }

@@ -20,7 +20,12 @@ import {
   normalizeFeatureType,
   resolveColor,
 } from "../parsers/utils";
-import { canonicalizeEnzymeList } from "./archive-utils";
+import {
+  canonicalizeEnzymeList,
+  expandMigrationZipEntries,
+  isExpectedConstructFile,
+  sanitizeZipEntryPath,
+} from "./archive-utils";
 import type {
   CustomEnzymeSet,
   CustomFeatureEntry,
@@ -33,7 +38,8 @@ import type {
 } from "./types";
 
 function isIupacSequenceToken(token: string): boolean {
-  const clean = token.replace(/\s+/g, "");
+  // ApE feature patterns may include `<`, `>`, `+`, `#` flanking/boundary/degenerate markers
+  const clean = token.replace(/[\s<>+#]/g, "");
   return clean.length >= 4 && /^[ACGTURYSWKMBDHVNacgturyswkmbdhvn]+$/.test(clean);
 }
 
@@ -92,7 +98,8 @@ export function parseApeFeaturesTxt(
       continue;
     }
 
-    const cleanSeq = seq.replace(/\s+/g, "").toUpperCase();
+    const rawPattern = seq.replace(/\s+/g, "");
+    const cleanSeq = rawPattern.replace(/[<>+#]/g, "").toUpperCase();
     const type = normalizeFeatureType(rawType);
     const color = fwdColorRaw
       ? resolveColor(fwdColorRaw, type)
@@ -107,6 +114,7 @@ export function parseApeFeaturesTxt(
     const qualifiers: Record<string, string[]> = {};
     if (fwdColorRaw) qualifiers.ApEinfo_fwdcolor = [resolveColor(fwdColorRaw, type)];
     if (revColorRaw) qualifiers.ApEinfo_revcolor = [resolveColor(revColorRaw, type)];
+    if (/[<>+#]/.test(rawPattern)) qualifiers.ape_pattern = [rawPattern];
 
     entries.push({
       id: makeSlugId("ape-ftr", name, entries.length),
@@ -147,6 +155,54 @@ export function parseApeEnzymesTxt(
     if (!groups.has(groupName)) groups.set(groupName, []);
     groups.get(groupName)!.push(clean);
   };
+
+  // Official ApE Tcl enzyme files (`tkDNAview enzymes file type 2` & `Supplier groups_*.txt`)
+  const looksLikeTcl =
+    /tkDNAview\s+enzymes/i.test(text) ||
+    /\{[A-Za-z][A-Za-z0-9_-]{1,15}\s+[ACGTURYSWKMBDHVN.^()/\d-]+\b[^}]*\}/.test(text) ||
+    /^(?:"[^"]+"|\{[^}]+\})\s+\{[^}]+\}\s*$/m.test(text);
+
+  if (looksLikeTcl) {
+    // 1. Supplier groups format: `"Fermentas AB" {AarI AasI ...}` or `{Group Name} {EcoRI BamHI}`
+    // Never run supplier group matching on `tkDNAview enzymes` definition files!
+    const isTkDnaView = /tkDNAview\s+enzymes/i.test(text);
+    let foundSupplierGroups = false;
+    if (!isTkDnaView) {
+      const supplierGroupRe = /^(?:"([^"]+)"|\{([^}]+)\})\s+\{([^}]+)\}/gm;
+      let sgMatch: RegExpExecArray | null;
+      while ((sgMatch = supplierGroupRe.exec(text)) !== null) {
+        const grpName = (sgMatch[1] ?? sgMatch[2] ?? "").trim();
+        const body = sgMatch[3].trim();
+        if (!grpName || !body) continue;
+        // Skip if `{Name SITE ...}` looks like an enzyme definition rather than a group list
+        const grpParts = grpName.split(/\s+/);
+        if (grpParts.length >= 2 && /^[ACGTURYSWKMBDHVN.^()/\d-]+$/i.test(grpParts[1])) {
+          continue;
+        }
+        const tokens = body.split(/\s+/).filter(Boolean);
+        const enzTokens = tokens.filter((t) => /^[A-Za-z][A-Za-z0-9_-]{2,15}$/.test(t));
+        if (enzTokens.length >= 2) {
+          foundSupplierGroups = true;
+          for (const e of enzTokens) addEnzyme(grpName, e);
+        }
+      }
+    }
+
+    // 2. `tkDNAview enzymes file type 2` format: `{AlwNI CAG...CTG ...} {AscI GGCGCGCC ...}`
+    if (!foundSupplierGroups) {
+      const tclEnzRe = /\{([A-Za-z][A-Za-z0-9_-]{1,15})\s+([^}]+)\}/g;
+      let m: RegExpExecArray | null;
+      while ((m = tclEnzRe.exec(text)) !== null) {
+        const enzName = m[1].trim();
+        const rest = m[2].trim();
+        // Verify second token resembles a DNA recognition site (not prose)
+        const siteToken = rest.split(/\s+/)[0] ?? "";
+        if (/[ACGTURYSWKMBDHVN]{4,}/i.test(siteToken.replace(/[^A-Za-z]/g, ""))) {
+          addEnzyme(defaultGroupName, enzName);
+        }
+      }
+    }
+  }
 
   const lines = text.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -223,7 +279,8 @@ export function parseApeEnzymesTxt(
 }
 
 function folderOf(relativePath: string): string {
-  const parts = relativePath.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean);
+  const safe = sanitizeZipEntryPath(relativePath);
+  const parts = safe.split("/").filter(Boolean);
   parts.pop();
   return parts.join("/");
 }
@@ -242,7 +299,9 @@ export function migrateApeFiles(
   const oligos: ImportedOligoEntry[] = [];
   const diagnostics: MigrationDiagnostic[] = [];
 
-  for (const entry of entries) {
+  const flatEntries = expandMigrationZipEntries(entries, diagnostics);
+
+  for (const entry of flatEntries) {
     const ext = fileExtension(entry.relativePath);
     const lower = entry.relativePath.toLowerCase();
     const folder = folderOf(entry.relativePath);
@@ -286,37 +345,44 @@ export function migrateApeFiles(
         if (parsed.length > 0) continue;
       }
 
-      // 3. ApE primer lists (TSV, CSV, TXT, or FASTA named *primer*/*oligo*)
+      // 3. ApE primer lists (TSV, CSV, TXT, or FASTA named *primer*/*oligo* containing oligo-sized entries <= 200 nt)
       if (lower.includes("primer") || lower.includes("oligo")) {
         const text = decodeUtf8(entry.bytes);
         if (text.trimStart().startsWith(">")) {
           const recs = parseFasta(text, entry.relativePath);
-          for (const rec of recs) {
-            oligos.push({
-              id: makeSlugId("ape-oligo", rec.name, oligos.length),
-              name: rec.name,
-              sequence: rec.sequence,
-              ...(rec.description ? { notes: rec.description } : {}),
-              tags: ["ape"],
-              sourceFile: entry.relativePath,
-            });
+          const allOligoSized =
+            recs.length > 0 &&
+            recs.every((rec) => rec.sequence.length <= 200 && rec.moleculeType !== "protein");
+          if (allOligoSized) {
+            for (const rec of recs) {
+              oligos.push({
+                id: makeSlugId("ape-oligo", rec.name, oligos.length),
+                name: rec.name,
+                sequence: rec.sequence,
+                ...(rec.description ? { notes: rec.description } : {}),
+                tags: ["ape"],
+                sourceFile: entry.relativePath,
+              });
+            }
+            continue;
           }
-          continue;
-        }
-        const rows = parseOligoTable(text);
-        if (rows.length > 0) {
-          for (const r of rows) {
-            oligos.push({
-              id: r.id,
-              name: r.name,
-              sequence: r.sequence,
-              ...(r.notes ? { notes: r.notes } : {}),
-              ...(r.tm !== undefined ? { tmReported: r.tm } : {}),
-              tags: [...r.tags, "ape"],
-              sourceFile: entry.relativePath,
-            });
+          // Fall through to construct import for plasmid/long FASTA files (e.g. `pUC19_oligo_insert.fasta`)
+        } else {
+          const rows = parseOligoTable(text);
+          if (rows.length > 0) {
+            for (const r of rows) {
+              oligos.push({
+                id: r.id,
+                name: r.name,
+                sequence: r.sequence,
+                ...(r.notes ? { notes: r.notes } : {}),
+                ...(r.tm !== undefined ? { tmReported: r.tm } : {}),
+                tags: [...r.tags, "ape"],
+                sourceFile: entry.relativePath,
+              });
+            }
+            continue;
           }
-          continue;
         }
       }
 
@@ -349,6 +415,16 @@ export function migrateApeFiles(
             originalFormat: detected.format,
           });
         }
+        continue;
+      }
+
+      if (isExpectedConstructFile(entry.relativePath)) {
+        diagnostics.push({
+          level: "error",
+          code: "PARSE_ERROR",
+          file: entry.relativePath,
+          message: `Unrecognized or corrupt construct file "${entry.relativePath}" (detected format: ${detected.format}).`,
+        });
         continue;
       }
 

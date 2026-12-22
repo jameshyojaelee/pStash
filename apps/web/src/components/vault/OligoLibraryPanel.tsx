@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { saveExportFile } from "../../lib/file-export";
 import {
   type Construct,
   type Primer,
@@ -60,15 +61,7 @@ function getWorstSeverity(
 }
 
 function triggerTextDownload(content: string, filename: string, mimeType: string): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  void saveExportFile({ filename, content, mimeType });
 }
 
 function defaultScaleForLength(len: number): PrimerOrderEntry["scale"] {

@@ -123,6 +123,25 @@ export function designPrimeEditing(
     };
   }
 
+  if (options.mode !== "deletion" && newSeq.length === 0) {
+    return {
+      constructId: construct.id,
+      editPosition: editPos,
+      mode: options.mode,
+      designs: [],
+      warnings: [`newSequence cannot be empty for Prime Editing ${options.mode} mode.`],
+    };
+  }
+  if (options.mode === "substitution" && newSeq === seq.slice(editPos, editPos + refLen)) {
+    return {
+      constructId: construct.id,
+      editPosition: editPos,
+      mode: options.mode,
+      designs: [],
+      warnings: ["Replacement sequence is identical to the wild-type reference (no-op edit)."],
+    };
+  }
+
   // Construct the edited full sequence so RTT extraction is exact for sub/ins/del
   const editedSeq = seq.slice(0, editPos) + newSeq + seq.slice(editPos + refLen);
   const deltaLen = newSeq.length - refLen;
@@ -156,6 +175,7 @@ export function designPrimeEditing(
       pbsLengthOverride: options.pbsLength,
       rttHomology,
       epegMotif,
+      useSpRY: Boolean(options.useSpRY),
     });
     if (design) designs.push(design);
   }
@@ -196,6 +216,7 @@ export function designPrimeEditing(
       pbsLengthOverride: options.pbsLength,
       rttHomology,
       epegMotif,
+      useSpRY: Boolean(options.useSpRY),
       origSeqForPe3: seq,
     });
     if (design) designs.push(design);
@@ -233,20 +254,29 @@ function buildSinglePegDesign(ctx: {
   pbsLengthOverride?: number;
   rttHomology: number;
   epegMotif: EpegMotif;
+  useSpRY?: boolean;
   origSeqForPe3?: string;
 }): PrimeEditingDesign | null {
   const { refSeq, editedSeq } = ctx;
   const localNick = ctx.strand === 1 ? ctx.nickPos : refSeq.length - ctx.nickPos;
   if (localNick < 18 || localNick + 25 > editedSeq.length) return null;
 
-  // 1. Optimize PBS (9-16 nt upstream of nick, targeting ~40°C Tm under Taq/physiological salt)
+  const warnings: string[] = [];
+
+  // 1. Optimize PBS (8-18 nt upstream of nick, targeting ~40°C Tm under Taq/physiological salt)
   let bestPbsLen = ctx.pbsLengthOverride ?? 13;
   let bestPbsTm = 0;
   let bestPbsDna = "";
   if (ctx.pbsLengthOverride !== undefined) {
-    const reqLen = Math.max(1, Math.floor(ctx.pbsLengthOverride));
-    if (reqLen > localNick) return null;
-    bestPbsLen = reqLen;
+    const rawReq = Math.floor(ctx.pbsLengthOverride);
+    const clampedLen = Math.max(8, Math.min(18, rawReq));
+    if (clampedLen !== rawReq) {
+      warnings.push(
+        `Requested pbsLength (${rawReq} nt) clamped to valid prime-editing range [8–18 nt] (${clampedLen} nt).`,
+      );
+    }
+    if (clampedLen > localNick) return null;
+    bestPbsLen = clampedLen;
     const slice = refSeq.slice(localNick - bestPbsLen, localNick);
     bestPbsDna = reverseComplement(slice);
     bestPbsTm = calculateTm(bestPbsDna, { polymerase: "taq" }).tm;
@@ -296,54 +326,58 @@ function buildSinglePegDesign(ctx: {
 
   const fullPegRna = `${ctx.spacer}${PEGRNA_SCAFFOLD}${extension3Prime}${motifTail}`.replace(/T/g, "U");
 
-  // 4. Find PE3 opposite-strand nicking guide with nick distance strictly in [40, 100] bp
+  // 4. Find PE3 opposite-strand nicking guide with nick distance strictly in [40, 100] bp.
+  // Prefer canonical NGG first; if useSpRY is enabled and no NGG exists in range, fall back to SpRY NRN.
   const origSeq = ctx.origSeqForPe3 ?? refSeq;
+  const pe3Patterns = ctx.useSpRY ? ["NGG", "NRN"] : ["NGG"];
   let pe3NickGuide: PrimeEditingDesign["pe3NickGuide"];
-  if (ctx.strand === 1) {
-    // Opposite strand is -1: PAM is at [pos, pos+3), nick is at pos + 6 -> dist = pos + 6 - ctx.nickPos in [40, 100]
-    const minPos = Math.max(0, ctx.nickPos + 40 - 6);
-    const maxPos = Math.min(origSeq.length - 23, ctx.nickPos + 100 - 6);
-    for (let pos = minPos; pos <= maxPos; pos++) {
-      const pamRc = reverseComplement(origSeq.slice(pos, pos + 3));
-      if (iupacMatches("NGG", pamRc)) {
-        const nickPosition = pos + 6;
-        const dist = nickPosition - ctx.nickPos;
-        if (dist < 40 || dist > 100) continue;
-        const sp = reverseComplement(origSeq.slice(pos + 3, pos + 23));
-        pe3NickGuide = {
-          spacer: sp,
-          pam: pamRc,
-          nickPosition,
-          distanceFromPegNick: dist,
-        };
-        break;
+  for (const pe3PamPattern of pe3Patterns) {
+    if (pe3NickGuide) break;
+    if (ctx.strand === 1) {
+      // Opposite strand is -1: PAM is at [pos, pos+3), nick is at pos + 6 -> dist = pos + 6 - ctx.nickPos in [40, 100]
+      const minPos = Math.max(0, ctx.nickPos + 40 - 6);
+      const maxPos = Math.min(origSeq.length - 23, ctx.nickPos + 100 - 6);
+      for (let pos = minPos; pos <= maxPos; pos++) {
+        const pamRc = reverseComplement(origSeq.slice(pos, pos + 3));
+        if (iupacMatches(pe3PamPattern, pamRc)) {
+          const nickPosition = pos + 6;
+          const dist = nickPosition - ctx.nickPos;
+          if (dist < 40 || dist > 100) continue;
+          const sp = reverseComplement(origSeq.slice(pos + 3, pos + 23));
+          pe3NickGuide = {
+            spacer: sp,
+            pam: pamRc,
+            nickPosition,
+            distanceFromPegNick: dist,
+          };
+          break;
+        }
       }
-    }
-  } else {
-    // Opposite strand is +1: spacer is [pos, pos+20), PAM [pos+20, pos+23), nick is at pos + 17
-    // dist = ctx.nickPos - (pos + 17) in [40, 100] <=> pos in [ctx.nickPos - 117, ctx.nickPos - 57]
-    const minPos = Math.max(0, ctx.nickPos - 117);
-    const maxPos = Math.min(origSeq.length - 23, ctx.nickPos - 57);
-    for (let pos = minPos; pos <= maxPos; pos++) {
-      const pam = origSeq.slice(pos + 20, pos + 23);
-      if (pam.length === 3 && iupacMatches("NGG", pam)) {
-        const nickPosition = pos + 17;
-        const dist = ctx.nickPos - nickPosition;
-        if (dist < 40 || dist > 100) continue;
-        const sp = origSeq.slice(pos, pos + 20);
-        pe3NickGuide = {
-          spacer: sp,
-          pam,
-          nickPosition,
-          distanceFromPegNick: dist,
-        };
-        break;
+    } else {
+      // Opposite strand is +1: spacer is [pos, pos+20), PAM [pos+20, pos+23), nick is at pos + 17
+      // dist = ctx.nickPos - (pos + 17) in [40, 100] <=> pos in [ctx.nickPos - 117, ctx.nickPos - 57]
+      const minPos = Math.max(0, ctx.nickPos - 117);
+      const maxPos = Math.min(origSeq.length - 23, ctx.nickPos - 57);
+      for (let pos = minPos; pos <= maxPos; pos++) {
+        const pam = origSeq.slice(pos + 20, pos + 23);
+        if (pam.length === 3 && iupacMatches(pe3PamPattern, pam)) {
+          const nickPosition = pos + 17;
+          const dist = ctx.nickPos - nickPosition;
+          if (dist < 40 || dist > 100) continue;
+          const sp = origSeq.slice(pos, pos + 20);
+          pe3NickGuide = {
+            spacer: sp,
+            pam,
+            nickPosition,
+            distanceFromPegNick: dist,
+          };
+          break;
+        }
       }
     }
   }
 
   // 5. Score design (closer nick-to-edit, balanced GC, avoid 5'-C on RTT which inhibits pegRNA, avoid TTTT)
-  const warnings: string[] = [];
   let score = 92 - ctx.nickToEdit * 2.2 - Math.abs(bestPbsTm - 40) * 1.1;
   if (rttDna.startsWith("C")) {
     score -= 12;

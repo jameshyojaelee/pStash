@@ -35,6 +35,10 @@ export interface Cas13GuideMetadata {
   seedScore: number;
   hasGQuadruplex: boolean;
   pfsContext: string;
+  /** True when the guide spans across an exon-exon splice junction on a multi-exon DNA CDS. */
+  isSpliceJunction?: boolean;
+  /** Disjoint genomic exon intervals covered by this guide when targeting a multi-exon DNA CDS. */
+  exonSegments?: Array<{ start: number; end: number }>;
   pXR003Oligos: { forward: string; reverse: string };
   pLentiRNAGuideOligos: { forward: string; reverse: string };
   pC0043Oligos?: { forward: string; reverse: string };
@@ -344,12 +348,134 @@ function checkPfs(
 }
 
 /**
+ * Fast O(L) pre-score proxy used in Stage 1 to rank 100% of positions on long transcripts
+ * without skipping positions or running O(N^3) Zuker MFE on every single base.
+ */
+function quickPreScoreCas13(
+  guideDna: string,
+  targetWindowDna: string,
+  drRna: string,
+  enzyme: Cas13EnzymeType,
+  pfsBonus: number,
+  kmerHits: number,
+): number {
+  const spec = CAS_ENZYMES[enzyme];
+  const guideRna = toRna(guideDna);
+  const [seedStart1, seedEnd1] = spec.baseEditingWindow;
+  const seed = guideDna.slice(Math.max(0, seedStart1 - 1), Math.min(guideDna.length, seedEnd1));
+  const seedGc = gcContent(seed);
+  let seedScore = 88;
+  if (seedGc < 28 || seedGc > 72) seedScore -= 22;
+  if (/(.)\1{3,}/.test(seed)) seedScore -= 18;
+  if (enzyme === "RfxCas13d" && guideRna[17] === "U") seedScore -= 8;
+
+  const gc = gcContent(guideDna);
+  let gcScore = 92;
+  if (gc < 35) gcScore -= (35 - gc) * 2.2;
+  else if (gc > 65) gcScore -= (gc - 65) * 2.2;
+
+  // Cheap 5-mer reverse-complement proxy for spacer-DR self-pairing
+  let drCrossHits = 0;
+  const rcGuide = toRna(reverseComplement(guideDna, false));
+  for (let i = 0; i <= rcGuide.length - 5; i += 2) {
+    if (drRna.includes(rcGuide.slice(i, i + 5))) drCrossHits++;
+  }
+  const drProxy = Math.max(20, 100 - drCrossHits * 16);
+
+  // Cheap target accessibility proxy (extreme high-GC target windows tend to fold tightly)
+  const winGc = gcContent(targetWindowDna);
+  const accessProxy = Math.max(25, 95 - Math.max(0, winGc - 52) * 1.6);
+
+  let score = 0.34 * drProxy + 0.28 * accessProxy + 0.22 * seedScore + 0.16 * Math.max(0, gcScore) + pfsBonus;
+  if (guideDna.includes("GGGG")) score -= 22;
+  if (guideDna.includes("TTTT")) score -= 25;
+  if (/(A{5,}|C{5,}|G{5,}|T{5,})/.test(guideDna)) score -= 10;
+  if (kmerHits > 1) score -= Math.min(20, (kmerHits - 1) * 6);
+  return score;
+}
+
+/**
+ * Compute contiguous genomic exon intervals for a guide's sense coordinates.
+ * Distinguishes circular origin wrap-around (jump between `seqLen - 1` and `0`)
+ * from true multi-exon splice-junction jumps across an intron.
+ */
+function resolveGuideGenomicSpans(
+  senseCoords: number[],
+  pos: number,
+  spacerLen: number,
+  strand: 1 | -1,
+  seqLen: number,
+  circular: boolean,
+  fallbackOffset: number,
+  senseLen: number,
+): {
+  constructStart: number;
+  constructEnd: number;
+  isSpliceJunction: boolean;
+  exonSegments: Array<{ start: number; end: number }>;
+} {
+  const slice = senseCoords.slice(pos, pos + spacerLen);
+  if (slice.length === 0) {
+    const start =
+      strand === 1
+        ? fallbackOffset + pos
+        : Math.max(0, fallbackOffset + senseLen - (pos + spacerLen));
+    return {
+      constructStart: start,
+      constructEnd: start + spacerLen,
+      isSpliceJunction: false,
+      exonSegments: [{ start, end: start + spacerLen }],
+    };
+  }
+
+  // Group into contiguous runs along the sense transcript direction
+  const runs: Array<{ start: number; end: number }> = [];
+  let isSpliceJunction = false;
+  let runMin = slice[0];
+  let runMax = slice[0];
+
+  for (let i = 1; i < slice.length; i++) {
+    const prev = slice[i - 1];
+    const curr = slice[i];
+    const expectedStep = strand === 1 ? prev + 1 : prev - 1;
+    if (curr === expectedStep) {
+      if (curr < runMin) runMin = curr;
+      if (curr > runMax) runMax = curr;
+    } else {
+      const isCircularWrap =
+        circular &&
+        seqLen > 0 &&
+        ((strand === 1 && prev === seqLen - 1 && curr === 0) ||
+          (strand === -1 && prev === 0 && curr === seqLen - 1));
+      if (!isCircularWrap) {
+        isSpliceJunction = true;
+      }
+      runs.push({ start: runMin, end: runMax + 1 });
+      runMin = curr;
+      runMax = curr;
+    }
+  }
+  runs.push({ start: runMin, end: runMax + 1 });
+
+  const constructStart = strand === 1 ? slice[0] : slice[slice.length - 1];
+  const constructEnd = (strand === 1 ? slice[slice.length - 1] : slice[0]) + 1;
+  return {
+    constructStart,
+    constructEnd,
+    isSpliceJunction,
+    exonSegments: runs,
+  };
+}
+
+/**
  * Score Cas13 crRNA efficacy (0–100) following Wessels et al. / CasRx determinants.
  */
 function scoreCas13Guide(
   guideDna: string,
   targetWindowDna: string,
   enzyme: Cas13EnzymeType,
+  drFoldMfeKcalMol: number,
+  targetFoldCache?: Map<string, { pairedFraction: number; mfeKcalMol: number }>,
 ): {
   onTargetScore: number;
   drIntegrityScore: number;
@@ -367,7 +493,6 @@ function scoreCas13Guide(
     spec.directRepeatSide === "3_prime" ? `${guideRna}${drRna}` : `${drRna}${guideRna}`;
 
   // 1. Direct-repeat folding integrity (check if spacer pairs into DR stem-loop)
-  const drFold = foldRnaMfe(drRna, 80);
   const fullFold = foldRnaMfe(fullCrRna, 100);
   const drStart = spec.directRepeatSide === "3_prime" ? guideRna.length : 0;
   const drEnd = drStart + drRna.length;
@@ -378,10 +503,18 @@ function scoreCas13Guide(
     if (iInDr !== jInDr) crossPairs++;
   }
   const drIntegrityScore = Math.max(0, Math.min(100, Math.round(100 - crossPairs * 14)));
-  const selfCompScore = Math.min(100, Math.round(crossPairs * 12 + Math.abs(fullFold.mfeKcalMol - drFold.mfeKcalMol) * 3));
+  const selfCompScore = Math.min(
+    100,
+    Math.round(crossPairs * 12 + Math.abs(fullFold.mfeKcalMol - drFoldMfeKcalMol) * 3),
+  );
 
   // 2. Local target-RNA accessibility (less negative MFE / lower paired fraction = more accessible)
-  const targetFold = foldRnaMfe(targetWindowDna, 90);
+  let targetFold = targetFoldCache?.get(targetWindowDna);
+  if (!targetFold) {
+    const folded = foldRnaMfe(targetWindowDna, 90);
+    targetFold = { pairedFraction: folded.pairedFraction, mfeKcalMol: folded.mfeKcalMol };
+    targetFoldCache?.set(targetWindowDna, targetFold);
+  }
   const targetAccessibilityScore = Math.max(
     5,
     Math.min(100, Math.round(100 - targetFold.pairedFraction * 75 - Math.abs(targetFold.mfeKcalMol) * 1.4)),
@@ -496,12 +629,29 @@ export function designCas13Guides(
     (spec.defaultCloningAdapters?.vector as CrisprOptions["cloningVector"]) ??
     (enzyme === "PspCas13b" ? "pC0043_BbsI" : "pXR003_BbsI");
 
-  // Sample positions cleanly on very long transcripts to keep latency < 80 ms
-  const step = senseDna.length > 2500 ? Math.max(1, Math.floor(senseDna.length / 800)) : 1;
-  const candidates: Cas13Guide[] = [];
+  // Stage 1: scan 100% of positions (step = 1, zero silent subsampling even on 30 kb viral genomes!)
+  // using fast O(L) sequence/DR-complementarity/accessibility pre-scoring, then Stage 2 runs full
+  // Zuker MFE scoring on the top shortlist (or all candidates when <= 180 pass filters).
+  const drRna = toRna(spec.directRepeat ?? "");
+  const drFoldMfe = foldRnaMfe(drRna, 80).mfeKcalMol;
+  const circular = construct.topology === "circular";
+  const seqLen = construct.sequence.length;
+
+  interface PreCandidate {
+    pos: number;
+    pfs: ReturnType<typeof checkPfs>;
+    targetSliceDna: string;
+    guideDna: string;
+    gc: number;
+    targetWindow: string;
+    specificityScore: number;
+    preScore: number;
+  }
+
+  const preCandidates: PreCandidate[] = [];
   let scanned = 0;
 
-  for (let pos = 0; pos <= senseDna.length - spacerLen; pos += step) {
+  for (let pos = 0; pos <= senseDna.length - spacerLen; pos++) {
     const pfs = checkPfs(senseDna, pos, spacerLen, enzyme);
     if (!pfs.ok) continue;
     scanned++;
@@ -518,23 +668,61 @@ export function designCas13Guides(
     const winStart = Math.max(0, pos - 20);
     const winEnd = Math.min(senseDna.length, pos + spacerLen + 20);
     const targetWindow = senseDna.slice(winStart, winEnd);
+    const kmerHits = kmerCounts.get(targetSliceDna.slice(0, 16)) ?? 1;
+    const specificityScore = kmerHits <= 1 ? 100 : Math.max(20, 100 - (kmerHits - 1) * 28);
+    const preScore = quickPreScoreCas13(
+      guideDna,
+      targetWindow,
+      drRna,
+      enzyme,
+      pfs.pfsBonus,
+      kmerHits,
+    );
 
-    const scored = scoreCas13Guide(guideDna, targetWindow, enzyme);
+    preCandidates.push({
+      pos,
+      pfs,
+      targetSliceDna,
+      guideDna,
+      gc,
+      targetWindow,
+      specificityScore,
+      preScore,
+    });
+  }
+
+  // Shortlist for full Zuker MFE refinement (all candidates for short transcripts, top shortlist for long mRNAs/viral genomes)
+  const refineLimit = Math.max(maxGuides * 6, 150);
+  let toRefine = preCandidates;
+  if (preCandidates.length > refineLimit) {
+    preCandidates.sort((a, b) => b.preScore - a.preScore || b.specificityScore - a.specificityScore);
+    toRefine = preCandidates.slice(0, refineLimit);
+  }
+
+  const targetFoldCache = new Map<string, { pairedFraction: number; mfeKcalMol: number }>();
+  const candidates: Cas13Guide[] = [];
+
+  for (const item of toRefine) {
+    const { pos, pfs, targetSliceDna, guideDna, gc, targetWindow, specificityScore } = item;
+
+    const scored = scoreCas13Guide(guideDna, targetWindow, enzyme, drFoldMfe, targetFoldCache);
     const onTargetWithPfs = Math.max(
       1,
       Math.min(99, Math.round((scored.onTargetScore + pfs.pfsBonus) * 10) / 10),
     );
-    const kmerHits = kmerCounts.get(targetSliceDna.slice(0, 16)) ?? 1;
-    const specificityScore = kmerHits <= 1 ? 100 : Math.max(20, 100 - (kmerHits - 1) * 28);
 
-    const constructStart =
-      strand === 1
-        ? (senseCoords[pos] ?? offsetStart + pos)
-        : (senseCoords[pos + spacerLen - 1] ?? Math.max(0, offsetStart + senseDna.length - (pos + spacerLen)));
-    const constructEnd =
-      strand === 1
-        ? ((senseCoords[pos + spacerLen - 1] ?? constructStart + spacerLen - 1) + 1)
-        : ((senseCoords[pos] ?? constructStart + spacerLen - 1) + 1);
+    const spanInfo = resolveGuideGenomicSpans(
+      senseCoords,
+      pos,
+      spacerLen,
+      strand,
+      seqLen,
+      circular,
+      offsetStart,
+      senseDna.length,
+    );
+    const constructStart = spanInfo.constructStart;
+    const constructEnd = spanInfo.constructEnd;
     const midCoord = senseCoords[pos + Math.floor(spacerLen / 2)] ?? constructStart + Math.floor(spacerLen / 2);
 
     const pXR003Oligos = {
@@ -554,10 +742,12 @@ export function designCas13Guides(
       vectorChoice === "none"
         ? undefined
         : vectorChoice === "pC0043_BbsI"
-          ? { vector: pC0043.name, ...pC0043Oligos }
+          ? { vector: pC0043.id, ...pC0043Oligos }
           : vectorChoice === "pLentiRNAGuide_BsmBI"
-            ? { vector: pLenti.name, ...pLentiRNAGuideOligos }
-            : { vector: pXR003.name, ...pXR003Oligos };
+            ? { vector: pLenti.id, ...pLentiRNAGuideOligos }
+            : { vector: pXR003.id, ...pXR003Oligos };
+
+    const spliceNote = spanInfo.isSpliceJunction ? " · Spans exon-exon splice junction" : "";
 
     candidates.push({
       id: `cas13-${enzyme}-${constructStart}-${pos}`,
@@ -574,7 +764,7 @@ export function designCas13Guides(
       hasPolyT: scored.hasPolyT,
       selfComplementarityScore: scored.selfCompScore,
       cloningOligos: chosenOligos,
-      notes: `Targets ${targetName} sense mRNA · DR ${scored.drIntegrityScore}% · Access ${scored.targetAccessibilityScore}% · Seed ${scored.seedScore}%${enzyme !== "RfxCas13d" ? ` · PFS: ${pfs.pfsLabel}` : ""}`,
+      notes: `Targets ${targetName} sense mRNA · DR ${scored.drIntegrityScore}% · Access ${scored.targetAccessibilityScore}% · Seed ${scored.seedScore}%${enzyme !== "RfxCas13d" ? ` · PFS: ${pfs.pfsLabel}` : ""}${spliceNote}`,
       cas13: {
         targetMrna: toRna(targetSliceDna),
         guideRnaSpacer: toRna(guideDna),
@@ -584,6 +774,8 @@ export function designCas13Guides(
         seedScore: scored.seedScore,
         hasGQuadruplex: scored.hasGQuadruplex,
         pfsContext: pfs.pfsLabel,
+        isSpliceJunction: spanInfo.isSpliceJunction,
+        exonSegments: spanInfo.exonSegments,
         pXR003Oligos,
         pLentiRNAGuideOligos,
         pC0043Oligos,

@@ -263,7 +263,8 @@ export function detectMixedPeaks(
   }
 
   // Detect sustained indel-onset trace decomposition: first mixed peak starting a
-  // `indelWindowSize`-bp window containing at least `indelMinPeaksInWindow` mixed peaks.
+  // `indelWindowSize`-bp window with at least `indelMinPeaksInWindow` mixed peaks that
+  // persists downstream (filtering out brief 5-12 bp primer-proximal dye-blobs).
   let indelOnsetPosition: number | null = null;
   for (let i = 0; i < peaks.length; i++) {
     const startPos = peaks[i].readPos;
@@ -272,10 +273,48 @@ export function detectMixedPeaks(
     for (let j = i; j < peaks.length && peaks[j].readPos < windowEnd; j++) {
       countInWindow++;
     }
-    if (countInWindow >= indelMinPeaksInWindow) {
-      indelOnsetPosition = startPos;
-      break;
+    if (countInWindow < indelMinPeaksInWindow) continue;
+
+    const remaining = evalEnd - startPos;
+    if (remaining >= indelWindowSize * 2) {
+      const sustainLen = Math.min(remaining, Math.max(indelWindowSize * 3, 30));
+      const sustainEnd = startPos + sustainLen;
+      let sustainCount = 0;
+      let postWindowCount = 0;
+      for (let j = i; j < peaks.length && peaks[j].readPos < sustainEnd; j++) {
+        sustainCount++;
+        if (peaks[j].readPos >= windowEnd) {
+          postWindowCount++;
+        }
+      }
+      const isPrimerProximal = startPos < evalStart + 20;
+      const minSustainDensity = isPrimerProximal ? 0.35 : 0.3;
+      const minSustainCount = Math.max(
+        indelMinPeaksInWindow + 3,
+        Math.ceil(sustainLen * minSustainDensity),
+      );
+      const minPostWindow = isPrimerProximal ? 3 : 2;
+      if (sustainCount < minSustainCount || postWindowCount < minPostWindow) {
+        continue;
+      }
+
+      // On long traces (>=80 bp remaining), true heterozygous indel decomposition persists
+      // downstream rather than dying out after a localized 15-25 bp dye-blob patch.
+      if (remaining >= 80) {
+        const longSpan = Math.min(remaining, 80);
+        const longEnd = startPos + longSpan;
+        let longCount = 0;
+        for (let j = i; j < peaks.length && peaks[j].readPos < longEnd; j++) {
+          longCount++;
+        }
+        if (longCount / longSpan < 0.25) {
+          continue;
+        }
+      }
     }
+
+    indelOnsetPosition = startPos;
+    break;
   }
 
   const mixedPeakRate =
@@ -463,7 +502,7 @@ export function verifySangerTraces(
   const coverageByBase = new Array<number>(refLen).fill(0);
   const variantPositions = new Set<number>();
   const alignments: AlignmentRecord[] = [];
-  const consolidatedMap = new Map<string, VariantCall>();
+  const consolidatedMap = new Map<string, { variant: VariantCall; supportCount: number; maxQuality: number }>();
   const computedTrims: MottTrimResult[] = new Array(traces.length);
   const traceIds: string[] = new Array(traces.length);
   const alignedTraceIndices = new Set<number>();
@@ -500,7 +539,7 @@ export function verifySangerTraces(
     const trimmedSeq = trace.sequence.slice(trim.trimStart, trim.trimEnd);
     const trimmedQuals = trace.qualities.slice(trim.trimStart, trim.trimEnd);
 
-    const aln = alignPairwise(reference.sequence, trimmedSeq, {
+    let aln = alignPairwise(reference.sequence, trimmedSeq, {
       ...options,
       mode: options.mode ?? "semi_global",
       autoOrient: options.autoOrient ?? true,
@@ -509,8 +548,88 @@ export function verifySangerTraces(
       referenceIndex: refIndex,
     });
 
+    // On linear references, soft-clip pure read-end overhangs extending beyond [0, refLen)
+    // so amplicon/gene traces slightly longer than the reference don't emit fake terminal insertions.
+    let effectiveVariants = aln.variants;
+    let effectiveIdentity = aln.identityPercent;
+    let effectiveAlignedLen = aln.alignedRead.replace(/-/g, "").length;
+    if (!circular && (options.mode ?? "semi_global") === "semi_global") {
+      let clippedOverhangBp = 0;
+      const filtered: VariantCall[] = [];
+      for (const v of aln.variants) {
+        const isLeadingOverhang =
+          v.type === "insertion" && v.refPos === 0 && v.readPos === 0;
+        const isTrailingOverhang =
+          v.type === "insertion" &&
+          v.refPos === refLen &&
+          v.readPos + v.readBase.length === trimmedSeq.length;
+        if (isLeadingOverhang || isTrailingOverhang) {
+          clippedOverhangBp += v.readBase.length;
+        } else {
+          filtered.push(v);
+        }
+      }
+      if (clippedOverhangBp > 0) {
+        effectiveVariants = filtered;
+        const nonOverhangDenom =
+          aln.matches +
+          aln.mismatches +
+          aln.deletions +
+          Math.max(0, aln.insertions - clippedOverhangBp);
+        effectiveIdentity =
+          nonOverhangDenom > 0
+            ? Math.round((aln.matches / nonOverhangDenom) * 10000) / 100
+            : aln.identityPercent;
+        effectiveAlignedLen = Math.max(0, effectiveAlignedLen - clippedOverhangBp);
+      }
+
+      // If an overhang near a linear reference boundary (e.g. left-normalized 1-3 bp inside the edge)
+      // or a large overhang caused terminal insertion artifacts or identity failure, retry with local soft-clipping.
+      const hasBoundaryInsertion = effectiveVariants.some(
+        (v) =>
+          v.type === "insertion" &&
+          ((aln.refStart === 0 && v.refPos <= 3) ||
+            (aln.refEnd === refLen && v.refPos >= refLen - 3)),
+      );
+      if (
+        options.mode === undefined &&
+        (hasBoundaryInsertion ||
+          ((aln.matches + aln.mismatches < minTrimmedLength ||
+            effectiveIdentity < minIdentityPercent) &&
+            trimmedSeq.length > refLen * 0.8))
+      ) {
+        const localAln = alignPairwise(reference.sequence, trimmedSeq, {
+          ...options,
+          mode: "local",
+          autoOrient: options.autoOrient ?? true,
+          circularReference: false,
+          readName,
+          referenceIndex: refIndex,
+        });
+        const localAlignedBases = localAln.matches + localAln.mismatches;
+        const localClippedReadEnd =
+          localAln.readStart > 0 || localAln.readEnd < trimmedSeq.length;
+        const localAbutsRefEnd =
+          localAln.refStart === 0 || localAln.refEnd === refLen;
+        if (
+          localAlignedBases >= minTrimmedLength &&
+          localAln.identityPercent >= minIdentityPercent &&
+          localAbutsRefEnd &&
+          localClippedReadEnd &&
+          localAln.matches >= aln.matches - 2 &&
+          (localAln.identityPercent > effectiveIdentity ||
+            localAln.variants.length < effectiveVariants.length)
+        ) {
+          aln = localAln;
+          effectiveVariants = localAln.variants;
+          effectiveIdentity = localAln.identityPercent;
+          effectiveAlignedLen = localAln.alignedRead.replace(/-/g, "").length;
+        }
+      }
+    }
+
     const alignedBaseCount = aln.matches + aln.mismatches;
-    if (alignedBaseCount < minTrimmedLength || aln.identityPercent < minIdentityPercent) {
+    if (alignedBaseCount < minTrimmedLength || effectiveIdentity < minIdentityPercent) {
       alignments.push({
         id: `aln-sanger-${tIdx + 1}`,
         readName,
@@ -520,7 +639,7 @@ export function verifySangerTraces(
         refEnd: aln.refEnd,
         wrapsOrigin: aln.wrapsOrigin,
         alignedLength: alignedBaseCount,
-        identityPercent: aln.identityPercent,
+        identityPercent: effectiveIdentity,
         meanQuality: trim.meanQuality,
         variants: [],
         passed: false,
@@ -544,7 +663,7 @@ export function verifySangerTraces(
 
     // Annotate variant quality and map readPos back to raw trace coordinates
     const trimmedSeqLen = trimmedSeq.length;
-    const enrichedVariants: VariantCall[] = aln.variants.map((v) => {
+    const enrichedRaw: VariantCall[] = effectiveVariants.map((v) => {
       const varLen = v.type === "insertion" ? v.readBase.length : v.refBase.length;
       const qual = variantQuality(
         trimmedQuals,
@@ -569,32 +688,36 @@ export function verifySangerTraces(
       };
     });
 
+    // Deduplicate repeated variants on >1x circular wraps within the same trace
+    const enrichedVariants: VariantCall[] = circular
+      ? Array.from(
+          enrichedRaw
+            .reduce((acc, v) => {
+              const key = `${v.refPos}:${v.refEnd}:${v.type}:${v.refBase}:${v.readBase}`;
+              const prev = acc.get(key);
+              if (!prev || (v.quality ?? 0) > (prev.quality ?? 0)) {
+                acc.set(key, v);
+              }
+              return acc;
+            }, new Map<string, VariantCall>())
+            .values(),
+        )
+      : enrichedRaw;
+
     const classified = classifyVariants(reference, enrichedVariants, codingFeatures);
 
     for (const v of classified) {
-      if (v.type === "deletion") {
-        const delLen =
-          v.refBase.length > 0
-            ? v.refBase.length
-            : v.refEnd >= v.refPos
-              ? v.refEnd - v.refPos
-              : circular && refLen > 0
-                ? refLen - v.refPos + v.refEnd
-                : 1;
-        for (let d = 0; d < Math.max(1, delLen); d++) {
-          const p =
-            circular && refLen > 0
-              ? (((v.refPos + d) % refLen) + refLen) % refLen
-              : v.refPos + d;
-          if (p >= 0 && p < refLen) variantPositions.add(p);
-        }
-      } else {
-        variantPositions.add(v.refPos);
-      }
       const key = `${v.refPos}:${v.refEnd}:${v.type}:${v.refBase}:${v.readBase}`;
       const existing = consolidatedMap.get(key);
-      if (!existing || (v.quality ?? 0) > (existing.quality ?? 0)) {
-        consolidatedMap.set(key, v);
+      const qVal = v.quality ?? 30;
+      if (!existing) {
+        consolidatedMap.set(key, { variant: v, supportCount: 1, maxQuality: qVal });
+      } else {
+        existing.supportCount++;
+        if (qVal > existing.maxQuality) {
+          existing.maxQuality = qVal;
+          existing.variant = v;
+        }
       }
     }
 
@@ -606,8 +729,8 @@ export function verifySangerTraces(
       refStart: aln.refStart,
       refEnd: aln.refEnd,
       wrapsOrigin: aln.wrapsOrigin,
-      alignedLength: aln.alignedRead.replace(/-/g, "").length,
-      identityPercent: aln.identityPercent,
+      alignedLength: effectiveAlignedLen,
+      identityPercent: effectiveIdentity,
       meanQuality: trim.meanQuality,
       variants: classified,
       passed: classified.length === 0,
@@ -616,9 +739,41 @@ export function verifySangerTraces(
     });
   }
 
-  const variants = Array.from(consolidatedMap.values()).sort(
-    (a, b) => a.refPos - b.refPos || a.id.localeCompare(b.id),
-  );
+  // Filter out isolated low-quality sequencing errors (e.g. single Q8 read error) when
+  // >= 2 traces cover the locus and clean covering read(s) confirm the reference sequence.
+  const variants: VariantCall[] = [];
+  for (const entry of consolidatedMap.values()) {
+    const v = entry.variant;
+    const covAtPos = v.refPos >= 0 && v.refPos < refLen ? coverageByBase[v.refPos] : 0;
+    const isIsolatedLowQualArtifact =
+      acceptedReads >= 2 &&
+      covAtPos >= 2 &&
+      entry.supportCount === 1 &&
+      entry.maxQuality < 15;
+    if (isIsolatedLowQualArtifact) continue;
+
+    variants.push(v);
+    if (v.type === "deletion") {
+      const delLen =
+        v.refBase.length > 0
+          ? v.refBase.length
+          : v.refEnd >= v.refPos
+            ? v.refEnd - v.refPos
+            : circular && refLen > 0
+              ? refLen - v.refPos + v.refEnd
+              : 1;
+      for (let d = 0; d < Math.max(1, delLen); d++) {
+        const p =
+          circular && refLen > 0
+            ? (((v.refPos + d) % refLen) + refLen) % refLen
+            : v.refPos + d;
+        if (p >= 0 && p < refLen) variantPositions.add(p);
+      }
+    } else {
+      variantPositions.add(v.refPos);
+    }
+  }
+  variants.sort((a, b) => a.refPos - b.refPos || a.id.localeCompare(b.id));
   const impactSummary = summarizeVariantImpacts(variants);
   const coverageIntervals = buildCoverageIntervals(coverageByBase);
 
@@ -663,6 +818,8 @@ export function verifySangerTraces(
   let earliestIndelOnset: number | null = null;
   let totalEvaluatedBases = 0;
   let hasSevereMixedPeaks = false;
+  let hasIsolatedHighRatioHetSnp = false;
+  let isolatedHetSnpCount = 0;
   let alignedIndelOnset: number | null = null;
   let maxAlignedMixedRate = 0;
 
@@ -679,8 +836,25 @@ export function verifySangerTraces(
       earliestIndelOnset = entry.summary.indelOnsetPosition;
     }
     if (alignedTraceIndices.has(tIdx)) {
+      const trim = computedTrims[tIdx];
+      const trace = traces[tIdx];
+      const tStart = trim?.trimStart ?? trace.trimStart;
+      const tEnd = trim?.trimEnd ?? trace.trimEnd;
+      // Flag isolated high-ratio heterozygous SNP double peaks (secondaryRatio >= 0.50 at high Phred Q >= 30
+      // in the well-trimmed interior, excluding primer-proximal dye shoulders)
+      const highConfHetPeaks = entry.summary.peaks.filter((p) => {
+        const q = trace.qualities[p.readPos] ?? 0;
+        const inInterior = p.readPos >= tStart + 10 && p.readPos < tEnd - 10;
+        return p.secondaryRatio >= 0.5 && q >= 30 && inInterior;
+      });
       const traceHasSevereMixed =
-        entry.summary.indelOnsetPosition !== null || entry.summary.mixedPeakRate >= 0.15;
+        entry.summary.indelOnsetPosition !== null ||
+        entry.summary.mixedPeakRate >= 0.15 ||
+        highConfHetPeaks.length > 0;
+      if (highConfHetPeaks.length > 0) {
+        hasIsolatedHighRatioHetSnp = true;
+        isolatedHetSnpCount += highConfHetPeaks.length;
+      }
       if (traceHasSevereMixed) {
         hasSevereMixedPeaks = true;
         if (alignments[tIdx]) {
@@ -739,7 +913,9 @@ export function verifySangerTraces(
       const mixedNote =
         alignedIndelOnset !== null
           ? `heterozygous indel decomposition detected (indel onset at pos ${alignedIndelOnset}, ${(maxAlignedMixedRate * 100).toFixed(1)}% mixed peaks)`
-          : `elevated mixed peaks detected (${(maxAlignedMixedRate * 100).toFixed(1)}% mixed peak rate)`;
+          : maxAlignedMixedRate >= 0.15
+            ? `elevated mixed peaks detected (${(maxAlignedMixedRate * 100).toFixed(1)}% mixed peak rate)`
+            : `${isolatedHetSnpCount} high-ratio heterozygous SNP double peak${isolatedHetSnpCount === 1 ? "" : "s"} detected`;
       summary =
         variants.length > 0
           ? `${variants.length} variant${variants.length === 1 ? "" : "s"} detected and ${mixedNote} across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`

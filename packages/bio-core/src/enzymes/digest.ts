@@ -51,7 +51,12 @@ function lookupEnzymeInList(
   list: readonly RestrictionEnzyme[],
 ): RestrictionEnzyme | undefined {
   const lower = name.trim().toLowerCase();
-  const stripped = lower.replace(/(?:[-_ ]?(?:hf|v\d+|fd|fastdigest))+$/i, "");
+  const stripped = lower
+    .replace(/\s*\(hf\)\s*$/i, "")
+    .replace(/(?:[-_\s]+(?:hfv\d+|hf-v\d+|hf|v\d+|fastdigest|fd))+$/i, "")
+    .replace(/^fastdigest\s+/i, "")
+    .replace(/^fd\s+/i, "")
+    .trim();
   for (const enz of list) {
     const eLower = enz.name.toLowerCase();
     if (eLower === lower || eLower === stripped) return enz;
@@ -209,7 +214,14 @@ export function findRestrictionSites(
         strand === 1 ? recStart + bottomOffset : recEndRaw - topOffset;
 
       if (topology === "linear") {
-        if (rawTopCut < 0 || rawTopCut > len || rawBottomCut < 0 || rawBottomCut > len) {
+        // Non-nicking dsDNA enzymes cannot cleave flush at a linear terminus (pos <= 0 or >= len)
+        const isNicking =
+          enzyme.enzymeClass === "Nicking" || enzyme.nickingStrand !== undefined;
+        if (
+          isNicking
+            ? rawTopCut < 0 || rawTopCut > len || rawBottomCut < 0 || rawBottomCut > len
+            : rawTopCut <= 0 || rawTopCut >= len || rawBottomCut <= 0 || rawBottomCut >= len
+        ) {
           return;
         }
       }
@@ -333,12 +345,69 @@ export interface SimulateDigestOptions {
 }
 
 /**
- * Derive the 5'->3' single-stranded overhang on the left or right end of a digested fragment.
+ * Compute the effective signed overhang offset at a cut boundary after accounting
+ * for any neighboring bottom-strand cleavages that fall inside `[topCut, bottomCut)`.
  */
-function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangEnd {
-  const oh = cut.overhang;
-  const strandMeta = cut.strand === -1 ? { strand: -1 as const } : {};
-  if (oh.type === "blunt" || oh.length === 0) {
+function computeClippedOverhangDelta(
+  cut: CutSite,
+  bottomCuts: readonly number[],
+  seqLen: number,
+  topology: Topology,
+  allowZeroClip = true,
+): number {
+  const delta = signedOverhangOffset(cut);
+  if (delta === 0) return 0;
+
+  if (delta > 0) {
+    let minDist = delta;
+    for (const b of bottomCuts) {
+      const d = topology === "circular" ? mod(b - cut.topCut, seqLen) : b - cut.topCut;
+      if ((allowZeroClip ? d >= 0 : d > 0) && d < minDist) {
+        minDist = d;
+      }
+    }
+    return minDist;
+  }
+
+  let minDist = -delta;
+  for (const b of bottomCuts) {
+    const d = topology === "circular" ? mod(cut.topCut - b, seqLen) : cut.topCut - b;
+    if ((allowZeroClip ? d >= 0 : d > 0) && d < minDist) {
+      minDist = d;
+    }
+  }
+  return -minDist;
+}
+
+/**
+ * Derive the 5'->3' single-stranded overhang on the left or right end of a digested fragment,
+ * clipping against neighboring bottom-strand cuts and fragment length.
+ */
+function makeFragmentEnd(
+  cut: CutSite,
+  side: "left" | "right",
+  seq: string,
+  topology: Topology,
+  bottomCuts: readonly number[],
+  fragLen: number,
+  includeStrand: boolean,
+  allowZeroClip = true,
+): OverhangEnd {
+  const strandMeta =
+    cut.strand === -1
+      ? { strand: -1 as const }
+      : includeStrand
+        ? { strand: cut.strand }
+        : {};
+
+  let effDelta = computeClippedOverhangDelta(cut, bottomCuts, seq.length, topology, allowZeroClip);
+  if (side === "left" && effDelta > 0 && effDelta > fragLen) {
+    effDelta = fragLen;
+  } else if (side === "right" && effDelta < 0 && -effDelta > fragLen) {
+    effDelta = -fragLen;
+  }
+
+  if (effDelta === 0) {
     return {
       type: "blunt",
       sequence: "",
@@ -347,24 +416,26 @@ function makeFragmentEnd(cut: CutSite, side: "left" | "right"): OverhangEnd {
       ...strandMeta,
     };
   }
-  if (oh.type === "5_prime") {
-    // Top strand protrudes on the left end (5'->3' = oh.sequence);
-    // Bottom strand protrudes on the right end (5'->3' = revComp(oh.sequence)).
+  if (effDelta > 0) {
+    const ohTopSeq = sliceCircular(seq, cut.topCut, cut.topCut + effDelta, topology);
+    // Top strand protrudes on the left end (5'->3' = ohTopSeq);
+    // Bottom strand protrudes on the right end (5'->3' = revComp(ohTopSeq)).
     return {
       type: "5_prime",
-      sequence: side === "left" ? oh.sequence : reverseComplement(oh.sequence, false),
-      length: oh.length,
+      sequence: side === "left" ? ohTopSeq : reverseComplement(ohTopSeq, false),
+      length: ohTopSeq.length,
       enzymeName: cut.enzymeName,
       ...strandMeta,
     };
   }
   // 3_prime overhang:
-  // Bottom strand protrudes on the left end (5'->3' = revComp(oh.sequence));
-  // Top strand protrudes on the right end (5'->3' = oh.sequence).
+  // Bottom strand protrudes on the left end (5'->3' = revComp(ohTopSeq));
+  // Top strand protrudes on the right end (5'->3' = ohTopSeq).
+  const ohTopSeq = sliceCircular(seq, cut.topCut + effDelta, cut.topCut, topology);
   return {
     type: "3_prime",
-    sequence: side === "right" ? oh.sequence : reverseComplement(oh.sequence, false),
-    length: oh.length,
+    sequence: side === "right" ? ohTopSeq : reverseComplement(ohTopSeq, false),
+    length: ohTopSeq.length,
     enzymeName: cut.enzymeName,
     ...strandMeta,
   };
@@ -399,23 +470,29 @@ export function simulateDigest(
   if (len === 0) return [];
 
   const respectMethylation = options.respectMethylation ?? true;
-  const methylationOverride: MethylationState | undefined =
-    options.methylationOverride ??
-    (respectMethylation ? undefined : { dam: false, dcm: false, cpg: false });
+  // When respectMethylation is false, disable methylation blocking via includeBlocked: true
+  // rather than forcing dam/dcm/cpg=false (which would falsely block DpnI and other
+  // modification-dependent enzymes that REQUIRE methylation).
+  const resolvedEnzymes =
+    enzymeNames.length > 0 ? resolveEnzymes(enzymeNames, options.enzymes) : [];
+  const typeIISEnzymes = new Set(
+    resolvedEnzymes.filter((e) => e.enzymeClass === "TypeIIS").map((e) => e.name),
+  );
 
   const rawCuts =
     enzymeNames.length > 0
       ? findRestrictionSites(construct, {
           enzymes: options.enzymes,
           enzymeNames,
-          includeBlocked: false,
+          includeBlocked: !respectMethylation,
           includeNicking: false,
-          methylationOverride,
+          methylationOverride: options.methylationOverride,
         })
       : [];
 
   // Filter linear edge hits whose top or bottom strand cleavage falls on/past a DNA terminus,
   // and merge cuts sharing the same `topCut` (e.g. FseI+HaeIII or EcoRI+XmnI) without emitting 0-bp fragments.
+  const activeCuts: CutSite[] = [];
   const cutGroups: MergedDigestCut[] = [];
   for (const cut of rawCuts) {
     if (
@@ -424,6 +501,7 @@ export function simulateDigest(
     ) {
       continue;
     }
+    activeCuts.push(cut);
     const last = cutGroups[cutGroups.length - 1];
     if (last && last.topCut === cut.topCut) {
       if (signedOverhangOffset(cut) < signedOverhangOffset(last.leftFragRightCut)) {
@@ -440,6 +518,8 @@ export function simulateDigest(
       });
     }
   }
+
+  const bottomCuts = activeCuts.map((c) => c.bottomCut);
 
   // Uncut construct (0 active double-strand cuts)
   if (cutGroups.length === 0) {
@@ -471,8 +551,24 @@ export function simulateDigest(
         end: group.topCut === 0 ? len : group.topCut,
         wrapsOrigin: group.topCut > 0,
         sequence: fragSeq,
-        leftEnd: makeFragmentEnd(group.rightFragLeftCut, "left"),
-        rightEnd: makeFragmentEnd(group.leftFragRightCut, "right"),
+        leftEnd: makeFragmentEnd(
+          group.rightFragLeftCut,
+          "left",
+          seq,
+          "circular",
+          bottomCuts,
+          fragSeq.length,
+          typeIISEnzymes.has(group.rightFragLeftCut.enzymeName),
+        ),
+        rightEnd: makeFragmentEnd(
+          group.leftFragRightCut,
+          "right",
+          seq,
+          "circular",
+          bottomCuts,
+          fragSeq.length,
+          typeIISEnzymes.has(group.leftFragRightCut.enzymeName),
+        ),
         leftEnzyme: group.rightFragLeftCut.enzymeName,
         rightEnzyme: group.leftFragRightCut.enzymeName,
         gcPercent: Number(gcContent(fragSeq).toFixed(2)),
@@ -497,8 +593,24 @@ export function simulateDigest(
         end,
         wrapsOrigin,
         sequence: fragSeq,
-        leftEnd: makeFragmentEnd(leftGroup.rightFragLeftCut, "left"),
-        rightEnd: makeFragmentEnd(rightGroup.leftFragRightCut, "right"),
+        leftEnd: makeFragmentEnd(
+          leftGroup.rightFragLeftCut,
+          "left",
+          seq,
+          "circular",
+          bottomCuts,
+          fragSeq.length,
+          typeIISEnzymes.has(leftGroup.rightFragLeftCut.enzymeName),
+        ),
+        rightEnd: makeFragmentEnd(
+          rightGroup.leftFragRightCut,
+          "right",
+          seq,
+          "circular",
+          bottomCuts,
+          fragSeq.length,
+          typeIISEnzymes.has(rightGroup.leftFragRightCut.enzymeName),
+        ),
         leftEnzyme: leftGroup.rightFragLeftCut.enzymeName,
         rightEnzyme: rightGroup.leftFragRightCut.enzymeName,
         gcPercent: Number(gcContent(fragSeq).toFixed(2)),
@@ -510,9 +622,13 @@ export function simulateDigest(
   // Linear construct: k distinct top-strand cut sites yield k + 1 fragments
   let prevPos = 0;
   let prevCut: CutSite | undefined;
+  let prevGroupMerged = false;
 
   for (let i = 0; i <= cutGroups.length; i++) {
     const nextGroup = i < cutGroups.length ? cutGroups[i] : undefined;
+    const nextGroupMerged =
+      nextGroup !== undefined &&
+      nextGroup.leftFragRightCut !== nextGroup.rightFragLeftCut;
     const nextPos = nextGroup ? nextGroup.topCut : len;
     const fragSeq = seq.slice(prevPos, nextPos);
 
@@ -523,9 +639,29 @@ export function simulateDigest(
       end: nextPos,
       wrapsOrigin: false,
       sequence: fragSeq,
-      leftEnd: prevCut ? makeFragmentEnd(prevCut, "left") : { ...BLUNT_END },
+      leftEnd: prevCut
+        ? makeFragmentEnd(
+            prevCut,
+            "left",
+            seq,
+            "linear",
+            bottomCuts,
+            fragSeq.length,
+            typeIISEnzymes.has(prevCut.enzymeName),
+            !prevGroupMerged,
+          )
+        : { ...BLUNT_END },
       rightEnd: nextGroup
-        ? makeFragmentEnd(nextGroup.leftFragRightCut, "right")
+        ? makeFragmentEnd(
+            nextGroup.leftFragRightCut,
+            "right",
+            seq,
+            "linear",
+            bottomCuts,
+            fragSeq.length,
+            typeIISEnzymes.has(nextGroup.leftFragRightCut.enzymeName),
+            !nextGroupMerged,
+          )
         : { ...BLUNT_END },
       leftEnzyme: prevCut?.enzymeName,
       rightEnzyme: nextGroup?.leftFragRightCut.enzymeName,
@@ -534,6 +670,7 @@ export function simulateDigest(
 
     prevPos = nextPos;
     prevCut = nextGroup?.rightFragLeftCut;
+    prevGroupMerged = nextGroupMerged;
   }
 
   return fragments;

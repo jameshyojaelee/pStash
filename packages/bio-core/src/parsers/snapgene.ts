@@ -19,6 +19,7 @@ import type {
   HistoryOperation,
   MoleculeType,
   Primer,
+  SourceFormat,
   Strand,
   Topology,
 } from "../types/construct";
@@ -363,10 +364,10 @@ function decodeFeaturesXml(
       }
       const rangeStr = segEl.attrs.range;
       if (rangeStr) {
-        const rangeMatch = /^(\d+)-(\d+)$/.exec(rangeStr.trim());
+        const rangeMatch = /^(\d+)(?:-(\d+))?$/.exec(rangeStr.trim());
         if (rangeMatch) {
           const s1 = parseInt(rangeMatch[1], 10);
-          const e1 = parseInt(rangeMatch[2], 10);
+          const e1 = rangeMatch[2] !== undefined ? parseInt(rangeMatch[2], 10) : s1;
           segments.push(...normalizeOneBasedRange(s1, e1, seqLen, circular));
         }
       }
@@ -454,11 +455,7 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
     const nonSimplifiedSites = allSites.filter((s) => s.attrs.simplified !== "1");
     const sites = nonSimplifiedSites.length > 0 ? nonSimplifiedSites : allSites;
 
-    let start = 0;
-    let end = Math.min(sequence.length, seqLen);
-    let strand: 1 | -1 = 1;
-    let tailLength: number | undefined;
-    let tmAttr = el.attrs.meltingTemperature
+    const baseTmAttr = el.attrs.meltingTemperature
       ? parseFloat(el.attrs.meltingTemperature)
       : undefined;
 
@@ -482,63 +479,119 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
         return true;
       };
 
-      const siteIdx = Math.max(0, sites.findIndex(meetsHybParams));
-      const site = sites[siteIdx];
-      const loc = site.attrs.location;
-      if (loc) {
-        const m = /^(\d+)-(\d+)$/.exec(loc.trim());
-        if (m) {
-          start = Math.max(0, parseInt(m[1], 10) - 1);
-          end = Math.min(seqLen || parseInt(m[2], 10), parseInt(m[2], 10));
+      // Group contiguous same-strand origin-wrapping BindingSite pairs (`s0-(seqLen-1)` + `0-e2`)
+      interface ResolvedSite {
+        site: XmlElementNode;
+        start: number;
+        end: number;
+        strand: 1 | -1;
+        tm?: number;
+        tailLength?: number;
+        passesHyb: boolean;
+      }
+      const resolvedSites: ResolvedSite[] = [];
+      for (let sIdx = 0; sIdx < sites.length; sIdx++) {
+        const site = sites[sIdx];
+        let start = 0;
+        let end = Math.min(sequence.length, seqLen);
+        const loc = site.attrs.location;
+        if (loc) {
+          const m = /^(\d+)-(\d+)$/.exec(loc.trim());
+          if (m) {
+            // SnapGene <BindingSite location="s-e"> is 0-based inclusive (e.g. "0-62" => [0,63), "3921-0" => [3921,1))
+            const s0 = parseInt(m[1], 10);
+            const e0 = parseInt(m[2], 10);
+            start = Math.max(0, s0);
+            end = seqLen > 0 ? Math.min(seqLen, e0 + 1) : e0 + 1;
+          }
         }
-      }
-      // If an origin-wrapping primer was encoded as two contiguous same-strand BindingSite elements
-      // (`s1-seqLen` followed by `1-e2`), merge them back into a wrapping [start, end) pair.
-      // Never merge off-target BindingSites on a different strand.
-      const nextSite = sites[siteIdx + 1];
-      if (nextSite && seqLen > 0) {
-        const sameStrand =
-          (nextSite.attrs.boundStrand ?? "0") === (site.attrs.boundStrand ?? "0");
-        const loc2 = nextSite.attrs.location;
-        const m2 = loc2 ? /^(\d+)-(\d+)$/.exec(loc2.trim()) : null;
-        if (sameStrand && m2 && end === seqLen && parseInt(m2[1], 10) === 1) {
-          end = Math.min(seqLen, parseInt(m2[2], 10));
+        const nextSite = sites[sIdx + 1];
+        if (nextSite && seqLen > 0) {
+          const sameStrand =
+            (nextSite.attrs.boundStrand ?? "0") === (site.attrs.boundStrand ?? "0");
+          const loc2 = nextSite.attrs.location;
+          const m2 = loc2 ? /^(\d+)-(\d+)$/.exec(loc2.trim()) : null;
+          if (sameStrand && m2 && end === seqLen && parseInt(m2[1], 10) === 0) {
+            end = Math.min(seqLen, parseInt(m2[2], 10) + 1);
+            sIdx++; // consume merged second half of origin-wrapping binding site
+          }
         }
-      }
-      if (site.attrs.meltingTemperature !== undefined) {
-        const siteTm = parseFloat(site.attrs.meltingTemperature);
-        if (!Number.isNaN(siteTm)) tmAttr = siteTm;
-      }
-      const bs = site.attrs.boundStrand;
-      if (bs === "1" || bs === "-1" || bs === "bottom") {
-        strand = -1;
-      } else {
-        strand = 1;
-      }
-      const annealed = site.attrs.annealedBases;
-      if (annealed && annealed.length < sequence.length) {
-        tailLength = sequence.length - annealed.length;
-      }
-    } else if (el.attrs.hybridizedRange) {
-      const m = /^(\d+)-(\d+)$/.exec(el.attrs.hybridizedRange.trim());
-      if (m) {
-        start = Math.max(0, parseInt(m[1], 10) - 1);
-        end = Math.min(seqLen || parseInt(m[2], 10), parseInt(m[2], 10));
-      }
-    }
+        let tmAttr = baseTmAttr;
+        if (site.attrs.meltingTemperature !== undefined) {
+          const siteTm = parseFloat(site.attrs.meltingTemperature);
+          if (!Number.isNaN(siteTm)) tmAttr = siteTm;
+        }
+        const bs = site.attrs.boundStrand;
+        const strand: 1 | -1 =
+          bs === "1" || bs === "-1" || bs === "bottom" ? -1 : 1;
+        const annealed = site.attrs.annealedBases;
+        const tailLength =
+          annealed && annealed.length < sequence.length
+            ? sequence.length - annealed.length
+            : undefined;
 
-    primers.push({
-      id: makeSlugId("primer", name, idx),
-      name,
-      sequence,
-      start,
-      end,
-      strand,
-      ...(tailLength !== undefined && tailLength > 0 ? { tailLength } : {}),
-      ...(tmAttr !== undefined && !Number.isNaN(tmAttr) ? { tm: tmAttr } : {}),
-      color,
-      ...(description ? { notes: description } : {}),
-    });
+        resolvedSites.push({
+          site,
+          start,
+          end,
+          strand,
+          tm: tmAttr,
+          tailLength,
+          passesHyb: meetsHybParams(site),
+        });
+      }
+
+      const passing = resolvedSites.filter((r) => r.passesHyb);
+      const chosen = passing.length > 0 ? passing : [resolvedSites[0]];
+      const seenCoords = new Set<string>();
+      let emittedForPrimer = 0;
+
+      for (const r of chosen) {
+        const coordKey = `${r.start}:${r.end}:${r.strand}`;
+        if (seenCoords.has(coordKey)) continue;
+        seenCoords.add(coordKey);
+        const id =
+          emittedForPrimer === 0
+            ? makeSlugId("primer", name, idx)
+            : `${makeSlugId("primer", name, idx)}-site-${emittedForPrimer}`;
+        emittedForPrimer++;
+        primers.push({
+          id,
+          name,
+          sequence,
+          start: r.start,
+          end: r.end,
+          strand: r.strand,
+          ...(r.tailLength !== undefined && r.tailLength > 0 ? { tailLength: r.tailLength } : {}),
+          ...(r.tm !== undefined && !Number.isNaN(r.tm) ? { tm: r.tm } : {}),
+          color,
+          ...(description ? { notes: description } : {}),
+        });
+      }
+    } else {
+      let start = 0;
+      let end = Math.min(sequence.length, seqLen);
+      if (el.attrs.hybridizedRange) {
+        const m = /^(\d+)-(\d+)$/.exec(el.attrs.hybridizedRange.trim());
+        if (m) {
+          const s0 = parseInt(m[1], 10);
+          const e0 = parseInt(m[2], 10);
+          start = Math.max(0, s0);
+          end = seqLen > 0 ? Math.min(seqLen, e0 + 1) : e0 + 1;
+        }
+      }
+      primers.push({
+        id: makeSlugId("primer", name, idx),
+        name,
+        sequence,
+        start,
+        end,
+        strand: 1,
+        ...(baseTmAttr !== undefined && !Number.isNaN(baseTmAttr) ? { tm: baseTmAttr } : {}),
+        color,
+        ...(description ? { notes: description } : {}),
+      });
+    }
   }
 
   return primers;
@@ -548,6 +601,7 @@ function decodeNotesXml(xml: string): {
   uuid?: string;
   description?: string;
   customMapLabel?: string;
+  useCustomMapLabel?: boolean;
   createdAt?: string;
   updatedAt?: string;
   confirmedExperimentally?: boolean;
@@ -558,6 +612,11 @@ function decodeNotesXml(xml: string): {
   const rawDesc = getTagText(xml, "Description");
   const rawComments = getTagText(xml, "Comments");
   const customMapLabel = getTagText(xml, "CustomMapLabel");
+  const useCustomMapLabelRaw = getTagText(xml, "UseCustomMapLabel");
+  const useCustomMapLabel =
+    useCustomMapLabelRaw === undefined
+      ? true
+      : useCustomMapLabelRaw !== "0" && useCustomMapLabelRaw.toLowerCase() !== "false";
   const createdAt = getTagText(xml, "Created");
   const updatedAt = getTagText(xml, "LastModified");
   const confirmed = getTagText(xml, "ConfirmedExperimentally");
@@ -574,6 +633,7 @@ function decodeNotesXml(xml: string): {
     ...(uuid ? { uuid } : {}),
     ...(descClean ? { description: descClean } : commentsClean ? { description: commentsClean } : {}),
     ...(labelClean ? { customMapLabel: labelClean } : {}),
+    useCustomMapLabel,
     ...(createdAt ? { createdAt } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     confirmedExperimentally: confirmed === "1" || confirmed === "true",
@@ -610,116 +670,175 @@ function mapSnapGeneOperation(op?: string): HistoryOperation {
 function decodeHistoryTreeXml(xml: string): CloningHistoryNode[] {
   const nodes: CloningHistoryNode[] = [];
 
-  function walk(fragment: string): string[] {
-    const nodeEls = extractTopLevelElements(fragment, "Node");
-    const ids: string[] = [];
-    for (const el of nodeEls) {
-      const id = el.attrs.ID
-        ? el.attrs.ID.startsWith("sg-node-")
-          ? el.attrs.ID
-          : `sg-node-${el.attrs.ID}`
-        : makeSlugId("sg-node", el.attrs.name ?? "step", nodes.length);
-      ids.push(id);
-
-      // Extract child <Node> elements inside <InputSeq> or directly inside <Node>
-      const inputSeqEls = extractTopLevelElements(el.body, "InputSeq");
-      const parentIds: string[] = [];
-      const parentNames: string[] = [];
-      if (inputSeqEls.length > 0) {
-        for (const inp of inputSeqEls) {
-          const childNodes = extractTopLevelElements(inp.body, "Node");
-          if (childNodes.length > 0) {
-            for (const c of childNodes) {
-              if (c.attrs.name) parentNames.push(c.attrs.name);
-            }
-            parentIds.push(...walk(inp.body));
-          } else {
-            // Self-closing <InputSeq refID="..." name="..."/> DAG parent link
-            const refId = inp.attrs.refID ?? inp.attrs.ID;
-            if (refId) {
-              parentIds.push(refId.startsWith("sg-node-") ? refId : `sg-node-${refId}`);
-            }
-            if (inp.attrs.name) {
-              parentNames.push(inp.attrs.name);
-            }
-          }
-        }
-      } else {
-        // Direct nested <Node> children (only when no <InputSeq> wrapper exists, avoiding duplication)
-        const directChildren = extractTopLevelElements(el.body, "Node");
-        for (const dc of directChildren) {
-          if (dc.attrs.name) parentNames.push(dc.attrs.name);
-        }
-        if (directChildren.length > 0) {
-          parentIds.push(...walk(el.body));
-        }
-      }
-
-      // Extract optional <SourceSpan> provenance ranges
-      const sourceSpanEls = extractTopLevelElements(el.body, "SourceSpan");
-      const sourceSpans: NonNullable<CloningHistoryNode["sourceSpans"]> = [];
-      for (const sp of sourceSpanEls) {
-        const parentId = sp.attrs.parentId;
-        const parentName = sp.attrs.parentName ?? parentId ?? "";
-        const pStart = parseInt(sp.attrs.parentStart ?? "", 10);
-        const pEnd = parseInt(sp.attrs.parentEnd ?? "", 10);
-        const cStart = parseInt(sp.attrs.childStart ?? "", 10);
-        const cEnd = parseInt(sp.attrs.childEnd ?? "", 10);
-        if (
-          parentId &&
-          !Number.isNaN(pStart) &&
-          !Number.isNaN(pEnd) &&
-          !Number.isNaN(cStart) &&
-          !Number.isNaN(cEnd)
-        ) {
-          sourceSpans.push({
-            parentId,
-            parentName,
-            parentStart: pStart,
-            parentEnd: pEnd,
-            childStart: cStart,
-            childEnd: cEnd,
-            ...(sp.attrs.inverted === "1" ? { inverted: true } : {}),
-            ...(sp.attrs.color ? { color: sp.attrs.color } : {}),
-          });
-        }
-      }
-
-      // Extract enzymes and oligos mentioned in this node
-      const enzymesUsed: string[] = [];
-      const enzymeEls = extractTopLevelElements(el.body, "Enzyme");
-      for (const enz of enzymeEls) {
-        if (enz.attrs.name) enzymesUsed.push(enz.attrs.name);
-      }
-      const primersUsed: string[] = [];
-      const oligoEls = extractTopLevelElements(el.body, "Oligo");
-      for (const ol of oligoEls) {
-        if (ol.attrs.name) primersUsed.push(ol.attrs.name);
-      }
-
-      const op = mapSnapGeneOperation(el.attrs.operation);
-      const summary =
-        el.attrs.summary ||
-        (el.attrs.operation
-          ? `${el.attrs.operation}: ${el.attrs.name ?? "construct"}`
-          : `SnapGene node: ${el.attrs.name ?? id}`);
-
-      nodes.push({
-        id,
-        timestamp: el.attrs.timestamp || new Date().toISOString(),
-        operation: op,
-        summary,
-        parentIds,
-        ...(parentNames.length > 0 ? { parentNames } : {}),
-        ...(enzymesUsed.length > 0 ? { enzymesUsed } : {}),
-        ...(primersUsed.length > 0 ? { primersUsed } : {}),
-        ...(sourceSpans.length > 0 ? { sourceSpans } : {}),
-      });
-    }
-    return ids;
+  interface NodeFrame {
+    id: string;
+    name?: string;
+    operation?: string;
+    timestamp?: string;
+    summary?: string;
+    parentIds: string[];
+    parentNames: string[];
+    enzymesUsed: string[];
+    primersUsed: string[];
+    sourceSpans: NonNullable<CloningHistoryNode["sourceSpans"]>;
   }
 
-  walk(xml);
+  const stack: NodeFrame[] = [];
+  let nodeCounter = 0;
+
+  const finalizeFrame = (frame: NodeFrame) => {
+    const op = mapSnapGeneOperation(frame.operation);
+    const summary =
+      frame.summary ||
+      (frame.operation
+        ? `${frame.operation}: ${frame.name ?? "construct"}`
+        : `SnapGene node: ${frame.name ?? frame.id}`);
+    nodes.push({
+      id: frame.id,
+      timestamp: frame.timestamp || new Date().toISOString(),
+      operation: op,
+      summary,
+      parentIds: frame.parentIds,
+      ...(frame.parentNames.length > 0 ? { parentNames: frame.parentNames } : {}),
+      ...(frame.enzymesUsed.length > 0 ? { enzymesUsed: frame.enzymesUsed } : {}),
+      ...(frame.primersUsed.length > 0 ? { primersUsed: frame.primersUsed } : {}),
+      ...(frame.sourceSpans.length > 0 ? { sourceSpans: frame.sourceSpans } : {}),
+    });
+  };
+
+  let pos = 0;
+  const len = xml.length;
+  while (pos < len) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) break;
+    if (xml.startsWith("<!--", lt)) {
+      const end = xml.indexOf("-->", lt + 4);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const end = xml.indexOf("]]>", lt + 9);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    if (xml[lt + 1] === "?") {
+      const end = xml.indexOf("?>", lt + 2);
+      pos = end === -1 ? len : end + 2;
+      continue;
+    }
+
+    const isClose = xml[lt + 1] === "/";
+    const nameStart = isClose ? lt + 2 : lt + 1;
+    let nameEnd = nameStart;
+    while (nameEnd < len) {
+      const ch = xml[nameEnd];
+      if (
+        ch === ">" ||
+        ch === "/" ||
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\r" ||
+        ch === "\n"
+      ) {
+        break;
+      }
+      nameEnd++;
+    }
+    const tagEnd = findTagEnd(xml, nameEnd);
+    if (tagEnd === -1) break;
+    const tagName = xml.slice(nameStart, nameEnd);
+    const rawHeader = xml.slice(nameEnd, tagEnd);
+    const selfClosing = !isClose && rawHeader.trimEnd().endsWith("/");
+    pos = tagEnd + 1;
+
+    if (isClose) {
+      if (tagName === "Node" && stack.length > 0) {
+        finalizeFrame(stack.pop()!);
+      }
+      continue;
+    }
+
+    if (tagName === "Node") {
+      const attrs = parseXmlAttrs(selfClosing ? rawHeader.slice(0, -1) : rawHeader);
+      const id = attrs.ID
+        ? attrs.ID.startsWith("sg-node-")
+          ? attrs.ID
+          : `sg-node-${attrs.ID}`
+        : makeSlugId("sg-node", attrs.name ?? "step", nodeCounter++);
+      if (stack.length > 0) {
+        const enclosing = stack[stack.length - 1];
+        enclosing.parentIds.push(id);
+        if (attrs.name) enclosing.parentNames.push(attrs.name);
+      }
+      const frame: NodeFrame = {
+        id,
+        name: attrs.name,
+        operation: attrs.operation,
+        timestamp: attrs.timestamp,
+        summary: attrs.summary,
+        parentIds: [],
+        parentNames: [],
+        enzymesUsed: [],
+        primersUsed: [],
+        sourceSpans: [],
+      };
+      if (selfClosing) {
+        finalizeFrame(frame);
+      } else {
+        stack.push(frame);
+      }
+      continue;
+    }
+
+    if (stack.length === 0) continue;
+    const current = stack[stack.length - 1];
+
+    if (tagName === "InputSeq" && selfClosing) {
+      const attrs = parseXmlAttrs(rawHeader.slice(0, -1));
+      const refId = attrs.refID ?? attrs.ID;
+      if (refId) {
+        current.parentIds.push(refId.startsWith("sg-node-") ? refId : `sg-node-${refId}`);
+      }
+      if (attrs.name) current.parentNames.push(attrs.name);
+    } else if (tagName === "SourceSpan") {
+      const attrs = parseXmlAttrs(selfClosing ? rawHeader.slice(0, -1) : rawHeader);
+      const parentId = attrs.parentId;
+      const parentName = attrs.parentName ?? parentId ?? "";
+      const pStart = parseInt(attrs.parentStart ?? "", 10);
+      const pEnd = parseInt(attrs.parentEnd ?? "", 10);
+      const cStart = parseInt(attrs.childStart ?? "", 10);
+      const cEnd = parseInt(attrs.childEnd ?? "", 10);
+      if (
+        parentId &&
+        !Number.isNaN(pStart) &&
+        !Number.isNaN(pEnd) &&
+        !Number.isNaN(cStart) &&
+        !Number.isNaN(cEnd)
+      ) {
+        current.sourceSpans.push({
+          parentId,
+          parentName,
+          parentStart: pStart,
+          parentEnd: pEnd,
+          childStart: cStart,
+          childEnd: cEnd,
+          ...(attrs.inverted === "1" ? { inverted: true } : {}),
+          ...(attrs.color ? { color: attrs.color } : {}),
+        });
+      }
+    } else if (tagName === "Enzyme") {
+      const attrs = parseXmlAttrs(selfClosing ? rawHeader.slice(0, -1) : rawHeader);
+      if (attrs.name) current.enzymesUsed.push(attrs.name);
+    } else if (tagName === "Oligo") {
+      const attrs = parseXmlAttrs(selfClosing ? rawHeader.slice(0, -1) : rawHeader);
+      if (attrs.name) current.primersUsed.push(attrs.name);
+    }
+  }
+
+  while (stack.length > 0) {
+    finalizeFrame(stack.pop()!);
+  }
+
   return nodes;
 }
 
@@ -873,15 +992,24 @@ export function parseSnapGeneDetailed(
                 seqRawBytes = decompressed;
               }
             }
-          } catch {
-            // Preserve raw packet verbatim if payload uses an unknown proprietary compression
-            preservedPackets.push({
-              packetType,
-              payloadBase64: bytesToBase64(payload),
-            });
+          } catch (err) {
+            if (sequence.length > 0) {
+              // Non-compressed auxiliary 0x01 packet alongside an already-parsed 0x00 DNA packet:
+              // preserve verbatim for lossless round-trip instead of aborting.
+              preservedPackets.push({
+                packetType: 0x01,
+                payloadBase64: bytesToBase64(payload),
+              });
+              break;
+            }
+            throw new Error(
+              `Failed to decompress SnapGene compressed DNA packet (0x01): ${err instanceof Error ? err.message : String(err)}`
+            );
           }
 
-          if (seqRawBytes) {
+          if (!seqRawBytes) {
+            throw new Error("Failed to decompress SnapGene compressed DNA packet (0x01)");
+          }
             if (prop !== undefined) {
               flags.circular = (prop & 0x01) !== 0;
               flags.doubleStranded = (prop & 0x02) !== 0;
@@ -896,7 +1024,8 @@ export function parseSnapGeneDetailed(
             } else {
               moleculeType = flags.doubleStranded ? "dsDNA" : "ssDNA";
             }
-          }
+        } else {
+          throw new Error("Invalid SnapGene compressed DNA packet (0x01): payload too short");
         }
         break;
       }
@@ -934,14 +1063,45 @@ export function parseSnapGeneDetailed(
       case 0x06:
         notesXml = decodeUtf8(payload);
         break;
-      case 0x07:
-        historyXml = decodeUtf8(payload);
+      case 0x07: {
+        // SnapGene v6+ stores 0x07 HistoryTree as XZ-compressed XML (magic FD 37 7A 58 5A 00).
+        // Preserve binary/XZ 0x07 verbatim so writeSnapGene never destroys it and orphans 0x0b blobs.
+        const isXz =
+          payload.length >= 6 &&
+          payload[0] === 0xfd &&
+          payload[1] === 0x37 &&
+          payload[2] === 0x7a &&
+          payload[3] === 0x58 &&
+          payload[4] === 0x5a &&
+          payload[5] === 0x00;
+        if (isXz) {
+          preservedPackets.push({
+            packetType,
+            payloadBase64: bytesToBase64(payload),
+          });
+        } else {
+          const decoded = decodeUtf8(payload);
+          if (decoded.includes("<HistoryTree") || decoded.includes("<Node")) {
+            historyXml = decoded;
+          } else {
+            preservedPackets.push({
+              packetType,
+              payloadBase64: bytesToBase64(payload),
+            });
+          }
+        }
         break;
+      }
       case 0x11: {
-        // Oligos packet: decode primers into construct.primers and do NOT also preserve
-        // verbatim once decoded, preventing deleted/edited primers from resurrecting on roundtrip.
+        // Real SnapGene packet 0x11 is `<AlignableSequences>` XML; synthetic tests may also pass `<Primers>` XML.
         const text = decodeUtf8(payload);
-        if (text.includes("<Primer") || text.includes("<Oligo")) {
+        if (text.includes("<AlignableSequences")) {
+          alignmentsXml = text;
+          preservedPackets.push({
+            packetType,
+            payloadBase64: bytesToBase64(payload),
+          });
+        } else if (text.includes("<Primer")) {
           oligosXml = text;
         } else {
           preservedPackets.push({
@@ -951,9 +1111,22 @@ export function parseSnapGeneDetailed(
         }
         break;
       }
-      case 0x10:
+      case 0x10: {
+        // Real SnapGene packet 0x10 is binary ZTR aligned trace data; avoid UTF-8 decoding binary bytes.
+        if (payload.length > 0 && payload[0] === 0x3c /* '<' */) {
+          const text = decodeUtf8(payload);
+          if (text.includes("<AlignableSequences") || text.includes("<Sequence ")) {
+            alignmentsXml = text;
+          }
+        }
+        preservedPackets.push({
+          packetType,
+          payloadBase64: bytesToBase64(payload),
+        });
+        break;
+      }
       case 0x14: {
-        // AlignableSequences / Alignments / CustomDNAColors: parse alignments if present AND preserve verbatim
+        // CustomDNAColors / auxiliary XML: parse alignments if present AND preserve verbatim
         const text = decodeUtf8(payload);
         if (text.includes("<AlignableSequences") || text.includes("<Sequence ")) {
           alignmentsXml = text;
@@ -983,8 +1156,13 @@ export function parseSnapGeneDetailed(
     );
   }
 
-  const notes = notesXml ? decodeNotesXml(notesXml) : { tags: [] as string[] };
-  const name = notes.customMapLabel || fileStem(filename) || "SnapGene Construct";
+  const notes = notesXml ? decodeNotesXml(notesXml) : { tags: [] as string[], useCustomMapLabel: true };
+  const name =
+    (notes.useCustomMapLabel !== false ? notes.customMapLabel : undefined) ||
+    fileStem(filename) ||
+    "SnapGene Construct";
+  const sourceFormat: SourceFormat =
+    moleculeType === "protein" ? ("prot" as SourceFormat) : "dna";
 
   const construct = createBaseConstruct({
     id: notes.uuid || makeSlugId("sg", name),
@@ -993,7 +1171,7 @@ export function parseSnapGeneDetailed(
     sequence,
     topology,
     moleculeType,
-    sourceFormat: "dna",
+    sourceFormat,
     createdAt: notes.createdAt,
     updatedAt: notes.updatedAt,
     tags: [...notes.tags],
@@ -1036,10 +1214,10 @@ export function parseSnapGeneDetailed(
   if (oligosXml) {
     const extraPrimers = decodePrimersXml(oligosXml, sequence.length);
     const seen = new Set(
-      construct.primers.map((p) => `${p.name}::${p.sequence}`)
+      construct.primers.map((p) => `${p.name}::${p.sequence}::${p.start}::${p.end}::${p.strand}`)
     );
     for (const ep of extraPrimers) {
-      const key = `${ep.name}::${ep.sequence}`;
+      const key = `${ep.name}::${ep.sequence}::${ep.start}::${ep.end}::${ep.strand}`;
       if (!seen.has(key)) {
         seen.add(key);
         construct.primers.push(ep);
@@ -1148,38 +1326,47 @@ function encodePrimersXml(
   seqLen = 0,
   circular = false
 ): string {
-  const lines: string[] = ['<Primers>'];
+  // Group multi-binding-site entries sharing the same (name, sequence) into one <Primer>
+  const grouped = new Map<string, Primer[]>();
   for (const p of primers) {
-    const boundStrand = p.strand === -1 ? "1" : "0";
-    const start1 = p.start + 1;
-    const isWrapping = circular && seqLen > 0 && p.start > p.end && p.end > 0;
-    const end1 = isWrapping ? p.end : Math.max(start1, p.end);
-    const annealed =
-      p.tailLength && p.tailLength > 0 && p.tailLength < p.sequence.length
-        ? p.sequence.slice(p.tailLength)
-        : p.sequence;
+    const key = `${p.name}\0${p.sequence}`;
+    const list = grouped.get(key);
+    if (list) list.push(p);
+    else grouped.set(key, [p]);
+  }
+
+  const lines: string[] = ['<Primers>'];
+  for (const group of grouped.values()) {
+    const first = group[0];
+    // SnapGene <BindingSite location="s-e"> and hybridizedRange are 0-based inclusive
+    const firstStart0 = Math.max(0, first.start);
+    const firstWrap = circular && seqLen > 0 && first.start > first.end && first.end > 0;
+    const firstEnd0 = firstWrap ? first.end - 1 : Math.max(firstStart0, first.end - 1);
     const attrs = [
-      `name="${escapeXml(p.name)}"`,
-      `sequence="${escapeXml(p.sequence)}"`,
-      `hybridizedRange="${start1}-${end1}"`,
-      p.color ? `color="${escapeXml(p.color)}"` : "",
-      p.notes ? `description="${escapeXml(p.notes)}"` : "",
-      p.tm !== undefined ? `meltingTemperature="${p.tm.toFixed(1)}"` : "",
+      `name="${escapeXml(first.name)}"`,
+      `sequence="${escapeXml(first.sequence)}"`,
+      `hybridizedRange="${firstStart0}-${firstEnd0}"`,
+      first.color ? `color="${escapeXml(first.color)}"` : "",
+      first.notes ? `description="${escapeXml(first.notes)}"` : "",
+      first.tm !== undefined ? `meltingTemperature="${first.tm.toFixed(1)}"` : "",
     ]
       .filter(Boolean)
       .join(" ");
 
     lines.push(`  <Primer ${attrs}>`);
-    if (isWrapping) {
+    for (const p of group) {
+      const boundStrand = p.strand === -1 ? "1" : "0";
+      const start0 = Math.max(0, p.start);
+      const isWrapping = circular && seqLen > 0 && p.start > p.end && p.end > 0;
+      const end0 = isWrapping ? p.end - 1 : Math.max(start0, p.end - 1);
+      const annealed =
+        p.tailLength && p.tailLength > 0 && p.tailLength < p.sequence.length
+          ? p.sequence.slice(p.tailLength)
+          : p.sequence;
+      const siteTm =
+        p.tm !== undefined ? ` meltingTemperature="${p.tm.toFixed(1)}"` : "";
       lines.push(
-        `    <BindingSite location="${start1}-${seqLen}" boundStrand="${boundStrand}" annealedBases="${escapeXml(annealed)}"/>`
-      );
-      lines.push(
-        `    <BindingSite location="1-${p.end}" boundStrand="${boundStrand}"/>`
-      );
-    } else {
-      lines.push(
-        `    <BindingSite location="${start1}-${end1}" boundStrand="${boundStrand}" annealedBases="${escapeXml(annealed)}"/>`
+        `    <BindingSite location="${start0}-${end0}" boundStrand="${boundStrand}" annealedBases="${escapeXml(annealed)}"${siteTm}/>`
       );
     }
     lines.push("  </Primer>");
@@ -1363,8 +1550,9 @@ export function writeSnapGene(
   // 5. Notes XML (0x06)
   packets.push(makeTlvPacket(0x06, encodeUtf8(encodeNotesXml(construct))));
 
-  // 6. History Tree XML (0x07)
-  if (construct.history.length > 0) {
+  // 6. History Tree XML (0x07) — if construct.history is empty, preserve any opaque/XZ 0x07 packet verbatim
+  const regeneratedHistory = construct.history.length > 0;
+  if (regeneratedHistory) {
     packets.push(makeTlvPacket(0x07, encodeUtf8(encodeHistoryTreeXml(construct))));
   }
 
@@ -1372,6 +1560,10 @@ export function writeSnapGene(
   const preserved = construct.metadata.preservedSnapGenePackets;
   if (preserved && preserved.length > 0) {
     for (const pkt of preserved) {
+      if (pkt.packetType === 0x07 && !regeneratedHistory) {
+        packets.push(makeTlvPacket(pkt.packetType, base64ToBytes(pkt.payloadBase64)));
+        continue;
+      }
       if (REGENERATED_PACKETS.has(pkt.packetType)) continue;
       packets.push(makeTlvPacket(pkt.packetType, base64ToBytes(pkt.payloadBase64)));
     }

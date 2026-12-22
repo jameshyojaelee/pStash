@@ -40,14 +40,19 @@ export function boothMinimalRotation(input: string): string {
   return ss.slice(k, k + n);
 }
 
+const ZERO_WIDTH_UNICODE_RE = /[\u200B-\u200D\u2060\uFEFF]/g;
+
 /**
- * Normalize sequence whitespace/casing prior to hashing.
+ * Normalize sequence whitespace/casing/zero-width Unicode prior to hashing.
  */
 export function normalizeSequenceForHash(
   seq: string,
   moleculeType: MoleculeType = "dsDNA"
 ): string {
-  const cleaned = seq.replace(/[\s\d*.-]+/g, "").toUpperCase();
+  const cleaned = seq
+    .replace(ZERO_WIDTH_UNICODE_RE, "")
+    .replace(/[\s\d*.-]+/g, "")
+    .toUpperCase();
   if (moleculeType === "dsDNA" || moleculeType === "ssDNA") {
     return cleaned.replace(/U/g, "T");
   }

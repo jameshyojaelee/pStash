@@ -1,0 +1,25 @@
+[package]
+name = "tauri-plugin-pstash"
+version = "0.2.1"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Decoupled Tauri v2 plugin for pStash (Open Science Infra iOS/iPadOS Studio Module)"
+links = "tauri-plugin-pstash"
+
+[lib]
+name = "tauri_plugin_pstash"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = { version = "2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "charset", "http2"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+url = "2"
+base64 = "0.22"

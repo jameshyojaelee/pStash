@@ -57,6 +57,13 @@ export type WebSocketFactory = (
   protocols?: string | string[],
 ) => WebSocketLike;
 
+export interface DeadLetterEntry {
+  entry: OutboxEntry;
+  status: number;
+  error: string;
+  deadLetteredAt: string;
+}
+
 export interface SyncClientOptions {
   baseUrl: string;
   wsUrl?: string;
@@ -76,6 +83,7 @@ export interface SyncClientOptions {
   onDocumentUpdated?: (doc: LocalDocumentSnapshot) => void;
   onPresenceUpdated?: (docId: string, presence: PresenceEntry[]) => void;
   onConflict?: (conflict: SequenceConflict) => void;
+  onDeadLetter?: (item: DeadLetterEntry) => void;
   onConnectionStateChange?: (
     state: "disconnected" | "connecting" | "connected" | "reconnecting",
   ) => void;
@@ -84,6 +92,7 @@ export interface SyncClientOptions {
 export interface SyncFlushResult {
   pushed: number;
   failed: number;
+  deadLettered: number;
   remaining: number;
   errors: Array<{ entryId: string; status?: number; message: string }>;
 }
@@ -131,89 +140,295 @@ function compareStamp(
   return a.clientId < b.clientId ? -1 : 1;
 }
 
-function detectThreeWayConflictSimple(
+interface SequenceHunk {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+function findBestSequenceAnchor(
+  baseMid: string,
+  targetMid: string,
+): { basePos: number; targetPos: number; length: number } | null {
+  const minLen = Math.min(baseMid.length, targetMid.length);
+  if (minLen < 16) return null;
+
+  const maxLen = Math.max(baseMid.length, targetMid.length);
+  const k = maxLen >= 8192 ? 24 : maxLen >= 512 ? 16 : 10;
+  if (minLen < k) return null;
+
+  const stride = maxLen >= 8192 ? 12 : maxLen >= 512 ? 4 : 1;
+
+  const uniqueTargetPos = new Map<string, number>();
+  for (let j = 0; j <= targetMid.length - k; j += stride) {
+    const kmer = targetMid.slice(j, j + k);
+    const prev = uniqueTargetPos.get(kmer);
+    if (prev === undefined) {
+      uniqueTargetPos.set(kmer, j);
+    } else if (prev !== -1) {
+      uniqueTargetPos.set(kmer, -1);
+    }
+  }
+
+  let bestBase = -1;
+  let bestTarget = -1;
+  let bestLen = 0;
+  let bestDiagDist = Number.POSITIVE_INFINITY;
+
+  const considerCandidate = (i: number, j: number): number => {
+    let bStart = i;
+    let tStart = j;
+    while (
+      bStart > 0 &&
+      tStart > 0 &&
+      baseMid[bStart - 1] === targetMid[tStart - 1]
+    ) {
+      bStart--;
+      tStart--;
+    }
+    let bEnd = i + k;
+    let tEnd = j + k;
+    while (
+      bEnd < baseMid.length &&
+      tEnd < targetMid.length &&
+      baseMid[bEnd] === targetMid[tEnd]
+    ) {
+      bEnd++;
+      tEnd++;
+    }
+    const matchLen = bEnd - bStart;
+    const diagDist = Math.abs(
+      bStart / baseMid.length - tStart / targetMid.length,
+    );
+    if (
+      matchLen > bestLen ||
+      (matchLen === bestLen && diagDist < bestDiagDist)
+    ) {
+      bestLen = matchLen;
+      bestBase = bStart;
+      bestTarget = tStart;
+      bestDiagDist = diagDist;
+    }
+    return bEnd;
+  };
+
+  let i = 0;
+  const limit = baseMid.length - k;
+  while (i <= limit) {
+    const j = uniqueTargetPos.get(baseMid.slice(i, i + k));
+    if (j === undefined || j === -1) {
+      i++;
+      continue;
+    }
+    const bEnd = considerCandidate(i, j);
+    i = Math.max(i + 1, bEnd);
+  }
+
+  if (bestLen < k) {
+    const delta = targetMid.length - baseMid.length;
+    const diagonals = delta === 0 ? [0] : [0, delta, Math.round(delta / 2)];
+    for (const d of diagonals) {
+      let b = Math.max(0, -d);
+      const bMax = Math.min(baseMid.length, targetMid.length - d);
+      while (b < bMax) {
+        if (baseMid[b] !== targetMid[b + d]) {
+          b++;
+          continue;
+        }
+        const runStart = b;
+        while (b < bMax && baseMid[b] === targetMid[b + d]) {
+          b++;
+        }
+        const runLen = b - runStart;
+        const tStart = runStart + d;
+        const diagDist = Math.abs(
+          runStart / baseMid.length - tStart / targetMid.length,
+        );
+        if (
+          runLen > bestLen ||
+          (runLen === bestLen && diagDist < bestDiagDist)
+        ) {
+          bestLen = runLen;
+          bestBase = runStart;
+          bestTarget = tStart;
+          bestDiagDist = diagDist;
+        }
+      }
+    }
+  }
+
+  if (bestLen < k && maxLen <= 2048) {
+    const multiTargetPos = new Map<string, number[]>();
+    for (let j = 0; j <= targetMid.length - k; j += stride) {
+      const kmer = targetMid.slice(j, j + k);
+      const list = multiTargetPos.get(kmer);
+      if (!list) {
+        multiTargetPos.set(kmer, [j]);
+      } else if (list.length < 4) {
+        list.push(j);
+      }
+    }
+    for (let pos = 0; pos <= limit; pos++) {
+      const candidates = multiTargetPos.get(baseMid.slice(pos, pos + k));
+      if (!candidates) continue;
+      let maxEnd = pos + 1;
+      for (const j of candidates) {
+        const bEnd = considerCandidate(pos, j);
+        if (bEnd > maxEnd) maxEnd = bEnd;
+      }
+      pos = maxEnd - 1;
+    }
+  }
+
+  if (bestLen < k || bestBase === -1) return null;
+  return { basePos: bestBase, targetPos: bestTarget, length: bestLen };
+}
+
+function extractSequenceHunks(base: string, target: string): SequenceHunk[] {
+  if (base === target) return [];
+
+  const hunks: SequenceHunk[] = [];
+  const stack: Array<{ bOffset: number; base: string; target: string }> = [
+    { bOffset: 0, base, target },
+  ];
+
+  while (stack.length > 0) {
+    const item = stack.pop()!;
+    const { bOffset, base: curBase, target: curTarget } = item;
+    if (curBase === curTarget) continue;
+
+    let prefix = 0;
+    const minLen = Math.min(curBase.length, curTarget.length);
+    while (prefix < minLen && curBase[prefix] === curTarget[prefix]) {
+      prefix++;
+    }
+
+    let baseEnd = curBase.length;
+    let targetEnd = curTarget.length;
+    while (
+      baseEnd > prefix &&
+      targetEnd > prefix &&
+      curBase[baseEnd - 1] === curTarget[targetEnd - 1]
+    ) {
+      baseEnd--;
+      targetEnd--;
+    }
+
+    const baseMid = curBase.slice(prefix, baseEnd);
+    const targetMid = curTarget.slice(prefix, targetEnd);
+    const anchor = findBestSequenceAnchor(baseMid, targetMid);
+
+    if (anchor) {
+      const rightBaseStart = prefix + anchor.basePos + anchor.length;
+      const rightTargetStart = prefix + anchor.targetPos + anchor.length;
+      if (rightBaseStart < baseEnd || rightTargetStart < targetEnd) {
+        stack.push({
+          bOffset: bOffset + rightBaseStart,
+          base: curBase.slice(rightBaseStart, baseEnd),
+          target: curTarget.slice(rightTargetStart, targetEnd),
+        });
+      }
+      if (anchor.basePos > 0 || anchor.targetPos > 0) {
+        stack.push({
+          bOffset: bOffset + prefix,
+          base: curBase.slice(prefix, prefix + anchor.basePos),
+          target: curTarget.slice(prefix, prefix + anchor.targetPos),
+        });
+      }
+    } else {
+      hunks.push({
+        start: bOffset + prefix,
+        end: bOffset + baseEnd,
+        replacement: targetMid,
+      });
+    }
+  }
+
+  return hunks;
+}
+
+function hunksOverlap(a: SequenceHunk, b: SequenceHunk): boolean {
+  if (a.start === a.end && b.start === b.end) {
+    return a.start === b.start;
+  }
+  if (a.start === a.end) {
+    return a.start >= b.start && a.start <= b.end;
+  }
+  if (b.start === b.end) {
+    return b.start >= a.start && b.start <= a.end;
+  }
+  return a.start < b.end && b.start < a.end;
+}
+
+function detectThreeWaySequenceMerge(
   docId: string,
   baseSeq: string,
   localSeq: string,
   remoteSeq: string,
-): { conflict: SequenceConflict | null; merged: string | null } {
-  if (localSeq === remoteSeq) return { conflict: null, merged: localSeq };
-  if (localSeq === baseSeq) return { conflict: null, merged: remoteSeq };
-  if (remoteSeq === baseSeq) return { conflict: null, merged: localSeq };
+): { conflicts: SequenceConflict[]; merged: string | null } {
+  if (localSeq === remoteSeq) return { conflicts: [], merged: localSeq };
+  if (localSeq === baseSeq) return { conflicts: [], merged: remoteSeq };
+  if (remoteSeq === baseSeq) return { conflicts: [], merged: localSeq };
 
-  let lPrefix = 0;
-  while (
-    lPrefix < baseSeq.length &&
-    lPrefix < localSeq.length &&
-    baseSeq[lPrefix] === localSeq[lPrefix]
-  ) {
-    lPrefix++;
-  }
-  let lBaseEnd = baseSeq.length;
-  let lTargetEnd = localSeq.length;
-  while (
-    lBaseEnd > lPrefix &&
-    lTargetEnd > lPrefix &&
-    baseSeq[lBaseEnd - 1] === localSeq[lTargetEnd - 1]
-  ) {
-    lBaseEnd--;
-    lTargetEnd--;
-  }
+  const localHunks = extractSequenceHunks(baseSeq, localSeq);
+  const remoteHunks = extractSequenceHunks(baseSeq, remoteSeq);
 
-  let rPrefix = 0;
-  while (
-    rPrefix < baseSeq.length &&
-    rPrefix < remoteSeq.length &&
-    baseSeq[rPrefix] === remoteSeq[rPrefix]
-  ) {
-    rPrefix++;
-  }
-  let rBaseEnd = baseSeq.length;
-  let rTargetEnd = remoteSeq.length;
-  while (
-    rBaseEnd > rPrefix &&
-    rTargetEnd > rPrefix &&
-    baseSeq[rBaseEnd - 1] === remoteSeq[rTargetEnd - 1]
-  ) {
-    rBaseEnd--;
-    rTargetEnd--;
-  }
+  const conflicts: SequenceConflict[] = [];
+  const acceptedHunks: SequenceHunk[] = [];
 
-  const overlaps =
-    lPrefix === lBaseEnd && rPrefix === rBaseEnd
-      ? lPrefix === rPrefix
-      : lPrefix === lBaseEnd
-        ? lPrefix >= rPrefix && lPrefix <= rBaseEnd
-        : rPrefix === rBaseEnd
-          ? rPrefix >= lPrefix && rPrefix <= lBaseEnd
-          : lPrefix < rBaseEnd && rPrefix < lBaseEnd;
-  if (!overlaps) {
-    // Non-overlapping edits: apply right-most first
-    const hunks = [
-      { start: lPrefix, end: lBaseEnd, rep: localSeq.slice(lPrefix, lTargetEnd) },
-      { start: rPrefix, end: rBaseEnd, rep: remoteSeq.slice(rPrefix, rTargetEnd) },
-    ].sort((a, b) => b.start - a.start);
-    let merged = baseSeq;
-    for (const h of hunks) {
-      merged = merged.slice(0, h.start) + h.rep + merged.slice(h.end);
+  for (const lh of localHunks) {
+    const overlappingRemote = remoteHunks.filter((rh) => hunksOverlap(lh, rh));
+    if (overlappingRemote.length === 0) {
+      acceptedHunks.push(lh);
+      continue;
     }
-    return { conflict: null, merged };
+
+    let identical = false;
+    for (const rh of overlappingRemote) {
+      if (
+        lh.start === rh.start &&
+        lh.end === rh.end &&
+        lh.replacement === rh.replacement
+      ) {
+        identical = true;
+      } else {
+        const start = Math.min(lh.start, rh.start);
+        const end = Math.max(lh.end, rh.end);
+        conflicts.push({
+          docId,
+          start,
+          end,
+          baseSlice: baseSeq.slice(start, end),
+          localSlice: lh.replacement,
+          remoteSlice: rh.replacement,
+          reason: `Concurrent overlapping sequence edit at [${start}, ${end})`,
+        });
+      }
+    }
+    if (identical) {
+      acceptedHunks.push(lh);
+    }
   }
 
-  const start = Math.min(lPrefix, rPrefix);
-  const end = Math.max(lBaseEnd, rBaseEnd);
-  return {
-    conflict: {
-      docId,
-      start,
-      end,
-      baseSlice: baseSeq.slice(start, end),
-      localSlice: localSeq.slice(lPrefix, lTargetEnd),
-      remoteSlice: remoteSeq.slice(rPrefix, rTargetEnd),
-      reason: `Concurrent overlapping sequence edit at [${start}, ${end})`,
-    },
-    merged: null,
-  };
+  for (const rh of remoteHunks) {
+    const overlapsLocal = localHunks.some((lh) => hunksOverlap(lh, rh));
+    if (!overlapsLocal) {
+      acceptedHunks.push(rh);
+    }
+  }
+
+  if (conflicts.length > 0) {
+    return { conflicts, merged: null };
+  }
+
+  const sorted = [...acceptedHunks].sort(
+    (a, b) => b.start - a.start || b.end - a.end,
+  );
+  let merged = baseSeq;
+  for (const h of sorted) {
+    merged = merged.slice(0, h.start) + h.replacement + merged.slice(h.end);
+  }
+  return { conflicts: [], merged };
 }
 
 /**
@@ -238,10 +453,12 @@ export class PstashSyncClient {
   private readonly baseSequences = new Map<string, string>();
   private readonly appliedDeltaIds = new Set<string>();
   private readonly conflicts: SequenceConflict[] = [];
+  private readonly deadLetterEntries: DeadLetterEntry[] = [];
   private readonly presenceByDoc = new Map<string, PresenceEntry[]>();
   private readonly subscribedDocs = new Set<string>();
 
   private lastPulledSeq = 0;
+  private readonly lastPulledSeqByDoc = new Map<string, number>();
   private ws: WebSocketLike | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
@@ -250,6 +467,7 @@ export class PstashSyncClient {
   private readonly onDocumentUpdated?: SyncClientOptions["onDocumentUpdated"];
   private readonly onPresenceUpdated?: SyncClientOptions["onPresenceUpdated"];
   private readonly onConflict?: SyncClientOptions["onConflict"];
+  private readonly onDeadLetter?: SyncClientOptions["onDeadLetter"];
   private readonly onConnectionStateChange?: SyncClientOptions["onConnectionStateChange"];
 
   constructor(options: SyncClientOptions) {
@@ -277,6 +495,7 @@ export class PstashSyncClient {
     this.onDocumentUpdated = options.onDocumentUpdated;
     this.onPresenceUpdated = options.onPresenceUpdated;
     this.onConflict = options.onConflict;
+    this.onDeadLetter = options.onDeadLetter;
     this.onConnectionStateChange = options.onConnectionStateChange;
   }
 
@@ -450,32 +669,48 @@ export class PstashSyncClient {
 
     const blocks: LocalDocumentSnapshot["blocks"] = [];
     const visited = new Set<string>();
+    const visitBlock = (child: InternalLwwDoc["blocks"][string]): void => {
+      if (visited.has(child.blockId)) return;
+      visited.add(child.blockId);
+      if (!child.deleted) {
+        const blkFields: Record<string, unknown> = {};
+        for (const k of Object.keys(child.fields).sort()) {
+          if (!isSafeCrdtKey(k)) continue;
+          blkFields[k] = structuredClone(child.fields[k]);
+        }
+        blocks.push({
+          blockId: child.blockId,
+          afterId: child.afterId,
+          kind: child.kind,
+          fields: blkFields,
+        });
+      }
+      dfs(child.blockId);
+    };
     const dfs = (parentKey: string): void => {
       const children = childrenByParent.get(parentKey);
       if (!children) return;
       for (const child of children) {
-        if (visited.has(child.blockId)) continue;
-        visited.add(child.blockId);
-        if (!child.deleted) {
-          const blkFields: Record<string, unknown> = {};
-          for (const k of Object.keys(child.fields).sort()) {
-            if (!isSafeCrdtKey(k)) continue;
-            blkFields[k] = structuredClone(child.fields[k]);
-          }
-          blocks.push({
-            blockId: child.blockId,
-            afterId: child.afterId,
-            kind: child.kind,
-            fields: blkFields,
-          });
-        }
-        dfs(child.blockId);
+        visitBlock(child);
       }
     };
     dfs(rootKey);
 
+    if (visited.size < allBlocks.length) {
+      const remaining = allBlocks
+        .filter((b) => !visited.has(b.blockId))
+        .sort((a, b) => {
+          const cmp = compareStamp(b.createdAt, a.createdAt);
+          if (cmp !== 0) return cmp;
+          return a.blockId.localeCompare(b.blockId);
+        });
+      for (const blk of remaining) {
+        visitBlock(blk);
+      }
+    }
+
     const vectorClock: VectorClock = {};
-    for (const k of Object.keys(doc.vectorClock)) {
+    for (const k of Object.keys(doc.vectorClock).sort()) {
       if (!isSafeCrdtKey(k)) continue;
       vectorClock[k] = doc.vectorClock[k];
     }
@@ -494,6 +729,14 @@ export class PstashSyncClient {
 
   getConflicts(): SequenceConflict[] {
     return structuredClone(this.conflicts);
+  }
+
+  getDeadLetterEntries(): DeadLetterEntry[] {
+    return structuredClone(this.deadLetterEntries);
+  }
+
+  clearDeadLetterEntries(): void {
+    this.deadLetterEntries.length = 0;
   }
 
   getPresence(docId: string): PresenceEntry[] {
@@ -567,20 +810,28 @@ export class PstashSyncClient {
 
   /**
    * Flushes pending outbox mutations in FIFO order to the sync server.
+   * Permanent 4xx errors (excluding 401/408/429) are dead-lettered so they do not
+   * retry indefinitely, while preserving per-document ordering within the flush.
    */
   async flushOutbox(): Promise<SyncFlushResult> {
     const pending = await this.outbox.listPending();
     let pushed = 0;
     let failed = 0;
+    let deadLettered = 0;
     const errors: SyncFlushResult["errors"] = [];
+    const blockedDocIds = new Set<string>();
 
     for (const entry of pending) {
+      if (blockedDocIds.has(entry.docId)) {
+        continue;
+      }
       try {
         const resp = await this.fetchFn(`${this.baseUrl}/v1/sync/push`, {
           method: "POST",
           headers: {
             authorization: `Bearer ${this.token}`,
             "content-type": "application/json",
+            "x-idempotency-key": entry.id,
           },
           body: JSON.stringify({
             orgId: entry.orgId,
@@ -591,6 +842,7 @@ export class PstashSyncClient {
             vectorClock: entry.vectorClock,
             operations: entry.operations,
             reasonForChange: entry.reasonForChange,
+            idempotencyKey: entry.id,
           }),
         });
 
@@ -599,7 +851,28 @@ export class PstashSyncClient {
           await this.outbox.recordFailure(entry.id, msg);
           failed += 1;
           errors.push({ entryId: entry.id, status: resp.status, message: msg });
-          if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
+          const isPermanent4xx =
+            resp.status >= 400 &&
+            resp.status < 500 &&
+            resp.status !== 401 &&
+            resp.status !== 408 &&
+            resp.status !== 429;
+          if (isPermanent4xx) {
+            const deadItem: DeadLetterEntry = {
+              entry: {
+                ...structuredClone(entry),
+                attempts: entry.attempts + 1,
+                lastError: msg,
+              },
+              status: resp.status,
+              error: msg,
+              deadLetteredAt: new Date().toISOString(),
+            };
+            this.deadLetterEntries.push(deadItem);
+            await this.outbox.markAcked(entry.id);
+            deadLettered += 1;
+            blockedDocIds.add(entry.docId);
+            this.onDeadLetter?.(structuredClone(deadItem));
             continue;
           }
           break;
@@ -625,20 +898,24 @@ export class PstashSyncClient {
     return {
       pushed,
       failed,
+      deadLettered,
       remaining: await this.outbox.size(),
       errors,
     };
   }
 
-  private applyIncomingDelta(delta: {
-    id?: string;
-    seq: number;
-    docId: string;
-    docType: SyncDocType;
-    clientId?: string;
-    vectorClock: VectorClock;
-    operations: CrdtOperation[];
-  }): Omit<OutboxEntry, "id" | "createdAt" | "attempts"> | null {
+  private applyIncomingDelta(
+    delta: {
+      id?: string;
+      seq: number;
+      docId: string;
+      docType: SyncDocType;
+      clientId?: string;
+      vectorClock: VectorClock;
+      operations: CrdtOperation[];
+    },
+    options?: { advanceGlobalCursor?: boolean },
+  ): Omit<OutboxEntry, "id" | "createdAt" | "attempts"> | null {
     if (delta.id) {
       if (this.appliedDeltaIds.has(delta.id)) {
         return null;
@@ -663,15 +940,17 @@ export class PstashSyncClient {
     if (remoteSeqOp && typeof remoteSeqOp.value === "string") {
       if (delta.clientId !== this.clientId && localSeq !== null) {
         const baseSeq = this.baseSequences.get(delta.docId) ?? localSeq;
-        const check = detectThreeWayConflictSimple(
+        const check = detectThreeWaySequenceMerge(
           delta.docId,
           baseSeq,
           localSeq,
           remoteSeqOp.value,
         );
-        if (check.conflict) {
-          this.conflicts.push(check.conflict);
-          this.onConflict?.(check.conflict);
+        if (check.conflicts.length > 0) {
+          for (const conflict of check.conflicts) {
+            this.conflicts.push(conflict);
+            this.onConflict?.(conflict);
+          }
         } else if (check.merged !== null) {
           this.baseSequences.set(delta.docId, check.merged);
           if (check.merged !== remoteSeqOp.value) {
@@ -729,7 +1008,13 @@ export class PstashSyncClient {
       }
     }
 
-    this.lastPulledSeq = Math.max(this.lastPulledSeq, delta.seq);
+    if (options?.advanceGlobalCursor !== false) {
+      this.lastPulledSeq = Math.max(this.lastPulledSeq, delta.seq);
+    }
+    this.lastPulledSeqByDoc.set(
+      delta.docId,
+      Math.max(this.lastPulledSeqByDoc.get(delta.docId) ?? 0, delta.seq),
+    );
     const snapshot = this.getDocumentSnapshot(delta.docId);
     if (snapshot) this.onDocumentUpdated?.(snapshot);
 
@@ -737,14 +1022,17 @@ export class PstashSyncClient {
   }
 
   /**
-   * Pulls remote deltas since `lastPulledSeq`, checks 3-way sequence conflicts,
-   * and updates local materialized state.
+   * Pulls remote deltas since `lastPulledSeq` (or per-doc cursor when `docIdFilter` is provided),
+   * checks 3-way sequence conflicts, and updates local materialized state.
    */
   async pullDeltas(docIdFilter?: string): Promise<number> {
+    const sinceSeq = docIdFilter
+      ? Math.max(this.lastPulledSeq, this.lastPulledSeqByDoc.get(docIdFilter) ?? 0)
+      : this.lastPulledSeq;
     const params = new URLSearchParams({
       orgId: this.orgId,
       workspaceId: this.workspaceId,
-      sinceSeq: String(this.lastPulledSeq),
+      sinceSeq: String(sinceSeq),
     });
     if (docIdFilter) params.set("docId", docIdFilter);
 
@@ -772,7 +1060,9 @@ export class PstashSyncClient {
     };
 
     for (const delta of payload.deltas) {
-      const mergedDelta = this.applyIncomingDelta(delta);
+      const mergedDelta = this.applyIncomingDelta(delta, {
+        advanceGlobalCursor: !docIdFilter,
+      });
       if (mergedDelta) {
         await this.outbox.enqueue(mergedDelta);
       }

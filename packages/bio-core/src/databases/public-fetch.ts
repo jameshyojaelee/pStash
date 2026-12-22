@@ -41,19 +41,50 @@ export interface PublicDbFetchResult {
   notes?: string;
 }
 
+const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
+
 function defaultTransport(): HttpTransport {
   return async (req) => {
+    const signal =
+      typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+        ? AbortSignal.timeout(DEFAULT_FETCH_TIMEOUT_MS)
+        : undefined;
     const res = await fetch(req.url, {
       method: req.method,
       headers: req.headers,
       body: req.body,
+      ...(signal ? { signal } : {}),
     });
     return { status: res.status, ok: res.ok, text: await res.text() };
   };
 }
 
+function ncbiApiKeyParam(): string {
+  const key =
+    typeof process !== "undefined" && process.env?.NCBI_API_KEY
+      ? process.env.NCBI_API_KEY.trim()
+      : "";
+  return key ? `&api_key=${encodeURIComponent(key)}` : "";
+}
+
 function sanitizeId(raw: string): string {
   return raw.trim().replace(/^#/, "");
+}
+
+function normalizeSearchLimit(limit: number): number {
+  if (!Number.isFinite(limit)) return 10;
+  return Math.max(1, Math.min(100, Math.floor(limit)));
+}
+
+function parseJsonResponse<T>(text: string, context: string): T {
+  try {
+    return JSON.parse(text) as T;
+  } catch (err) {
+    const snippet = text.trim().slice(0, 80).replace(/\s+/g, " ");
+    throw new Error(
+      `${context} returned invalid JSON (${err instanceof Error ? err.message : String(err)}): "${snippet}"`,
+    );
+  }
 }
 
 /**
@@ -64,24 +95,39 @@ export async function searchNcbiNucleotide(
   limit = 10,
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbSearchHit[]> {
-  const term = encodeURIComponent(query.trim());
+  const cleanQuery = query.trim();
+  if (!cleanQuery) {
+    throw new Error("NCBI search query must not be empty.");
+  }
+  const safeLimit = normalizeSearchLimit(limit);
+  const term = encodeURIComponent(cleanQuery);
+  const apiKey = ncbiApiKeyParam();
   const searchRes = await transport({
-    url: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=nuccore&term=${term}&retmax=${limit}&retmode=json`,
+    url: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=nuccore&term=${term}&retmax=${safeLimit}&retmode=json${apiKey}`,
     method: "GET",
     headers: { Accept: "application/json" },
   });
+  if (searchRes.status === 429) {
+    throw new Error("NCBI E-utilities rate limit exceeded (HTTP 429). Retry after a short delay or set NCBI_API_KEY.");
+  }
   if (!searchRes.ok) throw new Error(`NCBI esearch failed (${searchRes.status})`);
-  const searchJson = JSON.parse(searchRes.text) as { esearchresult?: { idlist?: string[] } };
+  const searchJson = parseJsonResponse<{ esearchresult?: { idlist?: string[] } }>(
+    searchRes.text,
+    "NCBI esearch",
+  );
   const ids = searchJson.esearchresult?.idlist ?? [];
   if (ids.length === 0) return [];
 
   const sumRes = await transport({
-    url: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=nuccore&id=${ids.join(",")}&retmode=json`,
+    url: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=nuccore&id=${ids.join(",")}&retmode=json${apiKey}`,
     method: "GET",
     headers: { Accept: "application/json" },
   });
+  if (sumRes.status === 429) {
+    throw new Error("NCBI E-utilities rate limit exceeded (HTTP 429). Retry after a short delay or set NCBI_API_KEY.");
+  }
   if (!sumRes.ok) throw new Error(`NCBI esummary failed (${sumRes.status})`);
-  const sumJson = JSON.parse(sumRes.text) as {
+  const sumJson = parseJsonResponse<{
     result?: Record<
       string,
       {
@@ -93,7 +139,7 @@ export async function searchNcbiNucleotide(
         moltype?: string;
       }
     >;
-  };
+  }>(sumRes.text, "NCBI esummary");
 
   const hits: PublicDbSearchHit[] = [];
   for (const uid of ids) {
@@ -121,11 +167,17 @@ export async function fetchNcbiGenBank(
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbFetchResult> {
   const clean = sanitizeId(accession);
+  if (!clean) {
+    throw new Error("NCBI accession must not be empty.");
+  }
   const res = await transport({
-    url: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=${encodeURIComponent(clean)}&rettype=gbwithparts&retmode=text`,
+    url: `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nuccore&id=${encodeURIComponent(clean)}&rettype=gbwithparts&retmode=text${ncbiApiKeyParam()}`,
     method: "GET",
     headers: { Accept: "text/plain" },
   });
+  if (res.status === 429) {
+    throw new Error(`NCBI E-utilities rate limit exceeded (HTTP 429) while fetching "${clean}". Retry after a short delay or set NCBI_API_KEY.`);
+  }
   if (!res.ok || !res.text.includes("LOCUS")) {
     throw new Error(`NCBI GenBank record "${clean}" not found (HTTP ${res.status})`);
   }
@@ -154,13 +206,18 @@ export async function searchUniProt(
   limit = 10,
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbSearchHit[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) {
+    throw new Error("UniProt search query must not be empty.");
+  }
+  const safeLimit = normalizeSearchLimit(limit);
   const res = await transport({
-    url: `https://rest.uniprot.org/uniprotkb/search?query=${encodeURIComponent(query.trim())}&size=${limit}&format=json&fields=accession,id,protein_name,organism_name,length,xref_alphafolddb,xref_pdb`,
+    url: `https://rest.uniprot.org/uniprotkb/search?query=${encodeURIComponent(cleanQuery)}&size=${safeLimit}&format=json&fields=accession,id,protein_name,organism_name,length,xref_alphafolddb,xref_pdb`,
     method: "GET",
     headers: { Accept: "application/json" },
   });
   if (!res.ok) throw new Error(`UniProt search failed (${res.status})`);
-  const data = JSON.parse(res.text) as {
+  const data = parseJsonResponse<{
     results?: Array<{
       primaryAccession?: string;
       uniProtkbId?: string;
@@ -171,7 +228,7 @@ export async function searchUniProt(
       sequence?: { length?: number };
       uniProtKBCrossReferences?: Array<{ database?: string; id?: string }>;
     }>;
-  };
+  }>(res.text, "UniProt search");
   return (data.results ?? []).map((r) => {
     const acc = r.primaryAccession ?? r.uniProtkbId ?? "unknown";
     const xrefs = r.uniProtKBCrossReferences ?? [];
@@ -216,13 +273,16 @@ export async function fetchUniProtEntry(
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbFetchResult> {
   const clean = sanitizeId(accession);
+  if (!clean) {
+    throw new Error("UniProt accession must not be empty.");
+  }
   const res = await transport({
     url: `https://rest.uniprot.org/uniprotkb/${encodeURIComponent(clean)}.json`,
     method: "GET",
     headers: { Accept: "application/json" },
   });
   if (!res.ok) throw new Error(`UniProt accession "${clean}" not found (HTTP ${res.status})`);
-  const data = JSON.parse(res.text) as {
+  const data = parseJsonResponse<{
     primaryAccession?: string;
     uniProtkbId?: string;
     organism?: { scientificName?: string };
@@ -234,7 +294,7 @@ export async function fetchUniProtEntry(
       location?: { start?: { value?: number }; end?: { value?: number } };
     }>;
     uniProtKBCrossReferences?: Array<{ database?: string; id?: string }>;
-  };
+  }>(res.text, `UniProt entry "${clean}"`);
 
   const seq = (data.sequence?.value ?? "").toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWYBXZU*]/g, "");
   if (!seq) throw new Error(`UniProt entry "${clean}" returned an empty sequence.`);
@@ -268,7 +328,7 @@ export async function fetchUniProtEntry(
     sourceFormat: "uniprot",
     tags: ["uniprot", acc],
   });
-  construct.features = features.slice(0, 60);
+  construct.features = features;
 
   const xrefs = data.uniProtKBCrossReferences ?? [];
   const alphaFoldId = xrefs.find((x) => x.database === "AlphaFoldDB")?.id ?? acc;
@@ -296,6 +356,9 @@ export async function fetchEnsemblGene(
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbFetchResult> {
   const clean = sanitizeId(symbolOrId);
+  if (!clean) {
+    throw new Error("Ensembl gene symbol or ID must not be empty.");
+  }
   const lookupUrl = /^ENS[A-Z]*G\d+/i.test(clean)
     ? `https://rest.ensembl.org/lookup/id/${encodeURIComponent(clean)}?expand=1;content-type=application/json`
     : `https://rest.ensembl.org/lookup/symbol/${encodeURIComponent(species)}/${encodeURIComponent(clean)}?expand=1;content-type=application/json`;
@@ -308,8 +371,8 @@ export async function fetchEnsemblGene(
   if (!metaRes.ok) {
     throw new Error(`Ensembl lookup for "${clean}" (${species}) failed (${metaRes.status})`);
   }
-  const gene = JSON.parse(metaRes.text) as {
-    id: string;
+  const gene = parseJsonResponse<{
+    id?: string;
     display_name?: string;
     description?: string;
     start: number;
@@ -322,17 +385,21 @@ export async function fetchEnsemblGene(
       Exon?: Array<{ id: string; start: number; end: number }>;
       Translation?: { start: number; end: number };
     }>;
-  };
+  }>(metaRes.text, `Ensembl lookup "${clean}"`);
+  if (!gene || typeof gene.id !== "string" || !gene.id.trim()) {
+    throw new Error(`Ensembl lookup for "${clean}" (${species}) returned no valid gene ID.`);
+  }
+  const geneId = gene.id.trim();
 
   const seqRes = await transport({
-    url: `https://rest.ensembl.org/sequence/id/${encodeURIComponent(gene.id)}?content-type=application/json`,
+    url: `https://rest.ensembl.org/sequence/id/${encodeURIComponent(geneId)}?content-type=application/json`,
     method: "GET",
     headers: { Accept: "application/json" },
   });
   if (!seqRes.ok) throw new Error(`Ensembl sequence fetch failed (${seqRes.status})`);
-  const seqJson = JSON.parse(seqRes.text) as { seq?: string };
+  const seqJson = parseJsonResponse<{ seq?: string }>(seqRes.text, `Ensembl sequence "${geneId}"`);
   const dna = (seqJson.seq ?? "").toUpperCase().replace(/[^ACGTN]/g, "");
-  if (!dna) throw new Error(`Ensembl returned empty sequence for ${gene.id}`);
+  if (!dna) throw new Error(`Ensembl returned empty sequence for ${geneId}`);
 
   const canonical =
     gene.Transcript?.find((t) => t.is_canonical === 1) ?? gene.Transcript?.[0];
@@ -407,21 +474,21 @@ export async function fetchEnsemblGene(
   }
 
   const construct = createBaseConstruct({
-    name: `${gene.display_name ?? gene.id}_${species.split("_")[0]}`,
-    description: gene.description ?? `${gene.id} (chr${gene.seq_region_name ?? "?"})`,
+    name: `${gene.display_name ?? geneId}_${species.split("_")[0]}`,
+    description: gene.description ?? `${geneId} (chr${gene.seq_region_name ?? "?"})`,
     sequence: dna,
     topology: "linear",
     moleculeType: "dsDNA",
     sourceFormat: "ensembl",
-    tags: ["ensembl", species, gene.id],
+    tags: ["ensembl", species, geneId],
   });
   construct.features = features;
 
   return {
     source: "ensembl",
-    accession: gene.id,
+    accession: geneId,
     construct,
-    externalUrl: `https://www.ensembl.org/${species}/Gene/Summary?g=${encodeURIComponent(gene.id)}`,
+    externalUrl: `https://www.ensembl.org/${species}/Gene/Summary?g=${encodeURIComponent(geneId)}`,
   };
 }
 
@@ -433,9 +500,12 @@ export async function fetchAddgenePlasmid(
   idOrUrl: string,
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbFetchResult> {
-  const idMatch = idOrUrl.match(/(\d{4,7})/);
+  const trimmedInput = idOrUrl.trim();
+  const idMatch =
+    /^(?:addgene\s*)?#?(\d{4,7})$/i.exec(trimmedInput) ??
+    /^https?:\/\/(?:www\.)?addgene\.org\/(\d{4,7})(?:\/.*|\?.*)?$/i.exec(trimmedInput);
   if (!idMatch) {
-    throw new Error(`Invalid Addgene plasmid ID "${idOrUrl}" (expected e.g. 52961)`);
+    throw new Error(`Invalid Addgene plasmid ID "${idOrUrl}" (expected 4-7 digit ID e.g. 52961 or https://www.addgene.org/52961/)`);
   }
   const addgeneId = idMatch[1];
   const pageUrl = `https://www.addgene.org/${addgeneId}/sequences/`;
@@ -476,14 +546,33 @@ export async function fetchAddgenePlasmid(
     }
   }
 
-  // Fallback: extract inline <textarea> or FASTA sequence from page
+  // Fallback: extract inline <textarea> or DNA sequence block from page (must have >= 150 real bases)
   const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
   const plasmidName =
     titleMatch?.[1]?.replace(/Addgene:\s*/i, "").replace(/\s*-\s*Sequences.*/i, "").trim() ||
     `Addgene_${addgeneId}`;
-  const seqMatch = html.match(/>([ACGTNacgtn\s]{150,})</);
-  if (seqMatch) {
-    const cleanDna = seqMatch[1].toUpperCase().replace(/[^ACGTN]/g, "");
+
+  let cleanDna = "";
+  const textareaMatches = html.matchAll(/<textarea[^>]*>([\s\S]*?)<\/textarea>/gi);
+  for (const m of textareaMatches) {
+    const body = m[1].replace(/^>[^\n]*\n/gm, "");
+    if (!/^[ACGTNacgtn\s\d]+$/.test(body)) continue;
+    const candidate = body.toUpperCase().replace(/[^ACGTN]/g, "");
+    if (candidate.length >= 150) {
+      cleanDna = candidate;
+      break;
+    }
+  }
+  if (!cleanDna) {
+    for (const m of html.matchAll(/>([ACGTNacgtn\s]{150,})</g)) {
+      const candidate = m[1].toUpperCase().replace(/[^ACGTN]/g, "");
+      if (candidate.length >= 150) {
+        cleanDna = candidate;
+        break;
+      }
+    }
+  }
+  if (cleanDna.length >= 150) {
     const construct = createBaseConstruct({
       name: plasmidName,
       description: `Imported from Addgene #${addgeneId}`,
@@ -515,16 +604,25 @@ export async function fetchIgemPart(
   transport: HttpTransport = defaultTransport(),
 ): Promise<PublicDbFetchResult> {
   const clean = sanitizeId(partName);
+  if (!clean) {
+    throw new Error("iGEM part name must not be empty.");
+  }
   const res = await transport({
     url: `https://parts.igem.org/fasta/parts/${encodeURIComponent(clean)}`,
     method: "GET",
     headers: { Accept: "text/plain" },
   });
-  if (!res.ok || !res.text.includes(">")) {
+  const trimmed = res.text.trimStart();
+  const looksLikeHtml =
+    /^<(!doctype|html|head|body|script|div)\b/i.test(trimmed) ||
+    /<html[\s>]/i.test(res.text.slice(0, 1024));
+  if (!res.ok || looksLikeHtml || !trimmed.startsWith(">")) {
     throw new Error(`iGEM part "${clean}" not found (HTTP ${res.status})`);
   }
   const parsed = parseFasta(res.text);
-  if (parsed.length === 0) throw new Error(`No FASTA sequence found for iGEM part "${clean}".`);
+  if (parsed.length === 0 || parsed[0].sequence.length === 0) {
+    throw new Error(`No FASTA sequence found for iGEM part "${clean}".`);
+  }
   const construct = parsed[0];
   construct.name = clean;
   construct.topology = "linear";

@@ -103,7 +103,12 @@ function extractTargetRegion(
     };
   }
 
-  // Circular template
+  // Circular template: reject empty [x, x) selections (full-circle is [0, n))
+  if (targetStart === targetEnd) {
+    throw new RangeError(
+      `Invalid circular target range [${targetStart}, ${targetEnd}) — empty selection.`,
+    );
+  }
   const normStart = mod(targetStart, n);
   const normEnd = targetEnd === n ? n : mod(targetEnd, n);
   const regionLen =
@@ -381,7 +386,7 @@ export function designPcrPrimers(
   const reverseTail = normalizeOligoSequence(opts.reverseTail ?? "");
   const maxPairs = Math.max(1, opts.maxPairs ?? 5);
 
-  if (regionLen < minLength) {
+  if (regionLen < minLength * 2) {
     return [];
   }
 
@@ -495,6 +500,9 @@ export function designPcrPrimers(
 
   for (const fwd of fwdCandidates) {
     for (const rev of revCandidates) {
+      if (fwd.primer.annealingSequence.length + rev.primer.annealingSequence.length > regionLen) {
+        continue;
+      }
       const pairTa = calculatePairTa(
         fwd.primer.annealingSequence,
         rev.primer.annealingSequence,

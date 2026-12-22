@@ -387,6 +387,7 @@ function scanDimer(
   const symDivisor = kind === "self_dimer" ? 1 : 4;
 
   let best: DimerCandidate | null = null;
+  let hasSevereExtendable3Prime = false;
 
   // shift aligns seqBRev[0] (3' end of seqB) with seqA[shift]
   for (let shift = -(lenB - 2); shift <= lenA - 2; shift++) {
@@ -487,13 +488,13 @@ function scanDimer(
       const denom = effDS + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor);
       const tmC = denom < 0 ? (blk.dH * 1000) / denom - KELVIN_OFFSET : 0;
 
-      // Check 3' end involvement:
-      // - 3' end of seqA is index lenA - 1 (extendable if paired AND seqB has bases 5' of pairing,
-      //   i.e. bRevIdx > 0, OR exact 3'-to-3' palindrome flush duplex)
-      // - 3' end of seqB is bRevIdx === 0 (i.e. pos === shift)
+      // Check polymerase-extendable 3' end involvement:
+      // A 3' terminus is only extendable by DNA polymerase if (a) >= 3 contiguous bp anchor at the 3' end
+      // AND (b) the partner strand has >= 1 unpaired 5'-overhanging template base beyond that 3' end
+      // (a flush 3'-to-5' duplex with 0 template overhang cannot be extended).
+      const seqAHas5PrimeTemplate = lenA - 1 - shift < lenB - 1;
       let threePrimeRunA = 0;
-      if (blk.aEnd === lenA) {
-        // Count contiguous paired bases walking 5' from 3' end of seqA
+      if (blk.aEnd === lenA && seqAHas5PrimeTemplate) {
         let k = lenA - 1;
         while (k >= blk.aStart && isWcPair(seqA[k], seqBRev[k - shift])) {
           threePrimeRunA++;
@@ -501,8 +502,9 @@ function scanDimer(
         }
       }
 
+      const seqBHas5PrimeTemplate = shift > 0;
       let threePrimeRunB = 0;
-      if (shift >= 0 && blk.aStart === shift) {
+      if (shift >= 0 && blk.aStart === shift && seqBHas5PrimeTemplate) {
         // seqBRev[0] is the 3' terminal base of seqB! Walk right in seqA / seqBRev
         let k = shift;
         while (k < blk.aEnd && isWcPair(seqA[k], seqBRev[k - shift])) {
@@ -512,8 +514,12 @@ function scanDimer(
       }
 
       const threePrimeRun = Math.max(threePrimeRunA, threePrimeRunB);
-      // 3'-end extendable when at least 3 contiguous bp anchor at either primer's 3' terminus
-      const involves3PrimeEnd = threePrimeRun >= 3;
+      // 3'-end extendable when at least 3 contiguous bp anchor at an extendable 3' terminus
+      // AND the duplex is actually thermodynamically favorable (deltaG < 0)
+      const involves3PrimeEnd = threePrimeRun >= 3 && deltaG < 0;
+      if (involves3PrimeEnd && threePrimeRun >= 4 && deltaG <= -5.0) {
+        hasSevereExtendable3Prime = true;
+      }
 
       // Risk score prioritizes dangerous 3'-end dimers over mildly stronger internal dimers
       const threePrimeBoost = involves3PrimeEnd
@@ -535,7 +541,7 @@ function scanDimer(
     }
   }
 
-  if (!best || (best.deltaG > -1.0 && best.threePrimeRun < 4)) {
+  if (!best || best.deltaG >= 0 || (best.deltaG > -1.0 && best.threePrimeRun < 4)) {
     return emptyStructure(kind);
   }
 
@@ -545,7 +551,8 @@ function scanDimer(
   let severity: SecondaryStructureResult["severity"] = "none";
   if (
     roundedDG <= -9.0 ||
-    (best.involves3PrimeEnd && (roundedDG <= -6.0 || best.threePrimeRun >= 4))
+    (best.involves3PrimeEnd &&
+      (roundedDG <= -6.0 || (best.threePrimeRun >= 4 && roundedDG <= -2.5)))
   ) {
     severity = "critical";
   } else if (
@@ -557,12 +564,15 @@ function scanDimer(
     severity = "low";
   }
 
+  const effectiveInvolves3Prime =
+    best.involves3PrimeEnd || hasSevereExtendable3Prime;
+
   return {
     kind,
     deltaG: roundedDG,
     tm: roundedTm,
     stemLength: best.stemLength,
-    involves3PrimeEnd: best.involves3PrimeEnd,
+    involves3PrimeEnd: effectiveInvolves3Prime,
     alignmentDiagram: formatDimerDiagram(seqA, seqB, best.shift),
     severity,
   };

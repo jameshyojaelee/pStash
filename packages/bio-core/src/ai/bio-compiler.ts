@@ -123,18 +123,23 @@ export function verifyProposal(
   const beforeDiag = beforeConstruct ? diagnoseConstruct(beforeConstruct) : null;
   const afterDiag = diagnoseConstruct(afterConstruct);
 
-  const beforeCodes = new Set(
-    (beforeDiag?.diagnostics ?? []).map((d) => `${d.code}:${d.featureName ?? ""}`),
-  );
-  const afterCodes = new Set(
-    afterDiag.diagnostics.map((d) => `${d.code}:${d.featureName ?? ""}`),
-  );
+  const diagnosticKey = (d: BioDiagnostic): string => {
+    if (d.code === "INTERNAL_TYPE_IIS_SITE") {
+      const enz =
+        d.quickFix?.kind === "domesticate_silent" ? d.quickFix.enzyme : d.title;
+      return `${d.code}:${d.featureName ?? ""}:${enz}`;
+    }
+    return `${d.code}:${d.featureName ?? ""}`;
+  };
+
+  const beforeCodes = new Set((beforeDiag?.diagnostics ?? []).map(diagnosticKey));
+  const afterCodes = new Set(afterDiag.diagnostics.map(diagnosticKey));
 
   const introducedDiagnostics = afterDiag.diagnostics.filter(
-    (d) => !beforeCodes.has(`${d.code}:${d.featureName ?? ""}`),
+    (d) => !beforeCodes.has(diagnosticKey(d)),
   );
   const resolvedDiagnostics = (beforeDiag?.diagnostics ?? []).filter(
-    (d) => !afterCodes.has(`${d.code}:${d.featureName ?? ""}`),
+    (d) => !afterCodes.has(diagnosticKey(d)),
   );
 
   // Check 1: Frameshift & Premature Stop Invariant
@@ -224,8 +229,6 @@ export function verifyProposal(
     });
     if (enzymePassed) {
       summaryBadges.push(`0 ${invariants.forbiddenEnzymes.join("/")} Sites`);
-    } else {
-      repairReasons.push(checks[checks.length - 1].details);
     }
   }
 
@@ -259,7 +262,7 @@ export function verifyProposal(
       : "verified";
 
   const repairPrompt =
-    repairReasons.length > 0
+    verdict === "failed" && repairReasons.length > 0
       ? `Bio-Compiler rejected the proposal for "${afterConstruct.name}". Repair these biological invariant failures and re-verify:\n- ${repairReasons.join("\n- ")}`
       : null;
 

@@ -299,19 +299,21 @@ function verifyBandedIndel(
   const rLen = refSeq.length;
   if (rLen < 20) return null;
 
-  const maxEdits = Math.min(4, Math.floor(rLen * (1 - minIdentity)));
+  // Decouple indel bandwidth (+/-4 bp) from total allowed edit distance so long features
+  // with 1-bp indel + several SNPs (e.g. 99.4% identity) are not dropped by a hard 4-edit cap.
+  const maxEdits = Math.floor(rLen * (1 - minIdentity));
   if (maxEdits < 1) return null;
+  const band = Math.min(4, maxEdits);
 
   let tStart = startPos;
   if (tStart < 0) {
     if (isCircular) tStart += origLen;
     else return null;
   }
-  const windowLen = Math.min(targetSeq.length - tStart, rLen + maxEdits);
-  if (windowLen < rLen - maxEdits) return null;
+  const windowLen = Math.min(targetSeq.length - tStart, rLen + band);
+  if (windowLen < rLen - band) return null;
 
   const targetSub = targetSeq.slice(tStart, tStart + windowLen);
-  const band = maxEdits;
   const INF = 1e9;
 
   // Classic banded Levenshtein DP finding minimal edit distance of full refSeq against any prefix of targetSub
@@ -425,10 +427,11 @@ export function autoAnnotateConstruct(
   const targetFwd = isCircular ? seq + seq : seq;
   const targetRev = isCircular ? rcSeq + rcSeq : rcSeq;
 
-  // Build primary k-mer index (k=12) and short-feature k-mer index (k=6) for full sensitivity on short promoters/tags
+  // Build primary k-mer index (k=12) and short-feature k-mer index (k=6) for full sensitivity on short promoters/tags.
+  // Indexing starts in [0, len) covers every circular wrap-around k-mer exactly once without double-voting [0, 500).
   const kLong = Math.max(8, kmerSize);
   const kShort = 6;
-  const maxIndexStart = isCircular ? len + Math.min(len, 500) : len;
+  const maxIndexStart = len;
 
   const fwdLongIdx = buildKmerIndex(targetFwd, kLong, maxIndexStart);
   const revLongIdx = buildKmerIndex(targetRev, kLong, maxIndexStart);
@@ -544,8 +547,19 @@ export function autoAnnotateConstruct(
           effectiveMinCov,
         );
 
-        if (!verified && rLen >= 20) {
-          verified = verifyBandedIndel(refSeq, targetStr, diag, len, isCircular, effectiveMinId);
+        // When ungapped alignment fails OR is imperfect (e.g. a 1-2 bp tail indel truncated coverage
+        // or accumulated frameshift mismatches), also evaluate banded indel alignment and keep the better fit.
+        if (rLen >= 20 && (!verified || verified.mismatches > 0 || verified.coverage < 1.0)) {
+          const banded = verifyBandedIndel(refSeq, targetStr, diag, len, isCircular, effectiveMinId);
+          if (
+            banded &&
+            (!verified ||
+              banded.identity * banded.coverage > verified.identity * verified.coverage + 1e-4 ||
+              (Math.abs(banded.identity * banded.coverage - verified.identity * verified.coverage) <= 1e-4 &&
+                banded.mismatches < verified.mismatches))
+          ) {
+            verified = banded;
+          }
         }
 
         if (!verified) continue;
@@ -663,9 +677,18 @@ export function autoAnnotateConstruct(
           if (cov < effMinCov) continue;
 
           const bpStartOnStrand = ft.frameOffset + diag * 3;
-          const bpLen = pLen * 3;
+          let bpLen = pLen * 3;
           const canonStart = isCircular ? mod(bpStartOnStrand, len) : bpStartOnStrand;
           if (!isCircular && canonStart + bpLen > len) continue;
+          // Extend by +3 bp when immediately followed by a terminal stop codon so CDS boundaries match DNA annotations
+          const hasTerminalStop =
+            diag + pLen < ft.aa.length &&
+            ft.aa[diag + pLen] === "*" &&
+            bpLen + 3 <= len &&
+            (isCircular || canonStart + bpLen + 3 <= len);
+          if (hasTerminalStop) {
+            bpLen += 3;
+          }
           const geom = toForwardSegments(canonStart, bpLen, len, ft.strand);
 
           rawHits.push({
@@ -696,10 +719,17 @@ export function autoAnnotateConstruct(
   }
 
   // Non-redundant overlap resolution:
-  // Rank by composite quality (high identity, high coverage, longer informative features first)
+  // Rank direct high-identity DNA matches ahead of codon-agnostic 6-frame protein fallbacks,
+  // and rank biological elements ahead of sequencing primers (`primer_bind`) on equivalent spans.
   rawHits.sort((a, b) => {
-    const scoreA = a.identity * a.coverage * Math.log2(a.matchedLength + 2);
-    const scoreB = b.identity * b.coverage * Math.log2(b.matchedLength + 2);
+    const aPrimerPenalty = a.type === "primer_bind" ? 0.85 : 1.0;
+    const bPrimerPenalty = b.type === "primer_bind" ? 0.85 : 1.0;
+    const aModeFactor = a.matchMode === "protein_6frame" ? 0.94 : 1.0;
+    const bModeFactor = b.matchMode === "protein_6frame" ? 0.94 : 1.0;
+    const scoreA =
+      a.identity * a.coverage * Math.log2(a.matchedLength + 2) * aPrimerPenalty * aModeFactor;
+    const scoreB =
+      b.identity * b.coverage * Math.log2(b.matchedLength + 2) * bPrimerPenalty * bModeFactor;
     return (
       scoreB - scoreA ||
       b.identity - a.identity ||
@@ -717,6 +747,7 @@ export function autoAnnotateConstruct(
         return {
           name: f.name,
           type: f.type,
+          strand: f.strand,
           segments: segs,
           length: totalSegmentLength(segs),
         };
@@ -740,12 +771,17 @@ export function autoAnnotateConstruct(
       const overlapOfMax = overlap / maxLen;
 
       const sameEntity = isSameFeatureIdentity(hit.name, hit.aliases, kept.name, kept.aliases);
+      const compatibleStrand = hit.strand === kept.strand;
+      // Never allow a sequencing primer_bind annotation to suppress a biological element (e.g. T7/T3/SP6 promoter)
+      if (kept.type === "primer_bind" && hit.type !== "primer_bind" && !sameEntity) {
+        continue;
+      }
 
-      // Deduplicate if same feature overlapping >= 50%, OR two features covering virtually the same span
-      // (reciprocal overlap: >= maxDuplicateOverlap of shorter AND >= 0.65 of longer, preserving nested features!)
+      // Deduplicate if same feature overlapping >= 50%, OR two same-strand features covering virtually
+      // the same span (reciprocal overlap: >= maxDuplicateOverlap of shorter AND >= 0.65 of longer).
       if (
         (sameEntity && overlapOfMin >= 0.5) ||
-        (overlapOfMin >= maxDuplicateOverlap && overlapOfMax >= 0.65)
+        (compatibleStrand && overlapOfMin >= maxDuplicateOverlap && overlapOfMax >= 0.65)
       ) {
         redundant = true;
         break;
@@ -753,7 +789,7 @@ export function autoAnnotateConstruct(
     }
     if (redundant) continue;
 
-    // Check against existing features on construct
+    // Check against existing features on construct (strand-aware for distinct features)
     if (preserveExisting) {
       for (const existing of existingEntries) {
         const overlap = computeOverlapBp(hit.segments, existing.segments);
@@ -763,10 +799,15 @@ export function autoAnnotateConstruct(
         const overlapOfMin = overlap / minLen;
         const overlapOfMax = overlap / maxLen;
         const sameEntity = isSameFeatureIdentity(hit.name, hit.aliases, existing.name, undefined);
+        const compatibleStrand =
+          hit.strand === existing.strand || existing.strand === 0;
 
         if (
           (sameEntity && overlapOfMin >= 0.5) ||
-          (overlapOfMin >= maxDuplicateOverlap && overlapOfMax >= 0.65 && hit.type === existing.type)
+          (compatibleStrand &&
+            overlapOfMin >= maxDuplicateOverlap &&
+            overlapOfMax >= 0.65 &&
+            hit.type === existing.type)
         ) {
           redundant = true;
           break;
@@ -776,6 +817,78 @@ export function autoAnnotateConstruct(
     }
 
     acceptedHits.push(hit);
+  }
+
+  // Disambiguate duplicated HIV-1 R-U5 LTR hits ("5' LTR" vs non-SIN "3' LTR") using
+  // lentiviral landmarks (Psi packaging signal downstream of 5' LTR; WPRE upstream of 3' LTR)
+  // or strand order when two identical R-U5 hits appear on the same strand.
+  for (const strandVal of [1, -1] as const) {
+    const ltrHits = acceptedHits.filter(
+      (h) => h.templateId === "hiv-5-ltr" && h.strand === strandVal,
+    );
+    if (ltrHits.length !== 2) continue;
+
+    const psiHit = acceptedHits.find(
+      (h) =>
+        h.strand === strandVal &&
+        (h.templateId === "hiv-psi" || /\bpsi\b/i.test(h.name)),
+    );
+    const wpreHit = acceptedHits.find(
+      (h) =>
+        h.strand === strandVal &&
+        (h.templateId === "wpre" || /\bwpre\b/i.test(h.name)),
+    );
+
+    const strandDist = (from: number, to: number): number => {
+      if (isCircular) {
+        return strandVal === 1 ? mod(to - from, len) : mod(from - to, len);
+      }
+      return strandVal === 1 ? to - from : from - to;
+    };
+
+    let threePrimeIdx = -1;
+    if (psiHit) {
+      // The LTR immediately upstream of Psi is the 5' LTR; the other is the 3' LTR
+      const d0 = strandDist(ltrHits[0].start, psiHit.start);
+      const d1 = strandDist(ltrHits[1].start, psiHit.start);
+      const valid0 = d0 >= 0 && d0 < len;
+      const valid1 = d1 >= 0 && d1 < len;
+      if (valid0 && valid1) {
+        threePrimeIdx = d0 <= d1 ? 1 : 0;
+      } else if (valid0) {
+        threePrimeIdx = 1;
+      } else if (valid1) {
+        threePrimeIdx = 0;
+      }
+    }
+    if (threePrimeIdx === -1 && wpreHit) {
+      // The LTR immediately downstream of WPRE is the 3' LTR
+      const d0 = strandDist(wpreHit.start, ltrHits[0].start);
+      const d1 = strandDist(wpreHit.start, ltrHits[1].start);
+      const valid0 = d0 >= 0 && d0 < len;
+      const valid1 = d1 >= 0 && d1 < len;
+      if (valid0 && valid1) {
+        threePrimeIdx = d0 <= d1 ? 0 : 1;
+      } else if (valid0) {
+        threePrimeIdx = 0;
+      } else if (valid1) {
+        threePrimeIdx = 1;
+      }
+    }
+    if (threePrimeIdx === -1) {
+      // Default by strand order: on +1 strand, second LTR is 3' LTR; on -1 strand, earlier coord is 3' LTR
+      const sorted = [...ltrHits].sort((a, b) => a.start - b.start);
+      const targetHit = strandVal === 1 ? sorted[1] : sorted[0];
+      threePrimeIdx = ltrHits.indexOf(targetHit);
+    }
+
+    if (threePrimeIdx >= 0) {
+      const target = ltrHits[threePrimeIdx];
+      target.templateId = "hiv-3-ltr";
+      target.name = "3' LTR";
+      target.aliases = ["HIV-1 3' LTR", "3' LTR"];
+      target.description = "HIV-1 3' long terminal repeat (R-U5 region) for lentiviral vectors.";
+    }
   }
 
   // Sort final annotations in genomic coordinate order

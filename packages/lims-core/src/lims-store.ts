@@ -527,13 +527,92 @@ export class LimsDatabase {
   }
 
   static fromSnapshot(snapshot: LimsSnapshot): LimsDatabase {
+    if (!snapshot || typeof snapshot !== "object") {
+      throw new Error("Invalid LIMS snapshot: expected an object.");
+    }
+    if (snapshot.version !== LIMS_SNAPSHOT_VERSION) {
+      throw new Error(
+        `Unsupported LIMS snapshot version "${String((snapshot as { version?: unknown }).version)}" (expected ${LIMS_SNAPSHOT_VERSION}).`
+      );
+    }
+    const requiredArrays: Array<keyof LimsSnapshot> = [
+      "schemas",
+      "entities",
+      "entityLinks",
+      "locations",
+      "boxes",
+      "containers",
+      "ledger",
+      "notebooks",
+      "elnEntries",
+      "assayResults",
+    ];
+    for (const key of requiredArrays) {
+      if (!Array.isArray(snapshot[key])) {
+        throw new Error(`Invalid LIMS snapshot: "${key}" must be an array.`);
+      }
+    }
+
     const db = new LimsDatabase({ seedBuiltinSchemas: false });
-    for (const s of snapshot.schemas) db.schemas.set(s.id, structuredClone(s));
-    for (const e of snapshot.entities) db.entities.set(e.id, structuredClone(e));
-    for (const l of snapshot.entityLinks) db.entityLinks.set(l.id, structuredClone(l));
-    for (const loc of snapshot.locations) db.locations.set(loc.id, structuredClone(loc));
-    for (const b of snapshot.boxes) db.boxes.set(b.id, structuredClone(b));
+    for (const s of snapshot.schemas) {
+      if (!s || typeof s.id !== "string" || !s.id) {
+        throw new Error("Invalid LIMS snapshot: schema missing id.");
+      }
+      db.schemas.set(s.id, structuredClone(s));
+    }
+    for (const e of snapshot.entities) {
+      if (!e || typeof e.id !== "string" || !e.id) {
+        throw new Error("Invalid LIMS snapshot: entity missing id.");
+      }
+      if (!db.schemas.has(e.schemaId)) {
+        throw new Error(
+          `Invalid LIMS snapshot: entity "${e.id}" references missing schemaId "${e.schemaId}".`
+        );
+      }
+      db.entities.set(e.id, structuredClone(e));
+    }
+    for (const l of snapshot.entityLinks) {
+      if (!l || typeof l.id !== "string" || !l.id) {
+        throw new Error("Invalid LIMS snapshot: entityLink missing id.");
+      }
+      if (!db.entities.has(l.sourceEntityId) || !db.entities.has(l.targetEntityId)) {
+        throw new Error(
+          `Invalid LIMS snapshot: entityLink "${l.id}" references missing entity.`
+        );
+      }
+      db.entityLinks.set(l.id, structuredClone(l));
+    }
+    for (const loc of snapshot.locations) {
+      if (!loc || typeof loc.id !== "string" || !loc.id) {
+        throw new Error("Invalid LIMS snapshot: location missing id.");
+      }
+      db.locations.set(loc.id, structuredClone(loc));
+    }
+    for (const b of snapshot.boxes) {
+      if (!b || typeof b.id !== "string" || !b.id) {
+        throw new Error("Invalid LIMS snapshot: box missing id.");
+      }
+      if (b.locationId && !db.locations.has(b.locationId)) {
+        throw new Error(
+          `Invalid LIMS snapshot: box "${b.id}" references missing locationId "${b.locationId}".`
+        );
+      }
+      db.boxes.set(b.id, structuredClone(b));
+    }
     for (const c of snapshot.containers) {
+      if (!c || typeof c.id !== "string" || !c.id) {
+        throw new Error("Invalid LIMS snapshot: container missing id.");
+      }
+      if (c.entityId && !db.entities.has(c.entityId)) {
+        throw new Error(
+          `Invalid LIMS snapshot: container "${c.id}" references missing entityId "${c.entityId}".`
+        );
+      }
+      if (c.boxId && !db.boxes.has(c.boxId)) {
+        throw new Error(
+          `Invalid LIMS snapshot: container "${c.id}" references missing boxId "${c.boxId}".`
+        );
+      }
       db.containers.set(c.id, structuredClone(c));
       const m = /^PV-(\d+)$/.exec(c.barcode);
       if (m) {
@@ -541,18 +620,45 @@ export class LimsDatabase {
       }
     }
     db.ledger = structuredClone(snapshot.ledger);
-    for (const nb of snapshot.notebooks) db.notebooks.set(nb.id, structuredClone(nb));
-    for (const entry of snapshot.elnEntries) db.elnEntries.set(entry.id, structuredClone(entry));
-    for (const res of snapshot.assayResults) db.assayResults.set(res.id, structuredClone(res));
+    for (const nb of snapshot.notebooks) {
+      if (!nb || typeof nb.id !== "string" || !nb.id) {
+        throw new Error("Invalid LIMS snapshot: notebook missing id.");
+      }
+      db.notebooks.set(nb.id, structuredClone(nb));
+    }
+    for (const entry of snapshot.elnEntries) {
+      if (!entry || typeof entry.id !== "string" || !entry.id) {
+        throw new Error("Invalid LIMS snapshot: elnEntry missing id.");
+      }
+      if (!db.notebooks.has(entry.notebookId)) {
+        throw new Error(
+          `Invalid LIMS snapshot: elnEntry "${entry.id}" references missing notebookId "${entry.notebookId}".`
+        );
+      }
+      db.elnEntries.set(entry.id, structuredClone(entry));
+    }
+    for (const res of snapshot.assayResults) {
+      if (!res || typeof res.id !== "string" || !res.id) {
+        throw new Error("Invalid LIMS snapshot: assayResult missing id.");
+      }
+      db.assayResults.set(res.id, structuredClone(res));
+    }
     return db;
   }
 
   static fromJSON(json: string): LimsDatabase {
-    const parsed = JSON.parse(json) as LimsSnapshot;
-    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.schemas)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(json);
+    } catch (err) {
+      throw new Error(
+        `Invalid LIMS snapshot JSON: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as LimsSnapshot).schemas)) {
       throw new Error("Invalid LIMS snapshot JSON");
     }
-    return LimsDatabase.fromSnapshot(parsed);
+    return LimsDatabase.fromSnapshot(parsed as LimsSnapshot);
   }
 
   // --------------------------------------------------------------------------
@@ -706,6 +812,13 @@ export class LimsDatabase {
             issues.push(
               `Field "${field.label}" references unknown entity "${String(val)}"`
             );
+          } else if (
+            field.targetSchemaPrefix &&
+            target.prefix.toUpperCase() !== field.targetSchemaPrefix.toUpperCase()
+          ) {
+            issues.push(
+              `Field "${field.label}" expects entity with prefix "${field.targetSchemaPrefix}", got "${target.prefix}" (${target.registryId})`
+            );
           } else {
             normalized[field.key] = target.id;
           }
@@ -719,6 +832,13 @@ export class LimsDatabase {
             if (!target) {
               issues.push(
                 `Field "${field.label}" references unknown entity "${String(item)}"`
+              );
+            } else if (
+              field.targetSchemaPrefix &&
+              target.prefix.toUpperCase() !== field.targetSchemaPrefix.toUpperCase()
+            ) {
+              issues.push(
+                `Field "${field.label}" expects entity with prefix "${field.targetSchemaPrefix}", got "${target.prefix}" (${target.registryId})`
               );
             } else {
               resolvedIds.push(target.id);
@@ -831,7 +951,9 @@ export class LimsDatabase {
       schema.fields.some((f) => f.key === "size_bp") &&
       rawFields["size_bp"] === undefined
     ) {
-      rawFields["size_bp"] = input.sequence.replace(/[\s\d*.-]+/g, "").length;
+      rawFields["size_bp"] = input.sequence
+        .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+        .replace(/[\s\d*.-]+/g, "").length;
     }
 
     const validatedFields = this.validateEntityFields(schema, rawFields);
@@ -1004,7 +1126,9 @@ export class LimsDatabase {
       );
     }
     return items
-      .sort((a, b) => a.registryId.localeCompare(b.registryId))
+      .sort((a, b) =>
+        a.registryId.localeCompare(b.registryId, undefined, { numeric: true })
+      )
       .map((e) => structuredClone(e));
   }
 
@@ -1028,6 +1152,53 @@ export class LimsDatabase {
       patch.fields !== undefined
         ? this.validateEntityFields(schema, { ...existing.fields, ...patch.fields })
         : existing.fields;
+
+    // If entity_link / multi_link schema fields changed, prepare and validate provenance links first
+    const patchedLinkFields =
+      patch.fields !== undefined
+        ? schema.fields.filter(
+            (f) =>
+              (f.type === "entity_link" || f.type === "multi_link") &&
+              Object.prototype.hasOwnProperty.call(patch.fields, f.key)
+          )
+        : [];
+    const savedLinksSnapshot =
+      patchedLinkFields.length > 0 ? new Map(this.entityLinks) : null;
+
+    if (patchedLinkFields.length > 0) {
+      try {
+        for (const field of patchedLinkFields) {
+          for (const [linkId, link] of this.entityLinks.entries()) {
+            if (link.sourceEntityId === existing.id && link.fieldKey === field.key) {
+              this.entityLinks.delete(linkId);
+            }
+          }
+          const fval = mergedFields[field.key];
+          if (field.type === "entity_link" && typeof fval === "string" && fval) {
+            this.addEntityLink({
+              sourceEntityId: existing.id,
+              targetEntityId: fval,
+              relationship: field.key === "parent_vector" ? "parent_vector" : "schema_field",
+              fieldKey: field.key,
+            });
+          } else if (field.type === "multi_link" && Array.isArray(fval)) {
+            for (const targetId of fval) {
+              this.addEntityLink({
+                sourceEntityId: existing.id,
+                targetEntityId: String(targetId),
+                relationship: field.key === "inserts" ? "insert" : "schema_field",
+                fieldKey: field.key,
+              });
+            }
+          }
+        }
+      } catch (err) {
+        if (savedLinksSnapshot) {
+          this.entityLinks = savedLinksSnapshot;
+        }
+        throw err;
+      }
+    }
 
     const updated: RegistryEntity = {
       ...existing,
@@ -1070,6 +1241,9 @@ export class LimsDatabase {
     if (!src || !dst) {
       throw new Error("Both source and target entities must exist to create a link.");
     }
+    if (src.id === dst.id) {
+      throw new Error(`Cannot link entity "${src.registryId}" to itself (self-loop).`);
+    }
     // Avoid duplicate identical edges
     for (const existing of this.entityLinks.values()) {
       if (
@@ -1079,6 +1253,24 @@ export class LimsDatabase {
         existing.fieldKey === input.fieldKey
       ) {
         return structuredClone(existing);
+      }
+    }
+    // Reject provenance cycles: if src is reachable from dst via existing links, src -> dst closes a cycle
+    const visited = new Set<string>([dst.id]);
+    const queue: string[] = [dst.id];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const existing of this.entityLinks.values()) {
+        if (existing.sourceEntityId !== current) continue;
+        if (existing.targetEntityId === src.id) {
+          throw new Error(
+            `Cannot link "${src.registryId}" -> "${dst.registryId}": would create a provenance cycle.`
+          );
+        }
+        if (!visited.has(existing.targetEntityId)) {
+          visited.add(existing.targetEntityId);
+          queue.push(existing.targetEntityId);
+        }
       }
     }
     const link: EntityLink = {
@@ -1773,11 +1965,14 @@ export class LimsDatabase {
   ): ElnEntry {
     const existing = this.elnEntries.get(entryId);
     if (!existing) throw new Error(`ELN entry "${entryId}" not found.`);
-    if (existing.status === "signed" && patch.blocks !== undefined) {
-      throw new Error("Signed ELN entries are locked and cannot have blocks modified.");
+    if (existing.status === "signed") {
+      throw new Error("Signed ELN entries are locked and cannot be modified.");
     }
-    if (existing.status === "archived" && patch.blocks !== undefined) {
-      throw new Error("Archived ELN entries are locked and cannot have blocks modified.");
+    if (existing.status === "archived") {
+      throw new Error("Archived ELN entries are locked and cannot be modified.");
+    }
+    if (patch.status === "signed") {
+      throw new Error("Use signElnEntry() to sign an ELN entry.");
     }
 
     const hydrated =
@@ -1886,6 +2081,13 @@ export class LimsDatabase {
               notes: `Bulk-registered from ELN "${entry.title}"`,
             });
             containers.push(container);
+          } else {
+            const box = this.boxes.get(tableBlock.targetBoxId);
+            const message = box
+              ? `Entity ${entity.registryId} registered, but target box "${box.name}" (${box.id}) is full; container placement skipped.`
+              : `Entity ${entity.registryId} registered, but target box "${tableBlock.targetBoxId}" was not found; container placement skipped.`;
+            row.error = message;
+            errors.push({ rowId: row.id, message });
           }
         }
       } catch (err) {

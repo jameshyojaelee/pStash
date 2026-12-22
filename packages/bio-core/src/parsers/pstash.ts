@@ -57,7 +57,7 @@ function validateFeatureSegment(
       `Invalid .pstash.json: features[${featIdx}].segments[${segIdx}] requires non-negative integer start/end`
     );
   }
-  if (seqLen > 0 && (start > seqLen || end > seqLen)) {
+  if (start > seqLen || end > seqLen) {
     throw new Error(
       `Invalid .pstash.json: features[${featIdx}].segments[${segIdx}] (${start}..${end}) exceeds sequence length (${seqLen})`
     );
@@ -107,6 +107,7 @@ function validateFeature(
       ? rawFeat.color.trim()
       : defaultFeatureColor(type);
 
+  const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
   let qualifiers: Record<string, string[]> | undefined;
   if (rawFeat.qualifiers !== undefined) {
     if (!isPlainObject(rawFeat.qualifiers)) {
@@ -114,8 +115,9 @@ function validateFeature(
         `Invalid .pstash.json: features[${idx}].qualifiers must be an object`
       );
     }
-    const cleanQ: Record<string, string[]> = {};
+    const cleanQ = Object.create(null) as Record<string, string[]>;
     for (const [k, v] of Object.entries(rawFeat.qualifiers)) {
+      if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
       const arr = Array.isArray(v)
         ? v.filter((x): x is string => typeof x === "string")
         : typeof v === "string"
@@ -132,6 +134,30 @@ function validateFeature(
       if (k === "_gb_segment_strands") {
         if (arr.length === segments.length && arr.every((s) => s === "1" || s === "-1")) {
           cleanQ._gb_segment_strands = arr;
+        }
+        continue;
+      }
+      if (k === "_gb_remote_accessions") {
+        if (
+          arr.length === segments.length &&
+          arr.every((a) => /^[A-Za-z0-9_.-]*$/.test(a))
+        ) {
+          cleanQ._gb_remote_accessions = arr;
+        }
+        continue;
+      }
+      if (k === "_gb_loc_op") {
+        if (arr[0] === "order" || arr[0] === "bond" || arr[0] === "join") {
+          cleanQ._gb_loc_op = [arr[0]];
+        }
+        continue;
+      }
+      if (k === "_gb_segment_partials") {
+        if (
+          arr.length === segments.length &&
+          arr.every((p) => p === "" || p === "<" || p === ">" || p === "<>")
+        ) {
+          cleanQ._gb_segment_partials = arr;
         }
         continue;
       }
@@ -157,12 +183,16 @@ function validateFeature(
         cleanedKey && !cleanedKey.startsWith("_")
           ? cleanedKey
           : sanitizeInsdcQualifierKey(k);
-      if (!safeKey || safeKey.startsWith("_")) continue;
-      if (!cleanQ[safeKey]) cleanQ[safeKey] = [];
+      if (!safeKey || safeKey.startsWith("_") || FORBIDDEN_PROTO_KEYS.has(safeKey)) continue;
+      if (!Object.prototype.hasOwnProperty.call(cleanQ, safeKey)) cleanQ[safeKey] = [];
       cleanQ[safeKey].push(...arr);
     }
-    if (Object.keys(cleanQ).length > 0) {
-      qualifiers = cleanQ;
+    const qKeys = Object.keys(cleanQ);
+    if (qKeys.length > 0) {
+      qualifiers = {};
+      for (const qk of qKeys) {
+        qualifiers[qk] = cleanQ[qk];
+      }
     }
   }
 
@@ -192,7 +222,8 @@ function validateFeature(
 function validatePrimer(
   rawPrimer: unknown,
   idx: number,
-  seqLen: number
+  seqLen: number,
+  topology: Topology
 ): Primer {
   if (!isPlainObject(rawPrimer)) {
     throw new Error(`Invalid .pstash.json: primers[${idx}] must be an object`);
@@ -211,9 +242,14 @@ function validatePrimer(
       `Invalid .pstash.json: primers[${idx}] requires non-negative integer start/end`
     );
   }
-  if (seqLen > 0 && (rawPrimer.start > seqLen || rawPrimer.end > seqLen)) {
+  if (rawPrimer.start > seqLen || rawPrimer.end > seqLen) {
     throw new Error(
       `Invalid .pstash.json: primers[${idx}] coordinates (${rawPrimer.start}..${rawPrimer.end}) exceed sequence length (${seqLen})`
+    );
+  }
+  if (topology === "linear" && rawPrimer.start > rawPrimer.end) {
+    throw new Error(
+      `Invalid .pstash.json: primers[${idx}] linear primer must have start <= end (${rawPrimer.start}..${rawPrimer.end})`
     );
   }
   if (rawPrimer.strand !== 1 && rawPrimer.strand !== -1) {
@@ -276,7 +312,13 @@ function validateHistoryNode(rawNode: unknown, idx: number, fallbackIso: string)
   };
 }
 
-function validateAlignmentRecord(rawRec: unknown, idx: number, fallbackIso: string): AlignmentRecord {
+function validateAlignmentRecord(
+  rawRec: unknown,
+  idx: number,
+  fallbackIso: string,
+  seqLen: number,
+  topology: Topology
+): AlignmentRecord {
   if (!isPlainObject(rawRec)) {
     throw new Error(`Invalid .pstash.json: alignments[${idx}] must be an object`);
   }
@@ -291,6 +333,16 @@ function validateAlignmentRecord(rawRec: unknown, idx: number, fallbackIso: stri
   }
   if (!isNonNegativeInt(rawRec.refStart) || !isNonNegativeInt(rawRec.refEnd)) {
     throw new Error(`Invalid .pstash.json: alignments[${idx}] requires non-negative integer refStart/refEnd`);
+  }
+  if (rawRec.refStart > seqLen || rawRec.refEnd > seqLen) {
+    throw new Error(
+      `Invalid .pstash.json: alignments[${idx}] coordinates (${rawRec.refStart}..${rawRec.refEnd}) exceed sequence length (${seqLen})`
+    );
+  }
+  if (topology === "linear" && rawRec.refStart > rawRec.refEnd) {
+    throw new Error(
+      `Invalid .pstash.json: alignments[${idx}] linear alignment must have refStart <= refEnd (${rawRec.refStart}..${rawRec.refEnd})`
+    );
   }
   if (!Array.isArray(rawRec.variants)) {
     throw new Error(`Invalid .pstash.json: alignments[${idx}].variants must be an array`);
@@ -393,12 +445,32 @@ export function parsePstash(input: Uint8Array | ArrayBuffer | string): Construct
     validateFeature(f, idx, cleanSeq.length, topology)
   );
   const primers = obj.primers.map((p, idx) =>
-    validatePrimer(p, idx, cleanSeq.length)
+    validatePrimer(p, idx, cleanSeq.length, topology)
   );
   const history = obj.history.map((h, idx) => validateHistoryNode(h, idx, now));
   const alignments = obj.alignments.map((a, idx) =>
-    validateAlignmentRecord(a, idx, now)
+    validateAlignmentRecord(a, idx, now, cleanSeq.length, topology)
   );
+  if (Array.isArray(obj.crisprGuides)) {
+    for (let gIdx = 0; gIdx < obj.crisprGuides.length; gIdx++) {
+      const g = obj.crisprGuides[gIdx];
+      if (!isPlainObject(g)) {
+        throw new Error(`Invalid .pstash.json: crisprGuides[${gIdx}] must be an object`);
+      }
+      if (typeof g.id !== "string" || !g.id.trim()) {
+        throw new Error(`Invalid .pstash.json: crisprGuides[${gIdx}].id must be a non-empty string`);
+      }
+      if (typeof g.spacer !== "string" || !g.spacer.trim()) {
+        throw new Error(`Invalid .pstash.json: crisprGuides[${gIdx}].spacer must be a non-empty string`);
+      }
+      if (typeof g.pam !== "string") {
+        throw new Error(`Invalid .pstash.json: crisprGuides[${gIdx}].pam must be a string`);
+      }
+      if (!isNonNegativeInt(g.start) || !isNonNegativeInt(g.end)) {
+        throw new Error(`Invalid .pstash.json: crisprGuides[${gIdx}] requires non-negative integer start/end`);
+      }
+    }
+  }
 
   const meta = obj.metadata;
   const methylation = isPlainObject(meta.methylation)

@@ -22,7 +22,7 @@ import type {
 import type { TargetOrganism } from "../types/crispr";
 import type { ThermoParams } from "../types/thermo";
 import { gcContent, reverseComplement } from "../sequence/iupac";
-import { replaceRange, sliceCircular } from "../sequence/operations";
+import { replaceRange, rotateOrigin, sliceCircular } from "../sequence/operations";
 import {
   extractFeatureSequence,
   getGeneticCode,
@@ -390,6 +390,7 @@ export function simulatePcr(
   }
 
   let wrapsOrigin = false;
+  let fullCircleOverlap = false;
   let templateCore: string;
   if (template.topology === "circular") {
     const rawClockwiseSpan = mod(spanEnd - spanStart, tplLen);
@@ -401,6 +402,7 @@ export function simulatePcr(
       // Overlapping diverging inverse PCR (e.g. fwd [105..125), rev [100..120)):
       // amplifies the full circular plasmid plus the overlapping region (~tplLen + overlap).
       wrapsOrigin = true;
+      fullCircleOverlap = true;
       templateCore =
         spanStart < spanEnd
           ? template.sequence.slice(spanStart) + template.sequence.slice(0, spanEnd)
@@ -492,16 +494,35 @@ export function simulatePcr(
   }
 
   const tailOffset = fwdBind.tailSequence.length;
-  const remappedFeatures = remapFeaturesFromSpan(
-    template,
-    spanStart,
-    spanEnd,
-    templateCore.length,
-    wrapsOrigin,
-    invertedPair,
-    tailOffset,
-    "pcr",
-  );
+  let remappedFeatures: Feature[];
+  if (fullCircleOverlap && tplLen > 0) {
+    // Full-circle overlapping inverse PCR spans the complete rotated template [spanStart..spanStart+tplLen)
+    // plus the primer overlap extension; rotateOrigin preserves all features cleanly without dropping the middle plasmid.
+    const rotatedTpl = rotateOrigin(template, spanStart);
+    const extraLen = Math.max(0, templateCore.length - tplLen);
+    const fullCircleChildOffset = invertedPair ? tailOffset + extraLen : tailOffset;
+    remappedFeatures = remapFeaturesFromSpan(
+      rotatedTpl,
+      0,
+      tplLen,
+      tplLen,
+      false,
+      invertedPair,
+      fullCircleChildOffset,
+      "pcr",
+    );
+  } else {
+    remappedFeatures = remapFeaturesFromSpan(
+      template,
+      spanStart,
+      spanEnd,
+      templateCore.length,
+      wrapsOrigin,
+      invertedPair,
+      tailOffset,
+      "pcr",
+    );
+  }
 
   const fwdName = opts.forwardPrimerName ?? `${template.name}_PCR_F`;
   const revName = opts.reversePrimerName ?? `${template.name}_PCR_R`;
@@ -1206,7 +1227,10 @@ export function designMutagenesis(
         ? mod(mutEditEnd, mutLen)
         : mutEditEnd;
     fwdEndCoord = mod(fwdStartCoord + fwdAnnealSeq.length, mutLen) || mutLen;
-    revEndCoord = mutEditStart;
+    revEndCoord =
+      mutatedBase.topology === "circular" && mutLen > 0
+        ? mod(mutEditStart, mutLen) || mutLen
+        : mutEditStart;
     revStartCoord =
       mutatedBase.topology === "circular"
         ? mod(mutEditStart - revAnnealSeq.length, mutLen)

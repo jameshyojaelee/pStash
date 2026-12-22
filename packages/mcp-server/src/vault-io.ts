@@ -674,6 +674,14 @@ export class VaultManager {
       options,
     );
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    // Refuse to overwrite through an existing symlink (even one pointing inside the vault)
+    try {
+      if (fs.lstatSync(absPath).isSymbolicLink()) {
+        throw new Error(`Refusing to write construct through symlink "${relativePath}"`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
 
     let serialized: string | Uint8Array | undefined;
     if (

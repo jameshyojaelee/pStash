@@ -12,6 +12,9 @@ export type PrimerOrderFormat =
   | "twist_csv"
   | "genscript_csv";
 
+export const MAX_STANDARD_OLIGO_BP = 200;
+export const MAX_LONG_OLIGO_BP = 300;
+
 export interface PrimerOrderExportOptions {
   /** Include header row (default: true). */
   includeHeader?: boolean;
@@ -21,14 +24,45 @@ export interface PrimerOrderExportOptions {
   zeroPadWell?: boolean;
   /** Fill wells by row ("A1, A2, ..., A12, B1") or by column ("A1, B1, ..., H1, A2") (default: "row"). */
   plateFillOrder?: "row" | "column";
+  /** Optional array populated with non-fatal synthesis warnings (e.g. >200 bp / >300 bp oligos). */
+  warnings?: string[];
+  /** Optional callback invoked for each synthesis warning. */
+  onWarning?: (warning: string) => void;
+}
+
+/** Collect synthesis-length warnings for primer order entries (>200 bp / >300 bp). */
+export function validatePrimerOrderEntries(
+  entries: readonly PrimerOrderEntry[],
+): string[] {
+  const warnings: string[] = [];
+  for (const e of entries) {
+    const seqLen = e.sequence.replace(/\s+/g, "").length;
+    const len = seqLen > 0 ? seqLen : e.length;
+    if (len > MAX_LONG_OLIGO_BP) {
+      warnings.push(
+        `Oligo "${e.name}" is ${len} bp (> ${MAX_LONG_OLIGO_BP} bp), exceeding standard/Ultramer oligo synthesis limits; order as a dsDNA gene fragment (gBlock/eBlock/Twist fragment) instead.`,
+      );
+    } else if (len > MAX_STANDARD_OLIGO_BP) {
+      warnings.push(
+        `Oligo "${e.name}" is ${len} bp (> ${MAX_STANDARD_OLIGO_BP} bp), exceeding standard 200 nt oligo limits (may require oPool or dsDNA fragment ordering).`,
+      );
+    }
+  }
+  return warnings;
 }
 
 const WELL_ROWS = ["A", "B", "C", "D", "E", "F", "G", "H"] as const;
 
-const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+const FORMULA_TRIGGER_RE = /^[\t\r]|^["'\s]*[=+\-@]/;
 
 function neutralizeSpreadsheetFormula(str: string): string {
-  return FORMULA_TRIGGER_RE.test(str) ? `'${str}` : str;
+  if (
+    FORMULA_TRIGGER_RE.test(str) &&
+    !/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(str)
+  ) {
+    return `'${str}`;
+  }
+  return str;
 }
 
 function escapeCsvCell(value: string | number | undefined): string {
@@ -64,7 +98,7 @@ export function indexToWellCoordinate(
   index: number,
   options: { zeroPadWell?: boolean; plateFillOrder?: "row" | "column" } = {},
 ): { plateNumber: number; wellPosition: string } {
-  const safeIndex = Math.max(0, Math.floor(index));
+  const safeIndex = Number.isFinite(index) ? Math.max(0, Math.floor(index)) : 0;
   const plateNumber = Math.floor(safeIndex / 96) + 1;
   const withinPlate = safeIndex % 96;
 
@@ -85,9 +119,16 @@ export function indexToWellCoordinate(
   };
 }
 
+function normalizeWellKey(plateNumber: number, wellPosition: string): string {
+  const m = /^([A-H])0*(\d{1,2})$/i.exec(wellPosition.trim());
+  const normWell = m ? `${m[1].toUpperCase()}${Number(m[2])}` : wellPosition.trim().toUpperCase();
+  return `${plateNumber}:${normWell}`;
+}
+
 /**
  * Assign 96-well plate coordinates (`A1..H12`, incrementing `plateNumber` every 96 oligos)
  * to any primer entries that do not already carry well positions (or unconditionally when `overwrite` is true).
+ * Tracks already-occupied wells to avoid duplicate well collisions.
  */
 export function assignWellCoordinates(
   entries: readonly PrimerOrderEntry[],
@@ -97,15 +138,40 @@ export function assignWellCoordinates(
     overwrite?: boolean;
   } = {},
 ): PrimerOrderEntry[] {
-  return entries.map((entry, idx) => {
-    if (!options.overwrite && entry.wellPosition && entry.plateNumber) {
+  if (options.overwrite) {
+    return entries.map((entry, idx) => {
+      const coord = indexToWellCoordinate(idx, options);
+      return {
+        ...entry,
+        wellPosition: coord.wellPosition,
+        plateNumber: coord.plateNumber,
+      };
+    });
+  }
+
+  const occupied = new Set<string>();
+  for (const entry of entries) {
+    if (entry.wellPosition && entry.plateNumber) {
+      occupied.add(normalizeWellKey(entry.plateNumber, entry.wellPosition));
+    }
+  }
+
+  let nextIdx = 0;
+  return entries.map((entry) => {
+    if (entry.wellPosition && entry.plateNumber) {
       return { ...entry };
     }
-    const coord = indexToWellCoordinate(idx, options);
+    let coord = indexToWellCoordinate(nextIdx++, options);
+    while (occupied.has(normalizeWellKey(coord.plateNumber, coord.wellPosition))) {
+      coord = indexToWellCoordinate(nextIdx++, options);
+    }
+    const wellPosition = entry.wellPosition ?? coord.wellPosition;
+    const plateNumber = entry.plateNumber ?? coord.plateNumber;
+    occupied.add(normalizeWellKey(plateNumber, wellPosition));
     return {
       ...entry,
-      wellPosition: options.overwrite ? coord.wellPosition : (entry.wellPosition ?? coord.wellPosition),
-      plateNumber: options.overwrite ? coord.plateNumber : (entry.plateNumber ?? coord.plateNumber),
+      wellPosition,
+      plateNumber,
     };
   });
 }
@@ -164,6 +230,16 @@ export function exportPrimerOrder(
   format: PrimerOrderFormat,
   options: PrimerOrderExportOptions = {},
 ): string {
+  const collectedWarnings = validatePrimerOrderEntries(entries);
+  if (collectedWarnings.length > 0) {
+    if (options.warnings) {
+      options.warnings.push(...collectedWarnings);
+    }
+    if (options.onWarning) {
+      for (const w of collectedWarnings) options.onWarning(w);
+    }
+  }
+
   const includeHeader = options.includeHeader ?? true;
   const platePrefix = options.plateNamePrefix ?? "Plate";
   const lines: string[] = [];

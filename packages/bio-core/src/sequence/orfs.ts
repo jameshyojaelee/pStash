@@ -5,7 +5,7 @@
 
 import type { Construct, Topology } from "../types/construct";
 import { reverseComplement } from "./iupac";
-import { getGeneticCode, translateDna } from "./translation";
+import { getGeneticCode, translateCodon, translateDna } from "./translation";
 
 export interface FindOrfsOptions {
   /** Sequence topology (defaults to construct.topology if Construct passed, else "linear"). */
@@ -59,12 +59,15 @@ export function findOrfs(
   target: string | Pick<Construct, "sequence" | "topology">,
   options: FindOrfsOptions = {},
 ): OrfResult[] {
-  const seq = (typeof target === "string" ? target : target.sequence).toUpperCase().replace(/U/g, "T");
+  const seq = (typeof target === "string" ? target : target.sequence)
+    .toUpperCase()
+    .replace(/\s+/g, "")
+    .replace(/U/g, "T");
   const topology: Topology =
     options.topology ?? (typeof target === "string" ? "linear" : target.topology);
   const {
     minAaLength = 75,
-    startCodons = ["ATG"],
+    startCodons,
     table = 1,
     nested = "longest",
     requireStopCodon = true,
@@ -75,7 +78,9 @@ export function findOrfs(
   if (len < 3) return [];
 
   const code = getGeneticCode(table);
-  const startSet = new Set(startCodons.map((c) => c.toUpperCase().replace(/U/g, "T")));
+  const effectiveStartCodons =
+    startCodons ?? (table === 1 ? ["ATG"] : Array.from(code.startCodons));
+  const startSet = new Set(effectiveStartCodons.map((c) => c.toUpperCase().replace(/U/g, "T")));
   const results: OrfResult[] = [];
   const seen = new Set<string>();
 
@@ -89,8 +94,11 @@ export function findOrfs(
 
       for (let pos = offset; pos + 3 <= scanLimit; pos += 3) {
         const codon = scanSeq.slice(pos, pos + 3);
+        const isStop =
+          code.stopCodons.has(codon) ||
+          (!(codon in code.codons) && translateCodon(codon, table) === "*");
 
-        if (code.stopCodons.has(codon)) {
+        if (isStop) {
           if (pendingStarts.length > 0) {
             const exceedsLen: number[] = [];
             const withinLen: number[] = [];
@@ -205,12 +213,15 @@ function emitOrf(
   if (strandVal === 1) {
     fwdStart = strandStart;
     wrapsOrigin = strandStart + lengthBp > len;
-    fwdEnd = wrapsOrigin ? mod(strandStart + lengthBp, len) : strandStart + lengthBp;
+    const rawEnd = wrapsOrigin ? mod(strandStart + lengthBp, len) : strandStart + lengthBp;
+    // Preserve full-circle extraction when start === end (lengthBp === len && start > 0)
+    fwdEnd = wrapsOrigin && rawEnd === fwdStart && lengthBp === len ? fwdStart + len : rawEnd;
   } else {
     const rcEnd = strandStart + lengthBp;
     fwdStart = mod(len - rcEnd, len);
     wrapsOrigin = fwdStart + lengthBp > len;
-    fwdEnd = wrapsOrigin ? mod(fwdStart + lengthBp, len) : len - strandStart;
+    const rawEnd = wrapsOrigin ? mod(fwdStart + lengthBp, len) : len - strandStart;
+    fwdEnd = wrapsOrigin && rawEnd === fwdStart && lengthBp === len ? fwdStart + len : rawEnd;
   }
 
   const key = `${strandVal}:${fwdStart}:${fwdEnd}:${lengthBp}`;

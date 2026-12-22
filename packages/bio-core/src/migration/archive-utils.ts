@@ -7,7 +7,9 @@
  * - Canonical REBASE enzyme name validation helper (`canonicalizeEnzymeList`)
  */
 
-import { base64ToBytes, unescapeXml } from "../parsers/utils";
+import { base64ToBytes, fileExtension, unescapeXml } from "../parsers/utils";
+import { isZipBytes, readZipEntries, sanitizeZipEntryPath } from "../parsers/zip";
+import type { MigrationDiagnostic, MigrationFileEntry } from "./types";
 export {
   createZipArchive,
   gunzip,
@@ -437,4 +439,122 @@ export function canonicalizeEnzymeList(
   }
 
   return { enzymes, unresolvedEnzymes };
+}
+
+/**
+ * Recursively expand `.zip` archives into virtual `MigrationFileEntry[]`
+ * (skipping macOS `__MACOSX/` and `._*` AppleDouble junk, bounded depth).
+ */
+export function expandMigrationZipEntries(
+  entries: MigrationFileEntry[],
+  diagnostics: MigrationDiagnostic[],
+  maxDepth = 3
+): MigrationFileEntry[] {
+  const expanded: MigrationFileEntry[] = [];
+
+  const visit = (list: MigrationFileEntry[], depth: number, prefix: string) => {
+    for (const entry of list) {
+      const ext = fileExtension(entry.relativePath);
+      if (ext === ".zip") {
+        if (depth >= maxDepth) {
+          diagnostics.push({
+            level: "warning",
+            code: "PARSE_ERROR",
+            file: entry.relativePath,
+            message: `Skipped deeply nested ZIP archive beyond max depth (${maxDepth}).`,
+          });
+          continue;
+        }
+        if (!isZipBytes(entry.bytes)) {
+          diagnostics.push({
+            level: "error",
+            code: "PARSE_ERROR",
+            file: entry.relativePath,
+            message: "Invalid or corrupted ZIP archive (missing PK signature)",
+          });
+          continue;
+        }
+        try {
+          const zipFiles = readZipEntries(entry.bytes);
+          const nested: MigrationFileEntry[] = [];
+          for (const zf of zipFiles) {
+            if (zf.isDirectory) continue;
+            const safePath = sanitizeZipEntryPath(zf.path);
+            if (!safePath) continue;
+            if (
+              safePath.startsWith("__MACOSX/") ||
+              safePath.startsWith("._") ||
+              safePath.includes("/._")
+            ) {
+              continue;
+            }
+            const joined = prefix ? `${prefix}/${safePath}` : safePath;
+            nested.push({
+              relativePath: joined,
+              bytes: zf.data,
+              modifiedAt: entry.modifiedAt,
+            });
+          }
+          visit(nested, depth + 1, "");
+        } catch (err) {
+          diagnostics.push({
+            level: "error",
+            code: "PARSE_ERROR",
+            file: entry.relativePath,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else {
+        const safePath = sanitizeZipEntryPath(entry.relativePath) || entry.relativePath;
+        if (
+          safePath.startsWith("__MACOSX/") ||
+          safePath.startsWith("._") ||
+          safePath.includes("/._")
+        ) {
+          continue;
+        }
+        expanded.push({
+          ...entry,
+          relativePath: safePath,
+        });
+      }
+    }
+  };
+
+  visit(entries, 0, "");
+  return expanded;
+}
+
+const EXPECTED_CONSTRUCT_EXTENSIONS = new Set([
+  ".dna",
+  ".rna",
+  ".prot",
+  ".gb",
+  ".gbk",
+  ".genbank",
+  ".gp",
+  ".ape",
+  ".fa",
+  ".fasta",
+  ".fas",
+  ".fna",
+  ".faa",
+  ".embl",
+  ".gff",
+  ".gff3",
+  ".xdna",
+  ".geneious",
+  ".sbol",
+  ".gcg",
+]);
+
+/**
+ * Returns true if a file path has a recognized biological sequence/construct extension
+ * (e.g. `.dna`, `.gb`, `.ape`, `.fasta`, `.pstash.json`) so corrupt or unreadable files
+ * can be surfaced as diagnostics instead of silently dropped.
+ */
+export function isExpectedConstructFile(relativePath: string): boolean {
+  const lower = relativePath.toLowerCase();
+  if (lower.endsWith(".pstash.json")) return true;
+  return EXPECTED_CONSTRUCT_EXTENSIONS.has(fileExtension(lower));
 }

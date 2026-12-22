@@ -44,12 +44,14 @@ export function registerConvertCommand(program: Command): void {
             constructName: primary.name,
             length: primary.sequence.length,
             topology: primary.topology,
+            moleculeType: primary.moleculeType,
             ...(constructs.length > 1
               ? {
                   constructs: constructs.map((c) => ({
                     name: c.name,
                     length: c.sequence.length,
                     topology: c.topology,
+                    moleculeType: c.moleculeType,
                   })),
                 }
               : {}),

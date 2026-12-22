@@ -338,7 +338,6 @@ describe("@pstash/bio-data", () => {
         "cbh-promoter",
         "3xflag-tag",
         "sv40-nls",
-        "spcas9",
         "nucleoplasmin-nls",
         "bgh-polya",
         "hu6-promoter",
@@ -354,9 +353,12 @@ describe("@pstash/bio-data", () => {
           `Expected pX330-Cas9 to contain ${id}`,
         ).toBe(true);
       }
-      // pX330 AmpR differs from pUC19 AmpR by 4 silent SNPs (>99.5% identity)
+      // pX330 AmpR differs from pUC19 AmpR by 4 silent SNPs (>99.5% identity), and pX330 fuses SpCas9 at D2 (>99.9% identity)
       expect(
         bestIdentityMatch(STARTER_SEQS.px330Cas9, COMMON_FEATURE_MAP["ampr"].sequence),
+      ).toBeGreaterThan(0.99);
+      expect(
+        bestIdentityMatch(STARTER_SEQS.px330Cas9, COMMON_FEATURE_MAP["spcas9"].sequence),
       ).toBeGreaterThan(0.99);
     });
   });

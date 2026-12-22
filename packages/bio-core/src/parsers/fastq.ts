@@ -12,10 +12,20 @@ export interface FastqParseOptions {
   phredOffset?: 33 | 64;
 }
 
-function decodeQualities(qualStr: string, offset: 33 | 64): number[] {
+function decodeQualities(
+  qualStr: string,
+  offset: 33 | 64,
+  strictOffset = false
+): number[] {
   const out = new Array<number>(qualStr.length);
   for (let i = 0; i < qualStr.length; i++) {
-    out[i] = Math.max(0, qualStr.charCodeAt(i) - offset);
+    const code = qualStr.charCodeAt(i);
+    if (strictOffset && offset === 64 && code < 59) {
+      throw new Error(
+        `Invalid Phred+64 quality character (ASCII ${code}); expected ASCII >= 59`
+      );
+    }
+    out[i] = Math.max(0, code - offset);
   }
   return out;
 }
@@ -30,11 +40,13 @@ function detectPhredOffset(rawQuals: string[]): 33 | 64 {
       if (code > maxCode) maxCode = code;
     }
   }
-  // Modern Sanger / ONT / PacBio HiFi / Plasmidsaurus Phred+33 uses ASCII 33..126 (Q0..Q93,
-  // including high-Q HiFi reads with Q31..Q93 = ASCII 64..126 `'@'`..`'~'`).
-  // Legacy Illumina 1.3-1.7 Phred+64 strictly uses ASCII 64..104 (Q0..Q40, `'@'`..`'h'`)
-  // and never emits high Phred+33 markers above 104 (e.g. `'~'` = 126).
-  if (minCode >= 64 && maxCode > 93 && maxCode <= 104) {
+  if (minCode > maxCode) return 33;
+  // Standard Sanger / Illumina 1.8+ / ONT Phred+33 uses ASCII 33..83 (`!`..`S`, Q0..Q50),
+  // and PacBio HiFi Phred+33 reaches Q73..Q93 (ASCII 106..126, up to `~`).
+  // Legacy Illumina 1.3-1.7 Phred+64 uses ASCII 64..105 (Q0..Q41, `@`..`i`) and
+  // Solexa+64 uses ASCII 59..105 (`;`..`i`, Q -5..41), peaking above Q19 (ASCII > 83)
+  // while never dropping below 59 or exceeding 105.
+  if (minCode >= 59 && maxCode > 83 && maxCode <= 105) {
     return 64;
   }
   return 33;
@@ -101,6 +113,15 @@ export function parseFastq(
     if (i >= lines.length || !lines[i].startsWith("+")) {
       throw new Error(`Invalid FASTQ record "${id}": missing '+' separator`);
     }
+    const plusRest = lines[i].slice(1).trim();
+    if (plusRest.length > 0 && plusRest !== headerContent) {
+      const plusId = plusRest.split(/\s/, 1)[0];
+      if (plusId !== id) {
+        throw new Error(
+          `Invalid FASTQ record "${id}": '+' separator ID "${plusId}" does not match '@' header ID`
+        );
+      }
+    }
     i++; // skip '+' line
 
     // Read quality lines matching sequence length (preserve spaces/tabs to reject invalid Phred chars)
@@ -140,12 +161,13 @@ export function parseFastq(
     throw new Error("No valid FASTQ records found");
   }
 
+  const explicitOffset = options.phredOffset !== undefined;
   const offset =
     options.phredOffset ??
     detectPhredOffset(rawRecords.map((r) => r.qualityString));
 
   return rawRecords.map((r) => {
-    const qualities = decodeQualities(r.qualityString, offset);
+    const qualities = decodeQualities(r.qualityString, offset, explicitOffset);
     // Normalize stored qualityString to Phred+33 per FastqRead contract
     const normalizedQualStr =
       offset === 33
@@ -165,7 +187,9 @@ export function parseFastq(
 export function writeFastq(reads: FastqRead[]): string {
   const lines: string[] = [];
   for (const r of reads) {
-    const header = r.description ? `@${r.id} ${r.description}` : `@${r.id}`;
+    const safeId = r.id.replace(/[\r\n]+/g, " ").trim() || "read";
+    const safeDesc = r.description?.replace(/[\r\n]+/g, " ").trim();
+    const header = safeDesc ? `@${safeId} ${safeDesc}` : `@${safeId}`;
     const qStr =
       r.qualities && r.qualities.length === r.sequence.length
         ? r.qualities

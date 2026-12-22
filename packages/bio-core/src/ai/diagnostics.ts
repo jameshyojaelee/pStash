@@ -13,8 +13,8 @@
 
 import type { Construct, Feature, GoldenGateEnzyme, VerificationReport } from "../types/index";
 import { findRestrictionSites } from "../enzymes/digest";
-import { gcContent } from "../sequence/iupac";
-import { extractFeatureSequence, translateDna } from "../sequence/translation";
+import { gcContent, reverseComplement } from "../sequence/iupac";
+import { extractFeatureSequence, getGeneticCode, translateDna } from "../sequence/translation";
 import { auditViralVector } from "./viral-qc";
 
 export type BioDiagnosticSeverity = "error" | "warning" | "info";
@@ -149,13 +149,79 @@ function getFeaturePrimaryRange(feature: Feature): { start: number; end: number 
   return { start, end };
 }
 
+function mod(n: number, m: number): number {
+  return m <= 0 ? 0 : ((n % m) + m) % m;
+}
+
+function expandCircularInterval(
+  start: number,
+  end: number,
+  seqLen: number,
+): Array<{ start: number; end: number }> {
+  if (seqLen <= 0 || start === end) return [];
+  if (start < end) {
+    return [{ start: Math.max(0, start), end: Math.min(seqLen, end) }];
+  }
+  const pieces: Array<{ start: number; end: number }> = [];
+  if (start < seqLen) pieces.push({ start, end: seqLen });
+  if (end > 0) pieces.push({ start: 0, end: Math.min(seqLen, end) });
+  return pieces;
+}
+
 function rangesOverlap(
   aStart: number,
   aEnd: number,
   bStart: number,
   bEnd: number,
+  seqLen = Number.MAX_SAFE_INTEGER,
 ): boolean {
-  return aStart < bEnd && bStart < aEnd;
+  if (aStart <= aEnd && bStart <= bEnd) {
+    return aStart < bEnd && bStart < aEnd;
+  }
+  const aPieces = expandCircularInterval(aStart, aEnd, seqLen);
+  const bPieces = expandCircularInterval(bStart, bEnd, seqLen);
+  for (const a of aPieces) {
+    for (const b of bPieces) {
+      if (a.start < b.end && b.start < a.end) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Map a 5'->3' offset and length within a coding feature back to genomic coordinates,
+ * properly accounting for `-1` strand orientation and circular origin wrapping.
+ */
+function cdsOffsetToGenomicRange(
+  feat: Feature,
+  cdsOffset: number,
+  spanLen: number,
+  seqLen: number,
+  isCircular: boolean,
+): { start: number; end: number } | undefined {
+  const range = getFeaturePrimaryRange(feat);
+  if (!range || seqLen <= 0) return undefined;
+
+  if (feat.strand === -1) {
+    // On -1 strand, 5' start is at the high genomic coordinate (`range.end`) and moves downward
+    if (isCircular && range.start > range.end) {
+      const end = mod(range.end - cdsOffset, seqLen) || seqLen;
+      const start = mod(range.end - cdsOffset - spanLen, seqLen);
+      return { start, end };
+    }
+    const end = Math.max(0, Math.min(seqLen, range.end - cdsOffset));
+    const start = Math.max(0, Math.min(end, end - spanLen));
+    return { start, end };
+  }
+
+  if (isCircular && range.start > range.end) {
+    const start = mod(range.start + cdsOffset, seqLen);
+    const end = mod(range.start + cdsOffset + spanLen, seqLen) || seqLen;
+    return { start, end };
+  }
+  const start = Math.max(0, Math.min(seqLen - 1, range.start + cdsOffset));
+  const end = Math.min(seqLen, start + spanLen);
+  return { start, end };
 }
 
 /**
@@ -212,42 +278,44 @@ export function diagnoseConstruct(
         });
       }
 
-      // Start codon check (skip partial fusion tags < 60 bp)
+      // Start codon check (skip partial fusion tags < 60 bp; table-aware for mitochondrial/bacterial codes)
+      const tableId = feat.translationTable ?? 1;
+      const geneticCode = getGeneticCode(tableId);
+      const validStarts = tableId === 1 ? VALID_START_CODONS : geneticCode.startCodons;
+      const validStops = tableId === 1 ? STOP_CODONS : geneticCode.stopCodons;
+      const isCircular = construct.topology === "circular";
+
       const firstCodon = cdsSeq.slice(0, 3);
-      if (cdsSeq.length >= 60 && !VALID_START_CODONS.has(firstCodon)) {
+      if (cdsSeq.length >= 60 && !validStarts.has(firstCodon)) {
+        const startRange = cdsOffsetToGenomicRange(feat, 0, 3, seqLen, isCircular);
         diagnostics.push({
           id: `diag-start-${feat.id}`,
           severity: "warning",
           category: "cds_integrity",
           code: "CDS_MISSING_START",
           title: `Non-canonical start codon in ${feat.name}`,
-          message: `CDS "${feat.name}" starts with "${firstCodon}" instead of ATG/GTG/TTG.`,
-          range: range
-            ? { start: range.start, end: Math.min(seqLen, range.start + 3) }
-            : undefined,
+          message: `CDS "${feat.name}" starts with "${firstCodon}" instead of ${Array.from(validStarts).slice(0, 4).join("/")}.`,
+          range: startRange,
           featureId: feat.id,
           featureName: feat.name,
-          quickFix: range
-            ? { kind: "focus_range", label: "Jump to 5′ end", start: range.start, end: Math.min(seqLen, range.start + 3) }
+          quickFix: startRange
+            ? { kind: "focus_range", label: "Jump to 5′ end", start: startRange.start, end: startRange.end }
             : undefined,
         });
       }
 
       // Premature internal stop codon check
       const translation = translateDna(cdsSeq, {
-        table: feat.translationTable ?? 1,
+        table: tableId,
         stopAtFirstStop: false,
       });
       const internalStopIdx = translation.slice(0, Math.max(0, translation.length - 1)).indexOf("*");
       if (internalStopIdx >= 0) {
         const ntOffset = internalStopIdx * 3;
-        const approxStart =
-          range && feat.strand === 1
-            ? Math.min(seqLen - 1, range.start + ntOffset)
-            : range
-              ? Math.max(0, range.end - ntOffset - 3)
-              : 0;
-        const approxEnd = Math.min(seqLen, approxStart + 3);
+        const stopRange = cdsOffsetToGenomicRange(feat, ntOffset, 3, seqLen, isCircular) ?? {
+          start: 0,
+          end: Math.min(seqLen, 3),
+        };
         diagnostics.push({
           id: `diag-premature-stop-${feat.id}`,
           severity: "error",
@@ -255,31 +323,36 @@ export function diagnoseConstruct(
           code: "CDS_PREMATURE_STOP",
           title: `Premature stop codon in ${feat.name}`,
           message: `Internal stop codon (*) at residue ${internalStopIdx + 1} (${cdsSeq.slice(ntOffset, ntOffset + 3)}) will truncate "${feat.name}" prematurely.`,
-          range: { start: approxStart, end: approxEnd },
+          range: stopRange,
           featureId: feat.id,
           featureName: feat.name,
           quickFix: {
             kind: "focus_range",
             label: `Jump to aa ${internalStopIdx + 1}`,
-            start: approxStart,
-            end: approxEnd,
+            start: stopRange.start,
+            end: stopRange.end,
           },
         });
       }
 
-      // Missing terminal stop codon check (only for standalone full CDS >= 180 bp)
+      // Missing terminal stop codon check (only for standalone full CDS >= 180 bp; table-aware e.g. Table 2 AGA/AGG)
       const lastCodon = cdsSeq.length % 3 === 0 ? cdsSeq.slice(-3) : "";
-      if (cdsSeq.length >= 180 && lastCodon && !STOP_CODONS.has(lastCodon)) {
+      if (cdsSeq.length >= 180 && lastCodon && !validStops.has(lastCodon)) {
+        const termRange = cdsOffsetToGenomicRange(
+          feat,
+          Math.max(0, cdsSeq.length - 3),
+          3,
+          seqLen,
+          isCircular,
+        );
         diagnostics.push({
           id: `diag-nostop-${feat.id}`,
           severity: "info",
           category: "cds_integrity",
           code: "CDS_NO_TERMINAL_STOP",
           title: `No terminal stop codon in ${feat.name}`,
-          message: `CDS "${feat.name}" ends with "${lastCodon}" (no TAA/TAG/TGA). Expected if this is an N-terminal fusion; otherwise add a stop codon.`,
-          range: range
-            ? { start: Math.max(0, range.end - 3), end: range.end }
-            : undefined,
+          message: `CDS "${feat.name}" ends with "${lastCodon}" (no ${Array.from(validStops).join("/")}). Expected if this is an N-terminal fusion; otherwise add a stop codon.`,
+          range: termRange,
           featureId: feat.id,
           featureName: feat.name,
         });
@@ -305,8 +378,10 @@ export function diagnoseConstruct(
         if (maxGc >= 76 || minGc <= 24) {
           const isHigh = maxGc >= 76;
           const offset = isHigh ? maxPos : minPos;
-          const winStart = range ? Math.min(seqLen - 1, range.start + offset) : 0;
-          const winEnd = Math.min(seqLen, winStart + 100);
+          const gcRange = cdsOffsetToGenomicRange(feat, offset, 100, seqLen, isCircular) ?? {
+            start: 0,
+            end: Math.min(seqLen, 100),
+          };
           diagnostics.push({
             id: `diag-gc-${feat.id}`,
             severity: "warning",
@@ -316,7 +391,7 @@ export function diagnoseConstruct(
               ? `High-GC synthesis trap in ${feat.name} (${maxGc.toFixed(0)}%)`
               : `AT-rich window in ${feat.name} (${minGc.toFixed(0)}% GC)`,
             message: `100 bp window inside "${feat.name}" hits ${isHigh ? maxGc.toFixed(1) : minGc.toFixed(1)}% GC, which can impede PCR or Twist/IDT gene synthesis.`,
-            range: { start: winStart, end: winEnd },
+            range: gcRange,
             featureId: feat.id,
             featureName: feat.name,
             quickFix: {
@@ -337,7 +412,7 @@ export function diagnoseConstruct(
       for (const enzyme of ggEnzymes) {
         const hits = ggSites.filter((s) => s.enzymeName === enzyme);
         if (hits.length === 0) continue;
-        // Group hits that fall inside a coding feature
+        // Group hits that fall inside a coding feature (origin-wrap aware)
         const cdsHits = hits.filter((hit) =>
           codingFeatures.some((f) =>
             f.segments.some((seg) =>
@@ -346,6 +421,7 @@ export function diagnoseConstruct(
                 hit.recognitionEnd,
                 seg.start,
                 seg.end,
+                seqLen,
               ),
             ),
           ),
@@ -359,6 +435,7 @@ export function diagnoseConstruct(
                 first.recognitionEnd,
                 seg.start,
                 seg.end,
+                seqLen,
               ),
             ),
           );
@@ -432,12 +509,22 @@ export function diagnoseConstruct(
     if (sameLenSiblings.length > 0) {
       const canonicalSelf =
         construct.topology === "circular" ? minimalCircularRotation(seq) : seq;
+      const canonicalSelfRc =
+        construct.moleculeType === "dsDNA"
+          ? construct.topology === "circular"
+            ? minimalCircularRotation(reverseComplement(seq, false))
+            : reverseComplement(seq, false)
+          : null;
       for (const sibling of sameLenSiblings) {
+        const sibUpper = sibling.sequence.toUpperCase();
         const canonicalSibling =
           sibling.topology === "circular"
-            ? minimalCircularRotation(sibling.sequence.toUpperCase())
-            : sibling.sequence.toUpperCase();
-        if (canonicalSelf === canonicalSibling) {
+            ? minimalCircularRotation(sibUpper)
+            : sibUpper;
+        if (
+          canonicalSelf === canonicalSibling ||
+          (canonicalSelfRc !== null && canonicalSelfRc === canonicalSibling)
+        ) {
           diagnostics.push({
             id: `diag-dup-${sibling.id}`,
             severity: "info",

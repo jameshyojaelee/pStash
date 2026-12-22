@@ -455,9 +455,26 @@ export class S3HttpBlobStore implements BlobStore {
     workspaceId: string,
     sha256: string,
   ): Promise<{ valid: boolean; actualSha256?: string }> {
-    const res = await this.get(orgId, workspaceId, sha256);
-    if (!res) return { valid: false };
-    const actual = sha256Hex(res.data);
-    return { valid: actual === sha256, actualSha256: actual };
+    const key = this.objectKey(orgId, workspaceId, sha256);
+    const url = this.buildUrl(key);
+    const emptyHash = sha256Hex(Buffer.alloc(0));
+    const headers = signAwsV4Headers({
+      method: "GET",
+      url,
+      region: this.cfg.region,
+      accessKeyId: this.cfg.accessKeyId,
+      secretAccessKey: this.cfg.secretAccessKey,
+      payloadHash: emptyHash,
+    });
+
+    try {
+      const resp = await this.fetchFn(url, { method: "GET", headers });
+      if (!resp.ok) return { valid: false };
+      const data = Buffer.from(await resp.arrayBuffer());
+      const actual = sha256Hex(data);
+      return { valid: actual === sha256, actualSha256: actual };
+    } catch {
+      return { valid: false };
+    }
   }
 }

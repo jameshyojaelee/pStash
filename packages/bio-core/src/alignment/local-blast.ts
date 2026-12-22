@@ -43,6 +43,8 @@ export interface BlastHspHit {
   /** 0-indexed half-open subject span (modulo subjectLength for circular). */
   subjectStart: number;
   subjectEnd: number;
+  /** True when the HSP spans across circular origin 0 (including full-circle hits). */
+  wrapsOrigin?: boolean;
   alignmentLength: number;
   matches: number;
   mismatches: number;
@@ -334,15 +336,16 @@ function alignProteinBlosum62(
 
 /**
  * Infer whether a query string is nucleotide (`blastn`) or protein (`blastp`).
- * Amino-acid strings containing ambiguous DNA letters (D/R/K/V/M/S/W/Y/H) are classified as `blastp`
- * unless canonical A/C/G/T/U/N bases represent >= 90% of the sequence and no protein-only residues appear.
+ * Amino-acid strings containing protein-only letters (`E/F/I/L/P/Q/Z/*`) are `blastp`;
+ * degenerate IUPAC DNA strings with >= 70% canonical A/C/G/T/U/N bases and only valid
+ * IUPAC ambiguity codes (`R/Y/W/S/M/K/B/D/H/V`) are classified as `blastn`.
  */
 export function detectBlastProgram(rawQuery: string): BlastProgram {
   const clean = rawQuery.toUpperCase().replace(/[^A-Z*]/g, "");
   if (clean.length === 0) return "blastn";
   if (/[EFILPQZ*]/.test(clean)) return "blastp";
   if (/^[ACGTUN]+$/.test(clean)) return "blastn";
-  // Allow degenerate IUPAC DNA only if >= 90% of characters are canonical A/C/G/T/U/N
+  // Allow degenerate IUPAC DNA when >= 70% of bases are canonical A/C/G/T/U/N and all chars are valid IUPAC DNA
   let canonicalNuc = 0;
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
@@ -350,7 +353,7 @@ export function detectBlastProgram(rawQuery: string): BlastProgram {
       canonicalNuc++;
     }
   }
-  return canonicalNuc / clean.length >= 0.9 && /^[ACGTUNRYWSMKBDHV]+$/.test(clean)
+  return canonicalNuc / clean.length >= 0.7 && /^[ACGTUNRYWSMKBDHV]+$/.test(clean)
     ? "blastn"
     : "blastp";
 }
@@ -409,9 +412,13 @@ function collectSeedWindows(
     }
   }
 
-  return [...diagBins.values()]
-    .sort((a, b) => b.seedCount - a.seedCount)
-    .slice(0, 4);
+  const sorted = [...diagBins.values()].sort((a, b) => b.seedCount - a.seedCount);
+  if (sorted.length === 0) return [];
+  // Prune random 1-seed noise windows when strong multi-seed clusters exist or query is long
+  const topSeeds = sorted[0].seedCount;
+  const minSeeds = topSeeds >= 4 ? Math.max(2, Math.floor(topSeeds * 0.1)) : query.length >= 200 ? 2 : 1;
+  const filtered = sorted.filter((w) => w.seedCount >= minSeeds);
+  return (filtered.length > 0 ? filtered : sorted.slice(0, 1)).slice(0, 4);
 }
 
 /**
@@ -485,8 +492,10 @@ export function runLocalBlast(
       if (qv.seq.length < wordSize) continue;
       const windows = collectSeedWindows(qv.seq, searchSubj, wordSize);
       for (const win of windows) {
-        // Extract bounded local window around the seed diagonal for fast Smith-Waterman refinement
-        const pad = Math.min(80, Math.ceil(qv.seq.length * 0.25));
+        // Extract bounded local window around the seed diagonal for fast Smith-Waterman refinement.
+        // Scale padding and bandwidth dynamically up to 500 bp so larger indels (e.g. 200 bp deletions/insertions)
+        // are bridged in one contiguous HSP instead of being clipped into separate sub-alignments.
+        const pad = Math.min(500, Math.max(250, Math.ceil(qv.seq.length * 0.35)));
         const sWinStart = Math.max(0, win.sPos - win.qPos - pad);
         const sWinEnd = Math.min(
           searchSubj.length,
@@ -501,6 +510,7 @@ export function runLocalBlast(
               mode: "local",
               autoOrient: false,
               circularReference: false,
+              bandWidth: Math.min(512, Math.max(64, pad)),
               matchScore: 2,
               mismatchPenalty: -3,
               gapOpenPenalty: -5,
@@ -518,8 +528,18 @@ export function runLocalBlast(
         );
         if (eValue > maxEValue) continue;
 
-        const subjectStart = (sWinStart + aln.refStart) % rawSubj.length;
-        const subjectEnd = (sWinStart + aln.refEnd) % rawSubj.length || rawSubj.length;
+        const absSubjectStart = sWinStart + aln.refStart;
+        const absSubjectEnd = sWinStart + aln.refEnd;
+        const subjectStart = absSubjectStart % rawSubj.length;
+        const subjectEnd = absSubjectEnd % rawSubj.length || rawSubj.length;
+        const wrapsOrigin =
+          subj.topology === "circular" &&
+          !isProtein &&
+          rawSubj.length > 0 &&
+          absSubjectEnd > absSubjectStart &&
+          (Math.floor(absSubjectStart / rawSubj.length) !==
+            Math.floor((absSubjectEnd - 1) / rawSubj.length) ||
+            absSubjectEnd - absSubjectStart >= rawSubj.length);
 
         // Map query coordinates back to original forward query orientation
         let queryStart: number;
@@ -556,6 +576,7 @@ export function runLocalBlast(
           queryEnd,
           subjectStart,
           subjectEnd,
+          wrapsOrigin,
           alignmentLength: alnLen,
           matches: aln.matches,
           mismatches: aln.mismatches,
@@ -573,16 +594,59 @@ export function runLocalBlast(
     }
   }
 
-  // Deduplicate overlapping hits on same subject/strand & sort by bitScore desc
+  // Deduplicate overlapping / nested sub-alignment hits on same subject & strand, sorted by bitScore desc
+  const spanOverlapRatio = (
+    aStart: number,
+    aEnd: number,
+    bStart: number,
+    bEnd: number,
+    period?: number,
+  ): number => {
+    const toSegs = (s: number, e: number): Array<[number, number]> => {
+      if (s <= e) return [[s, e]];
+      if (period && period > 0) return [[s, period], [0, e]];
+      return [[e, s]];
+    };
+    const segsA = toSegs(aStart, aEnd);
+    const segsB = toSegs(bStart, bEnd);
+    const lenA = segsA.reduce((acc, [s, e]) => acc + Math.max(0, e - s), 0);
+    const lenB = segsB.reduce((acc, [s, e]) => acc + Math.max(0, e - s), 0);
+    const minLen = Math.min(lenA, lenB);
+    if (minLen <= 0) return 0;
+    let ov = 0;
+    for (const [sa, ea] of segsA) {
+      for (const [sb, eb] of segsB) {
+        const lo = Math.max(sa, sb);
+        const hi = Math.min(ea, eb);
+        if (hi > lo) ov += hi - lo;
+      }
+    }
+    return ov / minLen;
+  };
+
   hits.sort((a, b) => b.bitScore - a.bitScore || b.identityPercent - a.identityPercent);
   const deduped: BlastHspHit[] = [];
   for (const h of hits) {
-    const dup = deduped.some(
-      (prev) =>
-        prev.subjectId === h.subjectId &&
-        prev.strand === h.strand &&
-        Math.abs(prev.subjectStart - h.subjectStart) < 20,
-    );
+    const dup = deduped.some((prev) => {
+      if (prev.subjectId !== h.subjectId || prev.strand !== h.strand) return false;
+      const startDist = Math.abs(prev.subjectStart - h.subjectStart);
+      if (startDist < 20) return true;
+      const subjOv = spanOverlapRatio(
+        prev.subjectStart,
+        prev.subjectEnd,
+        h.subjectStart,
+        h.subjectEnd,
+        h.subjectLength,
+      );
+      if (subjOv < 0.5) return false;
+      const queryOv = spanOverlapRatio(
+        prev.queryStart,
+        prev.queryEnd,
+        h.queryStart,
+        h.queryEnd,
+      );
+      return queryOv >= 0.5 || subjOv >= 0.8;
+    });
     if (!dup) deduped.push(h);
     if (deduped.length >= maxHits) break;
   }

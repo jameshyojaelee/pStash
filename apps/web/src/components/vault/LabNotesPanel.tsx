@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { saveExportFile } from "../../lib/file-export";
 import type { Construct, VerificationStatus } from "@pstash/bio-core";
 import type { RegistryEntity } from "@pstash/lims-core";
 import {
@@ -1041,17 +1042,11 @@ export const LabNotesPanel: React.FC<
       (activeNote.title || "lab-note")
         .replace(/[^a-zA-Z0-9._-]+/g, "_")
         .replace(/^_+|_+$/g, "") || "lab-note";
-    const blob = new Blob([activeNote.content], {
-      type: "text/markdown;charset=utf-8",
+    void saveExportFile({
+      filename: `${safeTitle}.md`,
+      content: activeNote.content,
+      mimeType: "text/markdown;charset=utf-8",
     });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${safeTitle}.md`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (

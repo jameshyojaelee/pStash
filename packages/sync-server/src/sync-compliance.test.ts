@@ -18,6 +18,9 @@ import {
 } from "./blobs/blob-store";
 import {
   AuditChainStore,
+  canonicalizeJson,
+  computeAuditEventHash,
+  exportAuditCsv,
   InMemoryAuditBackingStore,
   verifyAuditChain,
 } from "./compliance/audit-chain";
@@ -1138,11 +1141,30 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       });
       expect(pushV2.status).toBe(200);
       const signRes = await signPromise;
-      expect(signRes.status).toBe(200);
-      const signJson = (await signRes.json()) as {
+      // SYNC-SIG-02: mid-step-up mutation MUST reject the stale sign with 409 instead of silently signing mutated content
+      expect(signRes.status).toBe(409);
+      const signErr = (await signRes.json()) as { error: string };
+      expect(signErr.error).toBe("document_digest_mismatch");
+
+      // Re-signing after reviewing v2 ("TTTTTTTT") succeeds with 200 and signs v2's digest
+      const retrySign = await fetch(`${slowInfo.url}/v1/signatures/sign`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${scientistToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          docId: docRace,
+          targetState: "in_review",
+          meaning: "Author",
+          stepUp: { method: "password", credential: "ignored" },
+          reasonForChange: "Sign latest after re-review",
+        }),
+      });
+      expect(retrySign.status).toBe(200);
+      const signJson = (await retrySign.json()) as {
         signature: { contentSha256: string };
       };
-      // Signed digest must match v2 ("TTTTTTTT"), not stale pre-verify v1 ("AAAA")
       const latestDocRes = await fetch(`${slowInfo.url}/v1/crdt/${docRace}`, {
         headers: { authorization: `Bearer ${scientistToken}` },
       });
@@ -1292,5 +1314,375 @@ describe("pStash Sync Server & 21 CFR Part 11 Compliance Integration", () => {
       else process.env.NODE_ENV = prevEnv;
       await fs.rm(asymTmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("Batch 1: audit hash covers orgId/id/actorName without | collisions, Date canonicalizes, CRDT handles placeholder + cyclic afterId, and sync/push deduplicates idempotencyKey", async () => {
+    // 1. Audit hash covers orgId, id, actorName & prevents `|` delimiter collision
+    expect(canonicalizeJson(new Date("2026-01-01T00:00:00.000Z"))).toBe(
+      '"2026-01-01T00:00:00.000Z"',
+    );
+    const store = new AuditChainStore(new InMemoryAuditBackingStore());
+    const ev = store.append({
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      actorId: "u1",
+      actorName: "Alice",
+      entityType: "doc",
+      entityId: "d1",
+      action: "edit",
+      before: null,
+      after: { v: 1 },
+      reasonForChange: "initial",
+    });
+    expect(verifyAuditChain([{ ...ev, orgId: "org-tampered" }]).valid).toBe(false);
+    expect(verifyAuditChain([{ ...ev, id: "id-tampered" }]).valid).toBe(false);
+    expect(verifyAuditChain([{ ...ev, actorName: "Mallory" }]).valid).toBe(false);
+
+    const h1 = computeAuditEventHash({
+      prevHash: "0",
+      seq: 1,
+      actorId: "a|b",
+      timestamp: "c",
+      workspaceId: "w",
+      entityType: "t",
+      entityId: "e",
+      action: "act",
+      beforeJson: "null",
+      afterJson: "null",
+      reasonForChange: "r",
+    });
+    const h2 = computeAuditEventHash({
+      prevHash: "0",
+      seq: 1,
+      actorId: "a",
+      timestamp: "b|c",
+      workspaceId: "w",
+      entityType: "t",
+      entityId: "e",
+      action: "act",
+      beforeJson: "null",
+      afterJson: "null",
+      reasonForChange: "r",
+    });
+    expect(h1).not.toBe(h2);
+
+    // 2. Server CRDT out-of-order placeholder (insert_block has HIGHER stamp than update_block_field) + cyclic afterId
+    const doc = createEmptyDocument({
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      docId: "doc-crdt-b1",
+      docType: "eln_entry",
+    });
+    applyCrdtOperations(doc, [
+      {
+        type: "update_block_field",
+        blockId: "b1",
+        key: "text",
+        value: "early",
+        stamp: { lamport: 1, wallTimeMs: 1000, clientId: "c1" },
+      },
+      {
+        type: "insert_block",
+        blockId: "b1",
+        afterId: null,
+        kind: "paragraph",
+        fields: { text: "real" },
+        stamp: { lamport: 5, wallTimeMs: 5000, clientId: "c2" },
+      },
+      {
+        type: "insert_block",
+        blockId: "cycA",
+        afterId: "cycB",
+        kind: "step",
+        fields: { text: "A" },
+        stamp: { lamport: 6, wallTimeMs: 6000, clientId: "c1" },
+      },
+      {
+        type: "insert_block",
+        blockId: "cycB",
+        afterId: "cycA",
+        kind: "step",
+        fields: { text: "B" },
+        stamp: { lamport: 7, wallTimeMs: 7000, clientId: "c2" },
+      },
+    ]);
+    const mat = materializeDocument(doc);
+    expect(mat.blocks.find((b) => b.blockId === "b1")?.kind).toBe("paragraph");
+    expect(mat.blocks.map((b) => b.blockId)).toEqual(
+      expect.arrayContaining(["b1", "cycA", "cycB"]),
+    );
+
+    // 3. POST /v1/sync/push idempotencyKey prevents duplicate deltas & audit events
+    const idemDoc = "doc-idem-b1";
+    const pushBody = JSON.stringify({
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      docId: idemDoc,
+      docType: "eln_entry",
+      clientId: "cli-idem",
+      idempotencyKey: "idem-key-123",
+      operations: [
+        {
+          type: "set_field",
+          key: "title",
+          value: "Once",
+          stamp: { lamport: 1, wallTimeMs: 1000, clientId: "cli-idem" },
+        },
+      ],
+      reasonForChange: "idempotent push",
+    });
+    const r1 = await fetch(`${baseUrl}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${scientistToken}`,
+        "content-type": "application/json",
+      },
+      body: pushBody,
+    });
+    const r2 = await fetch(`${baseUrl}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${scientistToken}`,
+        "content-type": "application/json",
+      },
+      body: pushBody,
+    });
+    const j1 = (await r1.json()) as { deltaId: string; seq: number };
+    const j2 = (await r2.json()) as { deltaId: string; seq: number };
+    expect(j1.deltaId).toBe(j2.deltaId);
+    expect(j1.seq).toBe(j2.seq);
+  });
+
+  it("P1/P2 regressions: SYNC-HASH-02, SYNC-AUDIT-03, SYNC-BLOB-01, SYNC-SIG-01, SYNC-CRDT-04, SYNC-CRDT-05", async () => {
+    // SYNC-HASH-02: circular JSON throws descriptive TypeError while shared non-circular refs succeed
+    const shared = { a: 1 };
+    expect(canonicalizeJson({ x: shared, y: shared })).toBe('{"x":{"a":1},"y":{"a":1}}');
+    const circular: Record<string, unknown> = { a: 1 };
+    circular.self = circular;
+    expect(() => canonicalizeJson(circular)).toThrow(TypeError);
+    expect(() => canonicalizeJson(circular)).toThrow(/circular/i);
+
+    // SYNC-AUDIT-03: exportAuditCsv neutralizes formula injection (=, +, -, @)
+    const csvAuditStore = new AuditChainStore(new InMemoryAuditBackingStore());
+    const evCsv = csvAuditStore.append({
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      actorId: "u-csv",
+      actorName: "=CMD|'/C calc'!A0",
+      entityType: "plasmid",
+      entityId: "PLM-1",
+      action: "update",
+      reasonForChange: '=HYPERLINK("http://evil.example","Click")',
+    });
+    const exportedCsv = exportAuditCsv([evCsv]);
+    expect(exportedCsv).toContain("'=CMD|'/C calc'!A0");
+    expect(exportedCsv).toContain('"\'=HYPERLINK(""http://evil.example"",""Click"")"');
+
+    // SYNC-BLOB-01: S3HttpBlobStore.verify() returns { valid: false, actualSha256 } on corrupted bytes instead of throwing
+    const goodBytes = Buffer.from("expected-blob-payload");
+    const goodSha = sha256Hex(goodBytes);
+    const corruptedBytes = Buffer.from("CORRUPTED-BLOB-PAYLOAD");
+    const corruptedSha = sha256Hex(corruptedBytes);
+    const s3Corrupt = new S3HttpBlobStore({
+      endpoint: "http://127.0.0.1:9000",
+      bucket: "test-bucket",
+      region: "us-east-1",
+      accessKeyId: "AKIA",
+      secretAccessKey: "SECRET",
+      fetchImpl: async () => new Response(new Uint8Array(corruptedBytes), { status: 200 }),
+    });
+    const verifyRes = await s3Corrupt.verify(ORG_A, WS_A, goodSha);
+    expect(verifyRes).toEqual({ valid: false, actualSha256: corruptedSha });
+
+    // SYNC-SIG-01: QA_Approver must be distinct from both Author and Reviewer when enforceDistinctWitness=true
+    const sodDoc = "sod-qa-distinct-doc";
+    const orgAdminToken = await issueJwtToken({
+      secret: JWT_SECRET,
+      userId: "user-sod-admin",
+      email: "admin@orgA.bio",
+      displayName: "Org Admin",
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      role: "org_admin",
+      issuer: "https://auth.pstash.test",
+      audience: "pstash-sync",
+    });
+    stepUpVerifier.registerPassword("user-sod-admin", "admin-pass-2026!");
+    await fetch(`${baseUrl}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${orgAdminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: sodDoc,
+        docType: "eln_entry",
+        clientId: "sod-c",
+        operations: [
+          {
+            type: "set_field",
+            key: "title",
+            value: "SoD Test",
+            stamp: { lamport: 1, wallTimeMs: 1000, clientId: "sod-c" },
+          },
+        ],
+        reasonForChange: "Seed SoD doc",
+      }),
+    });
+    const sodAuthor = await fetch(`${baseUrl}/v1/signatures/sign`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${orgAdminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: sodDoc,
+        targetState: "in_review",
+        meaning: "Author",
+        stepUp: { method: "password", credential: "admin-pass-2026!" },
+        reasonForChange: "Author sign",
+      }),
+    });
+    expect(sodAuthor.status).toBe(200);
+    const sodWitness = await fetch(`${baseUrl}/v1/signatures/sign`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${reviewerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: sodDoc,
+        targetState: "witnessed",
+        meaning: "Reviewer",
+        stepUp: { method: "password", credential: "rev-pass-2026!" },
+        reasonForChange: "Reviewer witness",
+      }),
+    });
+    expect(sodWitness.status).toBe(200);
+    // Author attempting QA_Approver lock -> 403
+    const authorAsQa = await fetch(`${baseUrl}/v1/signatures/sign`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${orgAdminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: sodDoc,
+        targetState: "locked",
+        meaning: "QA_Approver",
+        stepUp: { method: "password", credential: "admin-pass-2026!" },
+        reasonForChange: "Author tries QA lock",
+      }),
+    });
+    expect(authorAsQa.status).toBe(403);
+    // Reviewer attempting QA_Approver lock -> 403
+    const reviewerAsQa = await fetch(`${baseUrl}/v1/signatures/sign`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${reviewerToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: sodDoc,
+        targetState: "locked",
+        meaning: "QA_Approver",
+        stepUp: { method: "password", credential: "rev-pass-2026!" },
+        reasonForChange: "Reviewer tries QA lock",
+      }),
+    });
+    expect(reviewerAsQa.status).toBe(403);
+    // Distinct 3rd party QA_Approver succeeds -> 200
+    const distinctQa = await fetch(`${baseUrl}/v1/signatures/sign`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${qaAdminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        docId: sodDoc,
+        targetState: "locked",
+        meaning: "QA_Approver",
+        stepUp: { method: "password", credential: "qa-pass-2026!" },
+        reasonForChange: "Independent QA lock",
+      }),
+    });
+    expect(distinctQa.status).toBe(200);
+
+    // SYNC-CRDT-04: repeat-tolerant multi-hunk 3-way merge on large sequence containing 10-bp natural repeat near edit
+    const bases = ["A", "C", "G", "T"];
+    let seed = 42;
+    const nextBase = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return bases[(seed >>> 16) & 3];
+    };
+    const bodyChars = Array.from({ length: 20_000 }, nextBase);
+    // Inject a 10-bp repeat overlapping bp 51..61 and again at bp 301..311 (mirrors T4 phage failure mode)
+    const repeat10 = "ACTTCATCAT";
+    const baseGenome =
+      bodyChars.slice(0, 50).join("") +
+      "G" +
+      repeat10 +
+      bodyChars.slice(61, 301).join("") +
+      repeat10 +
+      bodyChars.slice(311).join("");
+    const localGenome =
+      baseGenome.slice(0, 50) +
+      "GATTACA" +
+      baseGenome.slice(57, baseGenome.length - 60) +
+      "CCGGTTA" +
+      baseGenome.slice(baseGenome.length - 53);
+    const remoteGenome =
+      baseGenome.slice(0, 10_000) + "TTTTTTT" + baseGenome.slice(10_007);
+    const expectedMergedGenome =
+      baseGenome.slice(0, 50) +
+      "GATTACA" +
+      baseGenome.slice(57, 10_000) +
+      "TTTTTTT" +
+      baseGenome.slice(10_007, baseGenome.length - 60) +
+      "CCGGTTA" +
+      baseGenome.slice(baseGenome.length - 53);
+    const mergeRes = detectThreeWaySequenceConflicts(
+      baseGenome,
+      localGenome,
+      remoteGenome,
+    );
+    expect(mergeRes.hasConflicts).toBe(false);
+    expect(mergeRes.nonConflictingHunksApplied).toBe(3);
+    expect(mergeRes.mergedSequence).toBe(expectedMergedGenome);
+
+    // SYNC-CRDT-05: materializeDocument sorts vectorClock keys regardless of operation arrival order
+    const docAB = createEmptyDocument({
+      docId: "vc-order",
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      docType: "eln_entry",
+    });
+    const docBA = createEmptyDocument({
+      docId: "vc-order",
+      orgId: ORG_A,
+      workspaceId: WS_A,
+      docType: "eln_entry",
+    });
+    const opZ: CrdtOperation = {
+      type: "set_field",
+      key: "z",
+      value: 1,
+      stamp: { lamport: 1, wallTimeMs: 1000, clientId: "client-z" },
+    };
+    const opA: CrdtOperation = {
+      type: "set_field",
+      key: "a",
+      value: 2,
+      stamp: { lamport: 1, wallTimeMs: 1000, clientId: "client-a" },
+    };
+    applyCrdtOperations(docAB, [opZ, opA]);
+    applyCrdtOperations(docBA, [opA, opZ]);
+    expect(JSON.stringify(materializeDocument(docAB))).toBe(
+      JSON.stringify(materializeDocument(docBA)),
+    );
+    expect(Object.keys(materializeDocument(docAB).vectorClock)).toEqual([
+      "client-a",
+      "client-z",
+    ]);
   });
 });

@@ -18,8 +18,45 @@ export interface PdfExportOptions {
   pageSize?: "letter" | "a4";
 }
 
+const PDF_UNICODE_TRANSLITERATIONS: ReadonlyArray<[RegExp, string]> = [
+  [/α/g, "alpha"],
+  [/β/g, "beta"],
+  [/γ/g, "gamma"],
+  [/δ/g, "delta"],
+  [/ε/g, "epsilon"],
+  [/λ/g, "lambda"],
+  [/σ/g, "sigma"],
+  [/τ/g, "tau"],
+  [/φ|ϕ/g, "phi"],
+  [/ψ/g, "psi"],
+  [/ω/g, "omega"],
+  [/Α/g, "Alpha"],
+  [/Β/g, "Beta"],
+  [/Γ/g, "Gamma"],
+  [/Δ/g, "Delta"],
+  [/Λ/g, "Lambda"],
+  [/Ω/g, "Ohm"],
+  [/[µμ]/g, "u"],
+  [/°/g, " deg"],
+  [/±/g, "+/-"],
+  [/≤/g, "<="],
+  [/≥/g, ">="],
+  [/×/g, "x"],
+  [/→/g, "->"],
+  [/←/g, "<-"],
+  [/[–—]/g, "-"],
+  [/·/g, "."],
+  [/∞/g, "inf"],
+  [/[‘’]/g, "'"],
+  [/[“”]/g, '"'],
+];
+
 function escapePdfText(text: string): string {
-  return text
+  let out = text;
+  for (const [pattern, replacement] of PDF_UNICODE_TRANSLITERATIONS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out
     .replace(/[^\x20-\x7E]/g, " ")
     .replace(/\\/g, "\\\\")
     .replace(/\(/g, "\\(")
@@ -169,6 +206,17 @@ function buildPage1Stream(construct: Construct, w: number, h: number, title: str
     });
   }
 
+  const maxPage1Feats = construct.topology === "circular" ? 48 : 32;
+  if (construct.features.length > maxPage1Feats) {
+    const omitted = construct.features.length - maxPage1Feats;
+    ops.push("0.45 0.50 0.58 rg");
+    ops.push(
+      `BT /F1 8 Tf 48 52 Td (${escapePdfText(
+        `Map displays first ${maxPage1Feats} of ${construct.features.length} features (... and ${omitted} more omitted).`,
+      )}) Tj ET`,
+    );
+  }
+
   // Footer
   ops.push("0.45 0.50 0.58 rg");
   ops.push(
@@ -210,8 +258,10 @@ function buildPage2Stream(
     ops.push(`48 ${y.toFixed(1)} m ${(w - 48).toFixed(1)} ${y.toFixed(1)} l S`);
     y -= 12;
 
+    let renderedFeats = 0;
     for (const f of construct.features.slice(0, 34)) {
       if (y < 90) break;
+      renderedFeats++;
       const s = f.segments[0]?.start ?? 0;
       const e = f.segments[f.segments.length - 1]?.end ?? s;
       const len = Math.max(0, e >= s ? e - s : construct.sequence.length - s + e);
@@ -224,6 +274,16 @@ function buildPage2Stream(
       ops.push("0.12 0.16 0.24 rg");
       ops.push(`BT /F3 8 Tf 48 ${y.toFixed(1)} Td (${escapePdfText(row)}) Tj ET`);
       y -= 11;
+    }
+    if (construct.features.length > renderedFeats) {
+      const omitted = construct.features.length - renderedFeats;
+      ops.push("0.45 0.50 0.58 rg");
+      ops.push(
+        `BT /F1 8 Tf 48 ${y.toFixed(1)} Td (${escapePdfText(
+          `... and ${omitted} more features omitted (showing ${renderedFeats} of ${construct.features.length})`,
+        )}) Tj ET`,
+      );
+      y -= 12;
     }
     y -= 14;
   }
@@ -241,8 +301,10 @@ function buildPage2Stream(
     ops.push(`48 ${y.toFixed(1)} m ${(w - 48).toFixed(1)} ${y.toFixed(1)} l S`);
     y -= 12;
 
+    let renderedPrimers = 0;
     for (const p of construct.primers.slice(0, 20)) {
       if (y < 60) break;
+      renderedPrimers++;
       const row =
         p.name.slice(0, 20).padEnd(22) +
         `${p.sequence.length}nt`.padEnd(6) +
@@ -252,6 +314,22 @@ function buildPage2Stream(
       ops.push(`BT /F3 8 Tf 48 ${y.toFixed(1)} Td (${escapePdfText(row)}) Tj ET`);
       y -= 11;
     }
+    if (construct.primers.length > renderedPrimers) {
+      const omitted = construct.primers.length - renderedPrimers;
+      ops.push("0.45 0.50 0.58 rg");
+      ops.push(
+        `BT /F1 8 Tf 48 ${Math.max(48, y).toFixed(1)} Td (${escapePdfText(
+          `... and ${omitted} more primers omitted (showing ${renderedPrimers} of ${construct.primers.length})`,
+        )}) Tj ET`,
+      );
+    }
+  } else if (includePrimers && construct.primers.length > 0) {
+    ops.push("0.45 0.50 0.58 rg");
+    ops.push(
+      `BT /F1 8 Tf 48 48 Td (${escapePdfText(
+        `... and ${construct.primers.length} primers omitted due to single-page table limit`,
+      )}) Tj ET`,
+    );
   }
 
   ops.push("0.45 0.50 0.58 rg");

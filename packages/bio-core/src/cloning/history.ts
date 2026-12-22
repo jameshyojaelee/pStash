@@ -154,9 +154,16 @@ export function mergeHistories(
   }
 
   // Ensure the new node links back to the latest history node of each parent if not already referenced
+  const parentIdSet = new Set<string>(newNode.parentIds);
+  for (const parent of parents) {
+    const lastNode = parent.history[parent.history.length - 1];
+    if (lastNode && lastNode.id !== newNode.id) {
+      parentIdSet.add(lastNode.id);
+    }
+  }
   const linkedNode: CloningHistoryNode = {
     ...newNode,
-    parentIds: [...newNode.parentIds],
+    parentIds: Array.from(parentIdSet),
   };
 
   if (!seen.has(linkedNode.id)) {
@@ -235,9 +242,11 @@ export function buildLineageGraph(
       }
     }
 
-    // If node has no direct ID match in the history array but follows earlier history entries
-    // from the same parent lineage, connect to all preceding leaves when this is a multi-parent step
-    if (!linkedAny && node.parentIds.length > 0 && i > 0) {
+    // Only fall back to connecting preceding leaves when this is genuinely a multi-parent
+    // assembly/merge step (parentIds.length > 1) whose parents aren't yet linked by ID.
+    // Never wire a single-parent root branch (e.g., an independent PCR of a second template)
+    // onto an unrelated preceding branch!
+    if (!linkedAny && node.parentIds.length > 1 && i > 0) {
       const prevLeaves = history
         .slice(0, i)
         .filter((prev) => (outgoing.get(prev.id) ?? 0) === 0);
@@ -250,11 +259,6 @@ export function buildLineageGraph(
     const producedId = node.parameters?.["productId"];
     if (typeof producedId === "string") {
       constructLatestNode.set(producedId, node.id);
-    }
-    for (const pid of node.parentIds) {
-      if (!constructLatestNode.has(pid) && i === 0) {
-        constructLatestNode.set(pid, node.id);
-      }
     }
   }
 

@@ -22,6 +22,16 @@ export interface ParsedPlateTable {
   maxValue: number;
 }
 
+function parseStrictFiniteNumber(raw: string | undefined): number {
+  if (raw === undefined) return Number.NaN;
+  const trimmed = raw.trim();
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(trimmed)) {
+    return Number.NaN;
+  }
+  const val = Number(trimmed);
+  return Number.isFinite(val) ? val : Number.NaN;
+}
+
 /**
  * Parse a 96/384-well plate matrix CSV/TSV (rows A..H/P, cols 1..12/24) or two-column Well,Value table.
  */
@@ -31,43 +41,41 @@ export function parsePlateTable(rawText: string): ParsedPlateTable {
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
   const sep = rawText.includes("\t") ? "\t" : ",";
-  const wells: PlateWellReading[] = [];
+  const wellMap = new Map<string, PlateWellReading>();
 
   for (const line of lines) {
     const cells = line.split(sep).map((c) => c.trim().replace(/^"|"$/g, ""));
-    // Two-column format: A01, 24.5
+    // Two-column format: A01..P24, 24.5
     const wellMatch = cells[0]?.match(/^([A-P])0?(\d{1,2})$/i);
     if (wellMatch && cells.length >= 2) {
-      const val = Number.parseFloat(cells[1]);
-      if (Number.isFinite(val)) {
-        const row = wellMatch[1].toUpperCase().charCodeAt(0) - 65;
-        const col = Number.parseInt(wellMatch[2], 10) - 1;
-        wells.push({
-          well: `${wellMatch[1].toUpperCase()}${String(col + 1).padStart(2, "0")}`,
-          row,
-          col,
-          value: val,
-        });
+      const colNum = Number.parseInt(wellMatch[2], 10);
+      const val = parseStrictFiniteNumber(cells[1]);
+      if (colNum >= 1 && colNum <= 24 && Number.isFinite(val)) {
+        const rowChar = wellMatch[1].toUpperCase();
+        const row = rowChar.charCodeAt(0) - 65;
+        const col = colNum - 1;
+        const wellId = `${rowChar}${String(colNum).padStart(2, "0")}`;
+        wellMap.set(wellId, { well: wellId, row, col, value: val });
       }
       continue;
     }
 
-    // Matrix row format: A, 0.12, 0.24, 0.55, ...
-    if (/^[A-P]$/i.test(cells[0] ?? "") && cells.length >= 3) {
-      const row = cells[0].toUpperCase().charCodeAt(0) - 65;
-      for (let c = 1; c < cells.length; c++) {
-        const val = Number.parseFloat(cells[c]);
+    // Matrix row format: A, 0.12 [, 0.24, ...] (supports 1 to 24 columns)
+    if (/^[A-P]$/i.test(cells[0] ?? "") && cells.length >= 2) {
+      const rowChar = cells[0].toUpperCase();
+      const row = rowChar.charCodeAt(0) - 65;
+      const maxC = Math.min(cells.length - 1, 24);
+      for (let c = 1; c <= maxC; c++) {
+        const val = parseStrictFiniteNumber(cells[c]);
         if (Number.isFinite(val)) {
-          wells.push({
-            well: `${cells[0].toUpperCase()}${String(c).padStart(2, "0")}`,
-            row,
-            col: c - 1,
-            value: val,
-          });
+          const wellId = `${rowChar}${String(c).padStart(2, "0")}`;
+          wellMap.set(wellId, { well: wellId, row, col: c - 1, value: val });
         }
       }
     }
   }
+
+  const wells = [...wellMap.values()];
 
   const maxRow = wells.reduce((m, w) => Math.max(m, w.row), 0);
   const maxCol = wells.reduce((m, w) => Math.max(m, w.col), 0);
@@ -112,6 +120,105 @@ export interface QpcrConditionResult {
   foldChangeLow: number;
   foldChangeHigh: number;
   highVarianceFlag: boolean;
+  /** Two-tailed Welch's t-test p-value comparing ΔCt against control (present when both have >= 2 replicates). */
+  pValue?: number;
+}
+
+function logGamma(z: number): number {
+  const coeffs = [
+    76.18009172947146, -86.50532032941677, 24.01409824083091,
+    -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5,
+  ];
+  let y = z;
+  let tmp = z + 5.5;
+  tmp -= (z + 0.5) * Math.log(tmp);
+  let ser = 1.000000000190015;
+  for (let j = 0; j < coeffs.length; j++) {
+    y += 1;
+    ser += coeffs[j] / y;
+  }
+  return -tmp + Math.log((2.5066282746310005 * ser) / z);
+}
+
+function betacf(a: number, b: number, x: number): number {
+  const MAXIT = 200;
+  const EPS = 3e-12;
+  const FPMIN = 1e-30;
+  const qab = a + b;
+  const qap = a + 1;
+  const qam = a - 1;
+  let c = 1;
+  let d = 1 - (qab * x) / qap;
+  if (Math.abs(d) < FPMIN) d = FPMIN;
+  d = 1 / d;
+  let h = d;
+  for (let m = 1; m <= MAXIT; m++) {
+    const m2 = 2 * m;
+    let aa = (m * (b - m) * x) / ((qam + m2) * (a + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = 1 + aa / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    h *= d * c;
+    aa = (-(a + m) * (qab + m) * x) / ((a + m2) * (qap + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = 1 + aa / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    const del = d * c;
+    h *= del;
+    if (Math.abs(del - 1) < EPS) break;
+  }
+  return h;
+}
+
+function regularizedIncompleteBeta(x: number, a: number, b: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+  const bt = Math.exp(
+    logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log(1 - x),
+  );
+  if (x < (a + 1) / (a + b + 2)) {
+    return (bt * betacf(a, b, x)) / a;
+  }
+  return 1 - (bt * betacf(b, a, 1 - x)) / b;
+}
+
+function welchTTestPValue(
+  mean1: number,
+  var1: number,
+  n1: number,
+  mean2: number,
+  var2: number,
+  n2: number,
+): number | undefined {
+  if (n1 < 2 || n2 < 2 || !Number.isFinite(mean1) || !Number.isFinite(mean2)) {
+    return undefined;
+  }
+  const se1 = var1 / n1;
+  const se2 = var2 / n2;
+  const seSum = se1 + se2;
+  if (seSum <= 1e-18) {
+    return Math.abs(mean1 - mean2) < 1e-12 ? 1 : 0;
+  }
+  const t = Math.abs(mean1 - mean2) / Math.sqrt(seSum);
+  const dfNum = seSum * seSum;
+  const dfDen = (se1 * se1) / (n1 - 1) + (se2 * se2) / (n2 - 1);
+  const df = Math.max(1, dfDen > 0 ? dfNum / dfDen : n1 + n2 - 2);
+  const x = df / (df + t * t);
+  const p = regularizedIncompleteBeta(x, df / 2, 0.5);
+  return Math.max(0, Math.min(1, Math.round(p * 1e6) / 1e6));
+}
+
+function computeDeltaCtReplicates(target: number[], ref: number[]): number[] {
+  if (target.length === 0 || ref.length === 0) return [];
+  if (target.length === ref.length) {
+    return target.map((t, i) => t - ref[i]);
+  }
+  const meanRef = mean(ref);
+  return target.map((t) => t - meanRef);
 }
 
 function mean(xs: number[]): number {
@@ -126,25 +233,29 @@ function stdDev(xs: number[]): number {
 }
 
 /**
- * Compute Livak 2^(-ΔΔCt) relative gene expression with technical replicate SD outlier flags.
- * Guards empty/non-finite Ct arrays by returning NaN (never silently treating undetermined wells as Ct=0).
+ * Compute Livak 2^(-ΔΔCt) relative gene expression with technical replicate SD outlier flags
+ * and two-tailed Welch's t-test p-values against control.
+ * Rejects non-finite and non-positive Ct values (<= 0) by excluding them / returning NaN.
  */
 export function analyzeQpcrDdCt(samples: ReadonlyArray<QpcrSampleInput>): QpcrConditionResult[] {
   if (samples.length === 0) return [];
   const control = samples.find((s) => s.isControl) ?? samples[0];
-  const ctrlTarget = control.targetCt.filter((v) => Number.isFinite(v));
-  const ctrlRef = control.referenceCt.filter((v) => Number.isFinite(v));
+  const isValidCt = (v: number) => Number.isFinite(v) && v > 0;
+  const ctrlTarget = control.targetCt.filter(isValidCt);
+  const ctrlRef = control.referenceCt.filter(isValidCt);
   const controlDeltaCt =
     ctrlTarget.length > 0 && ctrlRef.length > 0
       ? mean(ctrlTarget) - mean(ctrlRef)
       : Number.NaN;
+  const ctrlDctReps = computeDeltaCtReplicates(ctrlTarget, ctrlRef);
+  const ctrlDctVar = ctrlDctReps.length >= 2 ? stdDev(ctrlDctReps) ** 2 : Number.NaN;
 
   const roundOrNaN = (v: number, scale: number) =>
     Number.isFinite(v) ? Math.round(v * scale) / scale : Number.NaN;
 
   return samples.map((s) => {
-    const validTarget = s.targetCt.filter((v) => Number.isFinite(v));
-    const validRef = s.referenceCt.filter((v) => Number.isFinite(v));
+    const validTarget = s.targetCt.filter(isValidCt);
+    const validRef = s.referenceCt.filter(isValidCt);
     const mT = mean(validTarget);
     const sdT = stdDev(validTarget);
     const mR = mean(validRef);
@@ -154,6 +265,27 @@ export function analyzeQpcrDdCt(samples: ReadonlyArray<QpcrSampleInput>): QpcrCo
     const ddCt = hasBoth && Number.isFinite(controlDeltaCt) ? dCt - controlDeltaCt : Number.NaN;
     const combinedSd = Math.sqrt(sdT ** 2 + sdR ** 2);
     const fold = Number.isFinite(ddCt) ? Math.pow(2, -ddCt) : Number.NaN;
+
+    let pValue: number | undefined;
+    if (hasBoth && Number.isFinite(controlDeltaCt)) {
+      const sampleDctReps = computeDeltaCtReplicates(validTarget, validRef);
+      if (sampleDctReps.length >= 2 && ctrlDctReps.length >= 2) {
+        if (s === control) {
+          pValue = 1;
+        } else {
+          const sampleDctVar = stdDev(sampleDctReps) ** 2;
+          pValue = welchTTestPValue(
+            mean(sampleDctReps),
+            sampleDctVar,
+            sampleDctReps.length,
+            mean(ctrlDctReps),
+            ctrlDctVar,
+            ctrlDctReps.length,
+          );
+        }
+      }
+    }
+
     return {
       sampleName: s.sampleName,
       isControl: s === control,
@@ -170,6 +302,7 @@ export function analyzeQpcrDdCt(samples: ReadonlyArray<QpcrSampleInput>): QpcrCo
         ? roundOrNaN(Math.pow(2, -(ddCt - combinedSd)), 1000)
         : Number.NaN,
       highVarianceFlag: !hasBoth || sdT > 0.35 || sdR > 0.35,
+      ...(pValue !== undefined ? { pValue } : {}),
     };
   });
 }
@@ -206,33 +339,32 @@ function eval4PL(x: number, bottom: number, top: number, ic50: number, hill: num
 export function fitDoseResponse4PL(
   points: ReadonlyArray<DoseResponsePoint>,
 ): DoseResponse4PLResult {
-  const valid = points.filter((p) => p.concentration > 0 && Number.isFinite(p.response));
-  if (valid.length < 4) {
+  const finitePts = points.filter(
+    (p) => Number.isFinite(p.concentration) && p.concentration >= 0 && Number.isFinite(p.response),
+  );
+  const posConcs = finitePts.filter((p) => p.concentration > 0).map((p) => p.concentration);
+  if (finitePts.length < 4 || posConcs.length < 3) {
     return { bottom: 0, top: 100, ic50: 1, hillSlope: 1, rSquared: 0, curvePoints: [] };
   }
+
+  // Anchor conc === 0 vehicle control points at 4 decades below the minimum positive concentration
+  // instead of silently dropping them.
+  const minPosConc = Math.min(...posConcs);
+  const zeroAnchorConc = Math.max(1e-18, minPosConc * 1e-4);
+  const valid = finitePts.map((p) => ({
+    concentration: p.concentration === 0 ? zeroAnchorConc : p.concentration,
+    response: p.response,
+  }));
 
   const sorted = [...valid].sort((a, b) => a.concentration - b.concentration);
   const ys = sorted.map((p) => p.response);
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
+  const spanY = Math.max(1, maxY - minY);
   const midY = (minY + maxY) / 2;
 
   // Detect inhibition (decreasing) vs activation (increasing)
   const isActivation = sorted[sorted.length - 1].response > sorted[0].response;
-
-  // Initial log10(IC50) guess: point closest to midY
-  let closestIdx = 0;
-  let bestMidDiff = Infinity;
-  for (let i = 0; i < sorted.length; i++) {
-    const d = Math.abs(sorted[i].response - midY);
-    if (d < bestMidDiff) {
-      bestMidDiff = d;
-      closestIdx = i;
-    }
-  }
-
-  let params = [minY, maxY, Math.log10(sorted[closestIdx].concentration), isActivation ? -1.0 : 1.0];
-  let steps = [Math.max(1, (maxY - minY) * 0.1), Math.max(1, (maxY - minY) * 0.1), 0.5, 0.4];
 
   const loss = (p: number[]) => {
     const [bot, top, logIc, hill] = p;
@@ -245,38 +377,107 @@ export function fitDoseResponse4PL(
     return sse;
   };
 
-  // Multi-scale pattern search (fast, rock-solid convergence without singular Jacobian issues)
-  let bestLoss = loss(params);
-  for (let round = 0; round < 60; round++) {
-    let improved = false;
-    for (let d = 0; d < 4; d++) {
-      for (const dir of [-1, 1]) {
-        const cand = [...params];
-        cand[d] += dir * steps[d];
-        if (d === 3 && Math.abs(cand[3]) > 8) continue;
-        const l = loss(cand);
-        if (l < bestLoss) {
-          bestLoss = l;
-          params = cand;
-          improved = true;
-        }
-      }
-    }
-    if (!improved) {
-      steps = steps.map((s) => s * 0.55);
-      if (steps[2] < 1e-5) break;
+  // Multi-start grid over log10(IC50) (including ±1.5 decades extrapolation for incomplete curves)
+  // and Hill slope signs/magnitudes, followed by high-precision multi-scale coordinate search.
+  const logMinPos = Math.log10(minPosConc);
+  const logMaxPos = Math.log10(Math.max(...posConcs));
+  const initDir = isActivation ? -1.0 : 1.0;
+
+  let closestIdx = 0;
+  let bestMidDiff = Infinity;
+  for (let i = 0; i < sorted.length; i++) {
+    const d = Math.abs(sorted[i].response - midY);
+    if (d < bestMidDiff) {
+      bestMidDiff = d;
+      closestIdx = i;
     }
   }
 
-  const [bottom, top, logIc50, hillSlope] = params;
+  const candidateLogIcs = [
+    Math.log10(sorted[closestIdx].concentration),
+    (logMinPos + logMaxPos) / 2,
+    logMinPos,
+    logMaxPos,
+    logMaxPos + 0.75,
+    logMaxPos + 1.5,
+    logMinPos - 0.75,
+  ];
+
+  const refine = (startParams: number[], maxRounds: number): { params: number[]; sse: number } => {
+    let params = [...startParams];
+    let steps = [spanY * 0.2, spanY * 0.2, 0.5, 0.4];
+    let bestLoss = loss(params);
+    for (let round = 0; round < maxRounds; round++) {
+      let improved = false;
+      for (let d = 0; d < 4; d++) {
+        for (const dir of [-1, 1]) {
+          const cand = [...params];
+          cand[d] += dir * steps[d];
+          if (d === 3 && (Math.abs(cand[3]) > 8 || Math.abs(cand[3]) < 0.05)) continue;
+          if (d === 2 && (cand[2] < logMinPos - 5 || cand[2] > logMaxPos + 5)) continue;
+          const l = loss(cand);
+          if (l < bestLoss) {
+            bestLoss = l;
+            params = cand;
+            improved = true;
+          }
+        }
+      }
+      // Joint diagonal step along coupled (logIc50, bottom/top) ridges common on incomplete curves
+      if (!improved) {
+        const pairMoves: Array<[number, number, number, number]> = [
+          [0, -1, 2, 1],
+          [0, 1, 2, -1],
+          [1, 1, 2, 1],
+          [1, -1, 2, -1],
+          [0, -1, 3, -1],
+          [1, 1, 3, -1],
+          [2, 1, 3, -1],
+          [2, -1, 3, 1],
+        ];
+        for (const [d1, s1, d2, s2] of pairMoves) {
+          const cand = [...params];
+          cand[d1] += s1 * steps[d1];
+          cand[d2] += s2 * steps[d2];
+          if (Math.abs(cand[3]) > 8 || Math.abs(cand[3]) < 0.05) continue;
+          if (cand[2] < logMinPos - 5 || cand[2] > logMaxPos + 5) continue;
+          const l = loss(cand);
+          if (l < bestLoss) {
+            bestLoss = l;
+            params = cand;
+            improved = true;
+          }
+        }
+      }
+      if (!improved) {
+        steps = steps.map((s) => s * 0.6);
+        if (steps[2] < 1e-6 && steps[0] < 1e-5 * spanY) break;
+      }
+    }
+    return { params, sse: bestLoss };
+  };
+
+  let bestFit = refine([minY, maxY, candidateLogIcs[0], initDir], 120);
+  for (const logIc of candidateLogIcs) {
+    for (const botInit of [minY, Math.max(0, minY - spanY * 0.35)]) {
+      const trial = refine([botInit, maxY, logIc, initDir], 80);
+      if (trial.sse < bestFit.sse) {
+        bestFit = trial;
+      }
+    }
+  }
+  bestFit = refine(bestFit.params, 220);
+
+  const [bottom, top, logIc50, hillSlope] = bestFit.params;
+  const bestLoss = bestFit.sse;
   const ic50 = Math.pow(10, logIc50);
   const yMean = mean(ys);
   const ssTot = ys.reduce((acc, y) => acc + (y - yMean) ** 2, 0);
   const rSquared = Math.max(0, Math.min(1, 1 - bestLoss / Math.max(1e-12, ssTot)));
 
   // Generate smooth log-spaced curve points for plotting
-  const minLog = Math.log10(sorted[0].concentration) - 0.5;
-  const maxLog = Math.log10(sorted[sorted.length - 1].concentration) + 0.5;
+  const minLog = logMinPos - 0.5;
+  const maxLog = logMaxPos + 0.5;
   const curvePoints: Array<{ concentration: number; predicted: number }> = [];
   for (let i = 0; i <= 40; i++) {
     const conc = Math.pow(10, minLog + ((maxLog - minLog) * i) / 40);
@@ -351,19 +552,47 @@ export function analyzeGrowthCurve(points: ReadonlyArray<GrowthPoint>): GrowthCu
   const maxOd = Math.max(...sorted.map((p) => p.od600));
   const initialOd = sorted[0].od600;
 
-  // Sliding 3-point log-linear slope to find maximum exponential growth rate µ_max (skip dt < 0.1 h)
+  // Adaptive sliding log-linear OLS window to find maximum exponential growth rate µ_max.
+  // Supports both coarse manual sampling (0.5-1 h) and dense kinetic plate readers (1-2 min intervals).
   let maxMu = 0;
   let maxMuTime = sorted[0].timeHours;
   let maxMuLnOd = Math.log(initialOd);
 
+  const totalDuration = sorted[sorted.length - 1].timeHours - sorted[0].timeHours;
+  const targetWindowH = Math.min(0.25, Math.max(0.05, totalDuration * 0.08));
+
   for (let i = 0; i <= sorted.length - 3; i++) {
-    const dt = sorted[i + 2].timeHours - sorted[i].timeHours;
-    if (dt < 0.1) continue;
-    const mu = (Math.log(sorted[i + 2].od600) - Math.log(sorted[i].od600)) / dt;
+    // Expand window end j so we have at least 3 points AND span >= targetWindowH (when available)
+    let j = i + 2;
+    while (j + 1 < sorted.length && sorted[j].timeHours - sorted[i].timeHours < targetWindowH) {
+      j++;
+    }
+    const dt = sorted[j].timeHours - sorted[i].timeHours;
+    if (dt <= 1e-6) continue;
+
+    // Ordinary least-squares regression of ln(OD600) vs timeHours across [i..j]
+    const count = j - i + 1;
+    let sumT = 0;
+    let sumY = 0;
+    for (let k = i; k <= j; k++) {
+      sumT += sorted[k].timeHours;
+      sumY += Math.log(sorted[k].od600);
+    }
+    const meanT = sumT / count;
+    const meanY = sumY / count;
+    let covTY = 0;
+    let varT = 0;
+    for (let k = i; k <= j; k++) {
+      const dtK = sorted[k].timeHours - meanT;
+      covTY += dtK * (Math.log(sorted[k].od600) - meanY);
+      varT += dtK * dtK;
+    }
+    if (varT <= 1e-12) continue;
+    const mu = covTY / varT;
     if (mu > maxMu) {
       maxMu = mu;
-      maxMuTime = sorted[i + 1].timeHours;
-      maxMuLnOd = Math.log(sorted[i + 1].od600);
+      maxMuTime = meanT;
+      maxMuLnOd = meanY;
     }
   }
 

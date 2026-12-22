@@ -12,7 +12,7 @@ import {
   toText,
   toUint8Array,
 } from "./utils";
-import { inflateZlib, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES } from "./zip";
+import { gunzip, inflateZlib, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES } from "./zip";
 
 const VALID_CHANNELS = new Set<BaseChannel>(["A", "C", "G", "T"]);
 const MAX_TRACE_ALLOC_BYTES = MAX_ZIP_ENTRY_BYTES; // 128 MiB per trace chunk/section
@@ -109,11 +109,13 @@ function readPascalOrCString(slice: Uint8Array, elemType: number): string {
   if (elemType === 18) {
     // pString: 1-byte length prefix
     const len = Math.min(slice[0], slice.length - 1);
-    return toText(slice.subarray(1, 1 + len)).trim();
+    const sub = slice.subarray(1, 1 + len);
+    const nulIdx = sub.indexOf(0);
+    return toText(nulIdx === -1 ? sub : sub.subarray(0, nulIdx)).trim();
   }
-  // cString / char array
-  let end = slice.length;
-  while (end > 0 && slice[end - 1] === 0) end--;
+  // cString / char array: truncate at first embedded NUL byte
+  const nulIdx = slice.indexOf(0);
+  const end = nulIdx === -1 ? slice.length : nulIdx;
   return toText(slice.subarray(0, end)).trim();
 }
 
@@ -123,8 +125,10 @@ function isNonEmptyAbifEntry(
 ): entry is AbifDirEntry {
   if (!entry || entry.numElems === 0 || entry.dataSize === 0) return false;
   const raw = getAbifEntryBytes(bytes, entry);
+  // Require at least one ASCII base letter (rejects NUL-only and whitespace-only PBAS1)
   for (let i = 0; i < raw.length; i++) {
-    if (raw[i] !== 0) return true;
+    const b = raw[i];
+    if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) return true;
   }
   return false;
 }
@@ -198,13 +202,17 @@ export function parseAb1(
     }
   }
 
-  // 4-dye processed traces: DATA9..DATA12 (fallback to raw DATA1..DATA4)
+  // 4-dye processed traces: DATA9..DATA12 (fallback to raw DATA1..DATA4 when absent or empty)
   const traces: Record<BaseChannel, number[]> = { A: [], C: [], G: [], T: [] };
+  const hasPopulatedData = (tag: string): boolean => {
+    const e = entries.get(tag);
+    return Boolean(e && e.numElems > 0 && e.dataSize > 0);
+  };
   const hasProcessed =
-    entries.has("DATA9") &&
-    entries.has("DATA10") &&
-    entries.has("DATA11") &&
-    entries.has("DATA12");
+    hasPopulatedData("DATA9") &&
+    hasPopulatedData("DATA10") &&
+    hasPopulatedData("DATA11") &&
+    hasPopulatedData("DATA12");
   const baseDataNum = hasProcessed ? 9 : 1;
 
   for (let ch = 0; ch < 4; ch++) {
@@ -237,15 +245,30 @@ export function parseAb1(
   const pconEntry = useEditedCalls
     ? (pcon1 && pcon1.numElems > 0 ? pcon1 : pcon2)
     : (pcon2 && pcon2.numElems > 0 ? pcon2 : pcon1);
+  // ABIF PCON uses signed 8-bit char (elemType=2) where -1 (0xFF) marks uncalled/unscored bases -> clamp negative to 0
   const rawQualities = pconEntry
-    ? readUint8Array(getAbifEntryBytes(bytes, pconEntry))
+    ? readUint8Array(getAbifEntryBytes(bytes, pconEntry)).map((b) =>
+        b >= 128 ? 0 : b
+      )
     : new Array<number>(rawSeq.length).fill(0);
 
   const ploc1 = entries.get("PLOC1");
   const ploc2 = entries.get("PLOC2");
-  const plocEntry = useEditedCalls
-    ? (ploc1 && ploc1.numElems > 0 ? ploc1 : ploc2)
-    : (ploc2 && ploc2.numElems > 0 ? ploc2 : ploc1);
+  let alphaBaseCount = 0;
+  for (let i = 0; i < rawSeq.length; i++) {
+    if (/[A-Za-z]/.test(rawSeq[i])) alphaBaseCount++;
+  }
+  const preferredPloc = useEditedCalls ? ploc1 : ploc2;
+  const fallbackPloc = useEditedCalls ? ploc2 : ploc1;
+  const plocEntry =
+    preferredPloc && preferredPloc.numElems > 0
+      ? preferredPloc
+      : fallbackPloc &&
+          fallbackPloc.numElems > 0 &&
+          (fallbackPloc.numElems === rawSeq.length ||
+            fallbackPloc.numElems === alphaBaseCount)
+        ? fallbackPloc
+        : undefined;
   const rawPeakLocations = plocEntry
     ? plocEntry.elemType === 5 && plocEntry.elemSize === 4
       ? readInt32ArrayBE(getAbifEntryBytes(bytes, plocEntry))
@@ -277,6 +300,10 @@ export function parseAb1(
         peakLocations.push(clampedPeak);
       }
     }
+  }
+  // Enforce 1:1 base-to-peak invariant: drop misaligned/truncated PLOC instead of returning partial array
+  if (peakLocations.length !== sequence.length) {
+    peakLocations.length = 0;
   }
 
   // Sample name: SMPL1
@@ -834,23 +861,28 @@ function viewUint32BE(bytes: Uint8Array, offset: number): number {
   );
 }
 
-/** Auto-detect and parse `.ab1`, `.scf`, or `.ztr` chromatogram trace files. */
+/** Auto-detect and parse `.ab1`, `.scf`, or `.ztr` chromatogram trace files (including gzip-compressed `.ab1.gz`). */
 export function parseTrace(
   input: Uint8Array | ArrayBuffer,
   fileName = "trace"
 ): Ab1TraceData {
-  const bytes = toUint8Array(input);
+  let bytes = toUint8Array(input);
+  let effectiveName = fileName;
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    bytes = gunzip(bytes);
+    effectiveName = fileName.replace(/\.(?:gz|bgz|bgzf)$/i, "");
+  }
   if (bytes.length >= 4 && decodeLatin1(bytes, 0, 4) === "ABIF") {
-    return parseAb1(bytes, fileName);
+    return parseAb1(bytes, effectiveName);
   }
   if (bytes.length >= 4 && decodeLatin1(bytes, 0, 4) === ".scf") {
-    return parseScf(bytes, fileName);
+    return parseScf(bytes, effectiveName);
   }
   if (
     bytes.length >= 8 &&
     ZTR_MAGIC.every((b, idx) => bytes[idx] === b)
   ) {
-    return parseZtr(bytes, fileName);
+    return parseZtr(bytes, effectiveName);
   }
   throw new Error(`Unrecognized chromatogram trace format for "${fileName}"`);
 }

@@ -67,6 +67,40 @@ function fmtUl(val: number): string {
   return val < 1 ? val.toFixed(2) : val.toFixed(1);
 }
 
+function escapeMdTableCell(text: string): string {
+  return text.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
+}
+
+function splitMdTableRow(line: string): string[] {
+  const inner = line.slice(1, line.endsWith("|") ? -1 : line.length);
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === "\\" && inner[i + 1] === "|") {
+      cur += "|";
+      i++;
+    } else if (ch === "|") {
+      cells.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+const MD_TABLE_SEP_RE = /^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|$/;
+
+function safePositiveNumber(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function safeFiniteNumber(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) ? value : fallback;
+}
+
 function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -206,11 +240,8 @@ function markdownToSimpleHtml(md: string, title: string): string {
       closeBlocks();
       out.push(`<h3>${escapeHtml(line.slice(4))}</h3>`);
     } else if (line.startsWith("|")) {
-      if (line.includes("---")) continue;
-      const cells = line
-        .slice(1, -1)
-        .split("|")
-        .map((c) => escapeHtml(c.trim()));
+      if (MD_TABLE_SEP_RE.test(line)) continue;
+      const cells = splitMdTableRow(line).map((c) => escapeHtml(c));
       if (!inTable) {
         inTable = true;
         out.push("<table><thead><tr>" + cells.map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>");
@@ -257,16 +288,16 @@ export function generateBenchProtocol(
   const format = options.format ?? "markdown";
   const polymerase: PolymeraseId = input.polymerase ?? "q5";
   const profile = getPolymeraseProfile(polymerase);
-  const rxnCount = Math.max(1, input.reactionCount ?? 1);
-  const overage = input.overageFraction ?? 0.1;
+  const rxnCount = Math.max(1, Math.floor(safePositiveNumber(input.reactionCount, 1)));
+  const overage = Math.max(0, safeFiniteNumber(input.overageFraction, 0.1));
   const productLabel = input.productName ?? "Construct";
   const lines: string[] = [];
 
   if (input.kind === "pcr" || input.kind === "mutagenesis") {
     const isSdm = input.kind === "mutagenesis";
-    const vol = input.reactionVolumeUl ?? 25;
-    const ta = input.annealingTempC ?? (polymerase === "taq" ? 58 : 65);
-    const lenBp = input.ampliconLengthBp ?? (isSdm ? 5000 : 1000);
+    const vol = safePositiveNumber(input.reactionVolumeUl, 25);
+    const ta = safeFiniteNumber(input.annealingTempC, polymerase === "taq" ? 58 : 65);
+    const lenBp = safePositiveNumber(input.ampliconLengthBp, isSdm ? 5000 : 1000);
     const extSec = computeExtensionSeconds(lenBp, polymerase);
     const cycles = isSdm
       ? input.mutagenesisStrategy === "quikchange_overlapping"
@@ -289,8 +320,10 @@ export function generateBenchProtocol(
       lines.push(`| Primer | Length | Tm (°C) | Sequence (5' → 3') |`);
       lines.push(`| --- | ---: | ---: | --- |`);
       for (const p of input.primers) {
+        const tmCell =
+          p.tm !== undefined && Number.isFinite(p.tm) ? p.tm.toFixed(1) : "—";
         lines.push(
-          `| ${p.name} | ${p.sequence.length} nt | ${p.tm !== undefined ? p.tm.toFixed(1) : "—"} | \`${p.sequence}\` |`,
+          `| ${escapeMdTableCell(p.name)} | ${p.sequence.length} nt | ${tmCell} | \`${escapeMdTableCell(p.sequence)}\` |`,
         );
       }
       lines.push("");
@@ -325,7 +358,7 @@ export function generateBenchProtocol(
       }
     }
   } else if (input.kind === "restriction_ligation") {
-    const digestVol = input.reactionVolumeUl ?? 50;
+    const digestVol = safePositiveNumber(input.reactionVolumeUl, 50);
     const enzList = input.enzymes && input.enzymes.length > 0 ? input.enzymes : ["EcoRI", "HindIII"];
     const firstEnz = getEnzyme(enzList[0]);
     const bufferName = firstEnz?.buffer ?? "rCutSmart";
@@ -383,7 +416,7 @@ export function generateBenchProtocol(
     lines.push(`- Incubate at room temperature (22°C) for 10–30 minutes (or 16°C overnight for blunt/multi-part ligations).`);
     lines.push(`- Heat inactivate at 65°C for 10 minutes, chill on ice, and transform 2–5 µL into competent cells.`, "");
   } else if (input.kind === "gibson") {
-    const vol = input.reactionVolumeUl ?? 20;
+    const vol = safePositiveNumber(input.reactionVolumeUl, 20);
     const partCount = input.parts?.length ?? 2;
     const incubMin = partCount >= 4 ? 60 : 15;
     const title = input.title ?? `Gibson / NEBuilder HiFi DNA Assembly Protocol: ${productLabel}`;
@@ -409,8 +442,9 @@ export function generateBenchProtocol(
       lines.push(`| # | Part | Length (bp) | Suggested Mass (0.05 pmol) |`);
       lines.push(`| ---: | --- | ---: | ---: |`);
       input.parts.forEach((p, idx) => {
-        const ng = ((0.05 * p.lengthBp * 650) / 1000).toFixed(1);
-        lines.push(`| ${idx + 1} | ${p.name} | ${p.lengthBp} | ${ng} ng |`);
+        const len = safePositiveNumber(p.lengthBp, 0);
+        const ng = ((0.05 * len * 650) / 1000).toFixed(1);
+        lines.push(`| ${idx + 1} | ${escapeMdTableCell(p.name)} | ${len} | ${ng} ng |`);
       });
       lines.push("");
     }
@@ -421,7 +455,7 @@ export function generateBenchProtocol(
     lines.push(`- Transform 2 µL into 50 µL NEB 5-alpha competent E. coli.`, "");
   } else {
     // golden_gate
-    const vol = input.reactionVolumeUl ?? 20;
+    const vol = safePositiveNumber(input.reactionVolumeUl, 20);
     const enz = input.enzymes?.[0] ?? "BsaI";
     const partCount = input.parts?.length ?? 2;
     const cutTemp = enz.toLowerCase().includes("bsmbi") ? 42 : 37;

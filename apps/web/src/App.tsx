@@ -1,5 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlertTriangle, CheckCircle2, Download, Info, RefreshCw, X } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  Info,
+  Layers,
+  PanelLeft,
+  PanelRight,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import {
   type Construct,
   type SyncEvent,
@@ -34,15 +46,22 @@ import { GuideBookModal } from "./guide/GuideBookModal";
 import { isStrictOffline, syncOfflinePreference, useStrictOffline } from "./lib/offline";
 import { buildUiContextSnapshot } from "./lib/ai-client";
 import { applyPStashDeepLink } from "./lib/deep-link-nav";
+import { pickMobileFiles } from "./lib/file-export";
 import {
   ErrorBoundary,
   NewConstructModal,
+  OsiMobileHostBar,
   QuickStartModal,
   ScientificValidationModal,
   ShortcutsModal,
+  getOsiHost,
   getTauriInvoke,
   getTauriListen,
+  initOsiMobileDocument,
+  isOsiMobileHost,
   isTauriEnvironment,
+  listenOsiEvent,
+  osiPlatform,
 } from "./components/common";
 
 const DEFAULT_WS_BRIDGE_URL = "ws://127.0.0.1:47821";
@@ -104,6 +123,7 @@ export function App() {
   const verifySubMode = useWorkbenchStore((s) => s.verifySubMode);
 
   const leftSidebarOpen = useWorkbenchStore((s) => s.leftSidebarOpen);
+  const setLeftSidebarOpen = useWorkbenchStore((s) => s.setLeftSidebarOpen);
   const rightInspectorOpen = useWorkbenchStore((s) => s.rightInspectorOpen);
   const setRightInspectorOpen = useWorkbenchStore((s) => s.setRightInspectorOpen);
   const leftSidebarWidth = useWorkbenchStore((s) => s.leftSidebarWidth);
@@ -195,6 +215,10 @@ export function App() {
 
   const [dismissedCorruptBanner, setDismissedCorruptBanner] = useState(false);
   const [resizingPane, setResizingPane] = useState<"left" | "right" | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const osiMobile = isOsiMobileHost();
   const [embedConstruct, setEmbedConstruct] = useState<Construct | null>(() => {
     if (typeof window === "undefined") return null;
     return window.location.hash
@@ -267,6 +291,7 @@ export function App() {
 
     const onResize = () => {
       const w = window.innerWidth;
+      setViewportWidth(w);
       const isNarrow = w < 1280;
       const isVeryNarrow = w < 1024;
       if (isVeryNarrow && !prevVeryNarrow) {
@@ -420,6 +445,89 @@ export function App() {
     }
   }, []);
 
+  // Open a file from the shared OpenScienceInfra iOS Vault via `plugin:osi-platform|vault_read_bytes`
+  const openOsiVaultFile = useCallback(async (filePath: string) => {
+    if (!filePath || openedPathToConstructIdsRef.current.has(filePath)) return;
+    try {
+      const { bytesBase64 } = await osiPlatform.vaultReadBytes(filePath);
+      const bytes = decodeBase64ToBytes(bytesBase64);
+      const copyBuf = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(copyBuf).set(bytes);
+      const name = filePath.split(/[/\\]/).pop() || "sequence.gb";
+      const file = new File([copyBuf], name);
+
+      const beforeIds = new Set(useWorkbenchStore.getState().constructs.map((c) => c.id));
+      await useWorkbenchStore.getState().importFiles([file]);
+      const afterConstructs = useWorkbenchStore.getState().constructs;
+      const createdIds = afterConstructs
+        .filter((c) => !beforeIds.has(c.id))
+        .map((c) => c.id);
+      if (createdIds.length > 0) {
+        openedPathToConstructIdsRef.current.set(filePath, createdIds);
+      }
+    } catch (err) {
+      useWorkbenchStore.getState().addToast({
+        kind: "error",
+        title: "Failed opening file from OSI Vault",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  const handlePickMobileFiles = useCallback(async () => {
+    const files = await pickMobileFiles();
+    if (files && files.length > 0) {
+      await useWorkbenchStore.getState().importFiles(files);
+    }
+  }, []);
+
+  // OSI mobile document initialization & lifecycle events (`osi:open-file`, `osi:memory-warning`)
+  useEffect(() => {
+    if (!isOsiMobileHost()) return;
+    initOsiMobileDocument("pstash");
+    const host = getOsiHost();
+    let cancelled = false;
+    let unlistenOpenFile: (() => void) | null = null;
+    let unlistenMemoryWarning: (() => void) | null = null;
+
+    if (host?.pendingOpenFile) {
+      void openOsiVaultFile(host.pendingOpenFile);
+    }
+
+    void (async () => {
+      const unOpen = await listenOsiEvent<{ path?: string }>(
+        "osi:open-file",
+        (payload) => {
+          if (!cancelled && payload?.path) {
+            void openOsiVaultFile(payload.path);
+          }
+        },
+      );
+      if (cancelled) {
+        unOpen();
+      } else {
+        unlistenOpenFile = unOpen;
+      }
+
+      const unMem = await listenOsiEvent<unknown>("osi:memory-warning", () => {
+        if (!cancelled) {
+          useWorkbenchStore.getState().trimMemoryForWarning();
+        }
+      });
+      if (cancelled) {
+        unMem();
+      } else {
+        unlistenMemoryWarning = unMem;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unlistenOpenFile?.();
+      unlistenMemoryWarning?.();
+    };
+  }, [openOsiVaultFile]);
+
   // Wire Tauri native listeners (`pstash://open-files`, startup drain, `pstash://menu`)
   useEffect(() => {
     if (!isTauriEnvironment()) return;
@@ -448,27 +556,28 @@ export function App() {
       }
     };
 
-    // Drain any files queued at app launch
-    void invoke<string[]>("get_pending_open_files")
-      .then((paths) => {
-        if (!cancelled && Array.isArray(paths) && paths.length > 0) {
-          void importNativePaths(paths);
-        }
-      })
-      .catch(() => {
-        // ignore
-      });
+    // Drain desktop-only queued open files & deep links (skipped inside OSI iOS host)
+    if (!isOsiMobileHost()) {
+      void invoke<string[]>("get_pending_open_files")
+        .then((paths) => {
+          if (!cancelled && Array.isArray(paths) && paths.length > 0) {
+            void importNativePaths(paths);
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
 
-    // Drain any pstash:// deep links queued at app launch
-    void invoke<string[]>("get_pending_deep_links")
-      .then((urls) => {
-        if (!cancelled && Array.isArray(urls) && urls.length > 0) {
-          dispatchDeepLinks(urls);
-        }
-      })
-      .catch(() => {
-        // ignore
-      });
+      void invoke<string[]>("get_pending_deep_links")
+        .then((urls) => {
+          if (!cancelled && Array.isArray(urls) && urls.length > 0) {
+            dispatchDeepLinks(urls);
+          }
+        })
+        .catch(() => {
+          // ignore
+        });
+    }
 
     void (async () => {
       try {
@@ -746,8 +855,8 @@ export function App() {
         return;
       }
 
-      // Ctrl+` -> Terminal / Bio Console Drawer
-      if (e.ctrlKey && !e.metaKey && (e.key === "`" || e.code === "Backquote")) {
+      // Ctrl+` -> Terminal / Bio Console Drawer (desktop only)
+      if (!isOsiMobileHost() && e.ctrlKey && !e.metaKey && (e.key === "`" || e.code === "Backquote")) {
         e.preventDefault();
         store.setTerminalOpen(!store.terminalOpen);
         return;
@@ -879,7 +988,7 @@ export function App() {
 
   // Live WebSocket bridge listener (dynamic port lookup in Tauri via get_bridge_status / ws_bridge_status)
   useEffect(() => {
-    if (offline || typeof WebSocket === "undefined" || typeof window === "undefined") return;
+    if (offline || isOsiMobileHost() || typeof WebSocket === "undefined" || typeof window === "undefined") return;
     const isTauri = isTauriEnvironment();
     const params = new URLSearchParams(window.location.search);
     const liveParam = params.get("live");
@@ -1040,7 +1149,7 @@ export function App() {
 
   // Silent daily GitHub Release update check on Tauri desktop launch
   useEffect(() => {
-    if (!isTauriEnvironment() || isStrictOffline()) return;
+    if (!isTauriEnvironment() || isOsiMobileHost() || isStrictOffline()) return;
     const timer = setTimeout(() => {
       void useWorkbenchStore.getState().checkForUpdates({ silent: true });
     }, 4000);
@@ -1049,7 +1158,7 @@ export function App() {
 
   // Broadcast live UI context snapshot to Tauri WS hub whenever active construct / selection changes
   useEffect(() => {
-    if (offline) return;
+    if (offline || isOsiMobileHost()) return;
     const invoke = getTauriInvoke();
     if (!invoke) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -1096,7 +1205,7 @@ export function App() {
 
   if (embedConstruct) {
     return (
-      <div className="h-screen w-screen overflow-hidden">
+      <div className="h-[100dvh] w-screen overflow-hidden">
         <ReadOnlyEmbedViewer
           construct={embedConstruct}
           onOpenInWorkbench={(c) => {
@@ -1114,10 +1223,141 @@ export function App() {
   }
 
   const isDark = theme === "dark";
+  const isMobileDrawerMode = osiMobile && viewportWidth < 1024;
+  const isCompactPhone = osiMobile && viewportWidth < 640;
+  const canShowRightInspector =
+    rightInspectorOpen &&
+    Boolean(
+      activeConstruct ||
+        (rightInspectorTab === "verify" &&
+          (pendingContigTraces.length > 0 || verifySubMode === "contig")),
+    );
+
+  const leftSidebarContent = (
+    <ErrorBoundary
+      variant="panel"
+      paneName="Left Sidebar"
+      isDark={isDark}
+      resetKey={sidebarTab}
+    >
+      <LeftSidebarRail
+        activeTab={sidebarTab}
+        onTabChange={setSidebarTab}
+        constructs={constructs}
+        activeConstructId={activeConstructId}
+        oligos={oligos}
+        notes={notes}
+        activeNoteId={activeNoteId}
+        theme={theme}
+        defaultPolymerase={defaultPolymerase}
+        onSelectConstruct={(id) => {
+          selectConstruct(id);
+          if (isMobileDrawerMode) setLeftSidebarOpen(false);
+        }}
+        onSelectConstructRange={(id, start, end, wrapsOrigin) => {
+          selectConstruct(id);
+          selectRange(start, end, wrapsOrigin, true);
+          if (isMobileDrawerMode) setLeftSidebarOpen(false);
+        }}
+        onImportFiles={(files) => void importFiles(files)}
+        onCreateConstruct={() => setNewConstructOpen(true)}
+        onDeleteConstruct={deleteConstruct}
+        onRenameConstruct={renameConstruct}
+        onDuplicateConstruct={duplicateConstruct}
+        onToggleTopology={toggleTopology}
+        onExportConstruct={exportConstruct}
+        onOpenMigrationWizard={() => setMigrationWizardOpen(true)}
+        onOpenOrderPlanner={() => setOrderPlannerOpen(true)}
+        vaultFolderPath={vaultFolderPath}
+        diskSourcesByConstructId={diskSourcesByConstructId}
+        onOpenVaultFolder={
+          isTauriEnvironment() && !osiMobile
+            ? () => {
+                const invoke = getTauriInvoke();
+                if (!invoke) return;
+                void invoke<string | null>("vault_pick_folder").then((folder) => {
+                  if (folder) {
+                    void openVaultFolder(folder, invoke);
+                  }
+                });
+              }
+            : undefined
+        }
+        onSaveConstructToDisk={(id) => {
+          const invoke = getTauriInvoke();
+          void saveConstructToVault(id, invoke);
+        }}
+        onAddOligo={addOligo}
+        onDeleteOligo={deleteOligo}
+        onSelectNote={selectNote}
+        onCreateNote={createNote}
+        onUpdateNote={updateNote}
+        onDeleteNote={deleteNote}
+        onOpenConstructByName={openConstructByName}
+        onOpenRegistryEntity={openLimsEntity}
+      />
+    </ErrorBoundary>
+  );
+
+  const rightInspectorContent = (
+    <ErrorBoundary
+      variant="panel"
+      paneName="Right Inspector"
+      isDark={isDark}
+      resetKey={`${activeConstruct?.id ?? "no-construct"}:${rightInspectorTab}`}
+      onRecoverCloseTab={() => activeConstruct && closeTab(activeConstruct.id)}
+    >
+      <RightInspectorPanel
+        activeTab={rightInspectorTab}
+        onTabChange={setRightInspectorTab}
+        construct={activeConstruct}
+        allConstructs={constructs}
+        oligos={oligos}
+        selection={selection}
+        theme={theme}
+        defaultPolymerase={defaultPolymerase}
+        primerHybridization={primerHybridization}
+        onPrimerHybridizationChange={setPrimerHybridization}
+        inspectorFocus={inspectorFocus}
+        onClearInspectorFocus={clearInspectorFocus}
+        colorBlindSafe={colorBlindSafe}
+        storedVerificationReport={activeVerificationReport}
+        storedTraces={activeEvidence?.traces}
+        pendingContigTraces={pendingContigTraces}
+        verifySubMode={verifySubMode}
+        onVerifySubModeChange={setVerifySubMode}
+        onClearPendingContigTraces={clearPendingContigTraces}
+        onExportConstruct={(c, fmt) => exportConstruct(c, fmt)}
+        activeEnzymes={activeEnzymes}
+        customFeatures={customFeatures}
+        customEnzymeSets={customEnzymeSets}
+        onSelectRange={(start, end) =>
+          selectRange(start, end, start > end, true)
+        }
+        onUpdateConstruct={(updated, summary) =>
+          updateConstruct(updated, summary ?? "Inspector update")
+        }
+        onSelectEnzymes={setActiveEnzymes}
+        onAddPrimer={addPrimerToActive}
+        onOpenConstruct={selectConstruct}
+        onCreateConstruct={(c) => {
+          addConstruct(c, true);
+          addToast({
+            kind: "success",
+            title: `Created ${c.name}`,
+            description: `${c.sequence.length.toLocaleString()} bp`,
+          });
+        }}
+        onLaunchCloningWizard={(tab) => openWizard(tab)}
+        onCopyCli={(cmd) => void copyToClipboard(cmd, "CLI command")}
+        onRotateOrigin={rotateActiveOrigin}
+      />
+    </ErrorBoundary>
+  );
 
   return (
     <div
-      className={`h-screen w-screen flex flex-col overflow-hidden transition-colors ${
+      className={`h-[100dvh] w-screen flex flex-col overflow-hidden transition-colors ${
         resizingPane ? "select-none cursor-col-resize" : ""
       } ${isDark ? "bg-[#0B0D12] text-slate-100" : "bg-[#FFFFFF] text-slate-900"}`}
       onDragOver={(e) => {
@@ -1230,6 +1470,15 @@ export function App() {
         </div>
       )}
 
+      {/* OpenScienceInfra iOS/iPadOS Mobile Host Bar */}
+      {osiMobile && (
+        <OsiMobileHostBar
+          activeConstruct={activeConstruct}
+          theme={theme}
+          onPickMobileFiles={handlePickMobileFiles}
+        />
+      )}
+
       {/* Top Unified macOS Overlay TitleBar */}
       <TitleBar />
 
@@ -1237,73 +1486,15 @@ export function App() {
       <BioDiagnosticsBar />
 
       {/* Main 3-Pane IDE Workbench */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Collapsible & Resizable Rail (no duplicate <aside>; LeftSidebarRail owns its <aside>) */}
-        {leftSidebarOpen && (
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {/* Left Collapsible & Resizable Rail (Desktop / iPad Landscape) */}
+        {!isMobileDrawerMode && leftSidebarOpen && (
           <>
             <div
               style={{ width: `${leftSidebarWidth}px` }}
               className="shrink-0 h-full overflow-hidden flex flex-col transition-[opacity] duration-150"
             >
-              <ErrorBoundary
-                variant="panel"
-                paneName="Left Sidebar"
-                isDark={isDark}
-                resetKey={sidebarTab}
-              >
-                <LeftSidebarRail
-                  activeTab={sidebarTab}
-                  onTabChange={setSidebarTab}
-                  constructs={constructs}
-                  activeConstructId={activeConstructId}
-                  oligos={oligos}
-                  notes={notes}
-                  activeNoteId={activeNoteId}
-                  theme={theme}
-                  defaultPolymerase={defaultPolymerase}
-                  onSelectConstruct={selectConstruct}
-                  onSelectConstructRange={(id, start, end, wrapsOrigin) => {
-                    selectConstruct(id);
-                    selectRange(start, end, wrapsOrigin, true);
-                  }}
-                  onImportFiles={(files) => void importFiles(files)}
-                  onCreateConstruct={() => setNewConstructOpen(true)}
-                  onDeleteConstruct={deleteConstruct}
-                  onRenameConstruct={renameConstruct}
-                  onDuplicateConstruct={duplicateConstruct}
-                  onToggleTopology={toggleTopology}
-                  onExportConstruct={exportConstruct}
-                  onOpenMigrationWizard={() => setMigrationWizardOpen(true)}
-                  onOpenOrderPlanner={() => setOrderPlannerOpen(true)}
-                  vaultFolderPath={vaultFolderPath}
-                  diskSourcesByConstructId={diskSourcesByConstructId}
-                  onOpenVaultFolder={
-                    isTauriEnvironment()
-                      ? () => {
-                          const invoke = getTauriInvoke();
-                          if (!invoke) return;
-                          void invoke<string | null>("vault_pick_folder").then((folder) => {
-                            if (folder) {
-                              void openVaultFolder(folder, invoke);
-                            }
-                          });
-                        }
-                      : undefined
-                  }
-                  onSaveConstructToDisk={(id) => {
-                    const invoke = getTauriInvoke();
-                    void saveConstructToVault(id, invoke);
-                  }}
-                  onAddOligo={addOligo}
-                  onDeleteOligo={deleteOligo}
-                  onSelectNote={selectNote}
-                  onCreateNote={createNote}
-                  onUpdateNote={updateNote}
-                  onDeleteNote={deleteNote}
-                  onOpenConstructByName={openConstructByName}
-                  onOpenRegistryEntity={openLimsEntity}
-                />
-              </ErrorBoundary>
+              {leftSidebarContent}
             </div>
             <div
               role="separator"
@@ -1391,17 +1582,14 @@ export function App() {
               />
             </ErrorBoundary>
           )}
-          <TerminalDrawer activeConstruct={activeConstruct} />
+          {!osiMobile && <TerminalDrawer activeConstruct={activeConstruct} />}
           {viewMode !== "notebook" && (
             <SelectionHud construct={activeConstruct} />
           )}
         </main>
 
-        {/* Right Contextual Inspector Panel (Resizable; RightInspectorPanel owns its <aside>) */}
-        {rightInspectorOpen &&
-          (activeConstruct ||
-            (rightInspectorTab === "verify" &&
-              (pendingContigTraces.length > 0 || verifySubMode === "contig"))) && (
+        {/* Right Contextual Inspector Panel (Desktop / iPad Landscape) */}
+        {!isMobileDrawerMode && canShowRightInspector && (
           <>
             <div
               role="separator"
@@ -1446,59 +1634,51 @@ export function App() {
               style={{ width: `${rightInspectorWidth}px` }}
               className="shrink-0 h-full overflow-hidden flex flex-col transition-[opacity] duration-150"
             >
-              <ErrorBoundary
-                variant="panel"
-                paneName="Right Inspector"
-                isDark={isDark}
-                resetKey={`${activeConstruct?.id ?? "no-construct"}:${rightInspectorTab}`}
-                onRecoverCloseTab={() => activeConstruct && closeTab(activeConstruct.id)}
-              >
-                <RightInspectorPanel
-                  activeTab={rightInspectorTab}
-                  onTabChange={setRightInspectorTab}
-                  construct={activeConstruct}
-                  allConstructs={constructs}
-                  oligos={oligos}
-                  selection={selection}
-                  theme={theme}
-                  defaultPolymerase={defaultPolymerase}
-                  primerHybridization={primerHybridization}
-                  onPrimerHybridizationChange={setPrimerHybridization}
-                  inspectorFocus={inspectorFocus}
-                  onClearInspectorFocus={clearInspectorFocus}
-                  colorBlindSafe={colorBlindSafe}
-                  storedVerificationReport={activeVerificationReport}
-                  storedTraces={activeEvidence?.traces}
-                  pendingContigTraces={pendingContigTraces}
-                  verifySubMode={verifySubMode}
-                  onVerifySubModeChange={setVerifySubMode}
-                  onClearPendingContigTraces={clearPendingContigTraces}
-                  onExportConstruct={(c, fmt) => exportConstruct(c, fmt)}
-                  activeEnzymes={activeEnzymes}
-                  customFeatures={customFeatures}
-                  customEnzymeSets={customEnzymeSets}
-                  onSelectRange={(start, end) =>
-                    selectRange(start, end, start > end, true)
-                  }
-                  onUpdateConstruct={(updated, summary) =>
-                    updateConstruct(updated, summary ?? "Inspector update")
-                  }
-                  onSelectEnzymes={setActiveEnzymes}
-                  onAddPrimer={addPrimerToActive}
-                  onOpenConstruct={selectConstruct}
-                  onCreateConstruct={(c) => {
-                    addConstruct(c, true);
-                    addToast({
-                      kind: "success",
-                      title: `Created ${c.name}`,
-                      description: `${c.sequence.length.toLocaleString()} bp`,
-                    });
-                  }}
-                  onLaunchCloningWizard={(tab) => openWizard(tab)}
-                  onCopyCli={(cmd) => void copyToClipboard(cmd, "CLI command")}
-                  onRotateOrigin={rotateActiveOrigin}
-                />
-              </ErrorBoundary>
+              {rightInspectorContent}
+            </div>
+          </>
+        )}
+
+        {/* Mobile / iPad Portrait Slide-Over Left Drawer */}
+        {isMobileDrawerMode && leftSidebarOpen && (
+          <>
+            <div
+              aria-hidden="true"
+              onClick={() => setLeftSidebarOpen(false)}
+              className="absolute inset-0 z-30 bg-black/50 backdrop-blur-[1px] cg-backdrop-in"
+            />
+            <div
+              role="dialog"
+              aria-label="Library Drawer"
+              className={`absolute inset-y-0 left-0 z-40 w-[300px] max-w-[85vw] h-full flex flex-col shadow-2xl border-r ${
+                isDark
+                  ? "bg-[#10131C] border-white/[0.1]"
+                  : "bg-[#F8FAFC] border-slate-200"
+              }`}
+            >
+              {leftSidebarContent}
+            </div>
+          </>
+        )}
+
+        {/* Mobile / iPad Portrait Slide-Over Right Inspector Sheet */}
+        {isMobileDrawerMode && canShowRightInspector && (
+          <>
+            <div
+              aria-hidden="true"
+              onClick={() => setRightInspectorOpen(false)}
+              className="absolute inset-0 z-30 bg-black/50 backdrop-blur-[1px] cg-backdrop-in"
+            />
+            <div
+              role="dialog"
+              aria-label="Inspector Drawer"
+              className={`absolute inset-y-0 right-0 z-40 w-[340px] max-w-[90vw] h-full flex flex-col shadow-2xl border-l ${
+                isDark
+                  ? "bg-[#10131C] border-white/[0.1]"
+                  : "bg-[#F8FAFC] border-slate-200"
+              }`}
+            >
+              {rightInspectorContent}
             </div>
           </>
         )}
@@ -1506,6 +1686,101 @@ export function App() {
         {/* Right AI-Native Copilot, Cloning Composer, Wet-Lab Triage & Notion/Google Hub */}
         <AiCopilotSidebar />
       </div>
+
+      {/* Compact Mobile Bottom Safe-Area Bar (iPhone / <640px inside OSI Host) */}
+      {isCompactPhone && (
+        <nav
+          aria-label="Mobile quick controls"
+          style={{
+            paddingBottom: "max(var(--osi-safe-bottom, env(safe-area-inset-bottom, 0px)), 4px)",
+            paddingLeft: "max(var(--osi-safe-left, env(safe-area-inset-left, 0px)), 8px)",
+            paddingRight: "max(var(--osi-safe-right, env(safe-area-inset-right, 0px)), 8px)",
+          }}
+          className={`shrink-0 pt-1 border-t grid grid-cols-4 gap-1 select-none z-30 ${
+            isDark
+              ? "bg-[#10131C]/95 border-white/[0.09] text-slate-200"
+              : "bg-[#F8FAFC]/95 border-slate-200 text-slate-800"
+          }`}
+        >
+          <button
+            type="button"
+            aria-pressed={leftSidebarOpen}
+            onClick={() => {
+              void osiPlatform.triggerHaptic("selection");
+              if (!leftSidebarOpen) setRightInspectorOpen(false);
+              setLeftSidebarOpen(!leftSidebarOpen);
+            }}
+            className={`osi-touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer ${
+              leftSidebarOpen
+                ? isDark
+                  ? "bg-violet-500/20 text-violet-200"
+                  : "bg-violet-100 text-violet-800"
+                : ""
+            }`}
+          >
+            <PanelLeft className="w-4 h-4" />
+            <span>Library</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void osiPlatform.triggerHaptic("selection");
+              setLeftSidebarOpen(false);
+              setRightInspectorOpen(false);
+              setViewMode(
+                viewMode === "map"
+                  ? "sequence"
+                  : viewMode === "sequence"
+                    ? "split"
+                    : "map",
+              );
+            }}
+            className="osi-touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
+          >
+            <Layers className="w-4 h-4" />
+            <span>
+              {viewMode === "map"
+                ? "Map"
+                : viewMode === "sequence"
+                  ? "Seq"
+                  : "Map+Seq"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={rightInspectorOpen}
+            onClick={() => {
+              void osiPlatform.triggerHaptic("selection");
+              if (!rightInspectorOpen) setLeftSidebarOpen(false);
+              setRightInspectorOpen(!rightInspectorOpen);
+            }}
+            className={`osi-touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer ${
+              rightInspectorOpen
+                ? isDark
+                  ? "bg-violet-500/20 text-violet-200"
+                  : "bg-violet-100 text-violet-800"
+                : ""
+            }`}
+          >
+            <PanelRight className="w-4 h-4" />
+            <span>Inspector</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void osiPlatform.triggerHaptic("light");
+              void handlePickMobileFiles();
+            }}
+            className="osi-touch-target flex flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] font-medium cursor-pointer"
+          >
+            <FolderOpen className="w-4 h-4" />
+            <span>Open</span>
+          </button>
+        </nav>
+      )}
 
       {/* Overlays & Modals */}
       <InlineAiBar />

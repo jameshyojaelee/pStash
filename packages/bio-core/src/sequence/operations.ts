@@ -20,6 +20,7 @@ import {
   iupacToRegex,
   normalizeSequence,
   reverseComplement,
+  usesUracilAlphabet,
 } from "./iupac";
 import { translateDna } from "./translation";
 
@@ -135,7 +136,8 @@ export function insertSequence(
         : mod(position, len)
       : Math.max(0, Math.min(len, position));
 
-  const cleanInsert = normalizeSequence(insertSeq, construct.moleculeType);
+  const normType = usesUracilAlphabet(construct) ? "RNA" : "dsDNA";
+  const cleanInsert = normalizeSequence(insertSeq, normType);
   if (cleanInsert.length === 0) {
     return { ...construct };
   }
@@ -501,7 +503,8 @@ export function replaceRange(
     throw new RangeError(`Invalid linear replace range: start (${start}) > end (${end})`);
   }
   const len = construct.sequence.length;
-  const cleanRep = normalizeSequence(replacementSeq, construct.moleculeType);
+  const normType = usesUracilAlphabet(construct) ? "RNA" : "dsDNA";
+  const cleanRep = normalizeSequence(replacementSeq, normType);
 
   if (start === end) {
     return insertSequence(construct, start, cleanRep);
@@ -1007,7 +1010,7 @@ export function rotateOrigin(construct: Construct, newOrigin: number): Construct
 export function reverseComplementConstruct(construct: Construct): Construct {
   const len = construct.sequence.length;
   const timestamp = nowIso();
-  const isRna = construct.moleculeType === "RNA";
+  const isRna = usesUracilAlphabet(construct);
   const newSeq = len > 0 ? reverseComplement(construct.sequence, isRna) : "";
 
   const features: Feature[] = construct.features.map((f) => {
@@ -1018,8 +1021,24 @@ export function reverseComplementConstruct(construct: Construct): Construct {
     const flippedStrand: Feature["strand"] =
       f.strand === 1 ? -1 : f.strand === -1 ? 1 : 0;
 
+    let qualifiers = f.qualifiers;
+    const segStrands = f.qualifiers?._gb_segment_strands;
+    if (Array.isArray(segStrands) && segStrands.length === f.segments.length) {
+      const expandedStrands: string[] = [];
+      for (let i = 0; i < f.segments.length; i++) {
+        const count = expandSegment(f.segments[i], len).length;
+        const flipped = String(segStrands[i]) === "-1" ? "1" : "-1";
+        for (let k = 0; k < count; k++) expandedStrands.push(flipped);
+      }
+      qualifiers = {
+        ...f.qualifiers,
+        _gb_segment_strands: expandedStrands.reverse(),
+      };
+    }
+
     return {
       ...f,
+      ...(qualifiers ? { qualifiers } : {}),
       segments: mergeAdjacentSegments(flippedSegments),
       strand: flippedStrand,
     };
@@ -1173,6 +1192,7 @@ export function searchMotif(
     return searchIupacWithMismatches(seq, cleanQuery.toUpperCase(), {
       topology,
       strand,
+      allowOverlaps,
       maxMismatches,
       includePalindromicReverse,
     });
@@ -1181,6 +1201,7 @@ export function searchMotif(
   const results: MotifMatch[] = [];
   const queryUpper = cleanQuery.toUpperCase();
   const isPalindromic = mode === "iupac" && isPalindromicIupac(queryUpper);
+  const seqUsesU = seq.includes("U") && !seq.includes("T");
 
   const searchForward = strand === "both" || strand === 1;
   const searchReverse =
@@ -1192,29 +1213,35 @@ export function searchMotif(
     const searchStr = topology === "circular" ? seq + seq.slice(0, qLen - 1) : seq;
 
     if (searchForward) {
-      const regex = iupacToRegex(queryUpper, { flags: "gi" });
+      const regex = iupacToRegex(queryUpper, { flags: "gi", matchAmbiguousTargets: true });
       scanRegexOnStrand(searchStr, len, regex, 1, allowOverlaps, results);
     }
     if (searchReverse) {
       const rcQuery = reverseComplement(queryUpper, false);
-      const regex = iupacToRegex(rcQuery, { flags: "gi" });
+      const regex = iupacToRegex(rcQuery, { flags: "gi", matchAmbiguousTargets: true });
       const revHits: MotifMatch[] = [];
       scanRegexOnStrand(searchStr, len, regex, -1, allowOverlaps, revHits);
       for (const hit of revHits) {
-        hit.matchedSequence = reverseComplement(hit.matchedSequence, false);
+        hit.matchedSequence = reverseComplement(hit.matchedSequence, seqUsesU);
         results.push(hit);
       }
     }
   } else {
     // mode === "regex"
+    assertSafeRegexPattern(cleanQuery);
+    let regex: RegExp;
+    try {
+      regex = new RegExp(cleanQuery, "gi");
+    } catch {
+      return [];
+    }
     const searchStr = topology === "circular" ? seq + seq.slice(0, len - 1) : seq;
-    const regex = new RegExp(cleanQuery, "gi");
 
     if (searchForward) {
       scanRegexOnStrand(searchStr, len, regex, 1, allowOverlaps, results);
     }
     if (searchReverse) {
-      const rcSeq = reverseComplement(seq, false);
+      const rcSeq = reverseComplement(seq, seqUsesU);
       const rcSearchStr = topology === "circular" ? rcSeq + rcSeq.slice(0, len - 1) : rcSeq;
       const rcRegex = new RegExp(cleanQuery, "gi");
       const rawRcHits: MotifMatch[] = [];
@@ -1225,7 +1252,9 @@ export function searchMotif(
         const fwdStart = mod(len - rcEnd, len);
         const fwdEndRaw = len - hit.start;
         const wrapsOrigin = fwdStart + matchLen > len;
-        const fwdEnd = wrapsOrigin ? mod(fwdStart + matchLen, len) : fwdEndRaw;
+        const rawEnd = wrapsOrigin ? mod(fwdStart + matchLen, len) : fwdEndRaw;
+        const fwdEnd =
+          wrapsOrigin && rawEnd === fwdStart && matchLen === len ? fwdStart + len : rawEnd;
         results.push({
           start: fwdStart,
           end: fwdEnd,
@@ -1240,6 +1269,82 @@ export function searchMotif(
 
   results.sort((a, b) => a.start - b.start || b.strand - a.strand);
   return results;
+}
+
+/**
+ * Guard against catastrophic backtracking (ReDoS) in user-supplied regex patterns.
+ * Rejects excessively long patterns, nested quantifiers such as `(A+)+`,
+ * quantified alternations such as `(A|AA)+`, and quantified backreferences.
+ */
+function assertSafeRegexPattern(pattern: string): void {
+  if (pattern.length > 256) {
+    throw new Error(`Unsafe regex pattern: length (${pattern.length}) exceeds 256-character safety limit.`);
+  }
+  const groupStack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let totalQuantifiers = 0;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!inCharClass && next && next >= "1" && next <= "9") {
+        // Backreference: reject if inside a group that could be quantified or immediately quantified
+        const after = pattern[i + 2];
+        if (after === "+" || after === "*" || after === "{") {
+          throw new Error("Unsafe regex pattern: quantified backreference may cause catastrophic backtracking.");
+        }
+        for (const g of groupStack) g.hasQuantifier = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === "|") {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasAlternation = true;
+      }
+      continue;
+    }
+    if (ch === ")") {
+      const closed = groupStack.pop();
+      const next = pattern[i + 1];
+      const isQuantified =
+        next === "+" ||
+        next === "*" ||
+        (next === "{" && /^\{(\d+,|\d+,\d+)\}/.test(pattern.slice(i + 1)));
+      if (closed && isQuantified) {
+        if (closed.hasQuantifier || closed.hasAlternation) {
+          throw new Error(
+            "Unsafe regex pattern: nested quantifier or quantified alternation may cause catastrophic backtracking (ReDoS).",
+          );
+        }
+        // Propagate quantifier to enclosing parent group
+        for (const g of groupStack) g.hasQuantifier = true;
+      } else if (closed && closed.hasQuantifier) {
+        for (const g of groupStack) g.hasQuantifier = true;
+      }
+      continue;
+    }
+    if (ch === "+" || ch === "*" || (ch === "{" && /^\{\d+(,\d*)?\}/.test(pattern.slice(i)))) {
+      totalQuantifiers++;
+      if (totalQuantifiers > 16) {
+        throw new Error("Unsafe regex pattern: too many quantifiers (max 16).");
+      }
+      for (const g of groupStack) g.hasQuantifier = true;
+    }
+  }
 }
 
 function scanRegexOnStrand(
@@ -1262,7 +1367,13 @@ function scanRegexOnStrand(
     if (start >= originalLen) break;
     if (matchedStr.length <= originalLen) {
       const wrapsOrigin = start + matchedStr.length > originalLen;
-      const end = wrapsOrigin ? mod(start + matchedStr.length, originalLen) : start + matchedStr.length;
+      const rawEnd = wrapsOrigin
+        ? mod(start + matchedStr.length, originalLen)
+        : start + matchedStr.length;
+      const end =
+        wrapsOrigin && rawEnd === start && matchedStr.length === originalLen
+          ? start + originalLen
+          : rawEnd;
       out.push({
         start,
         end,
@@ -1282,6 +1393,7 @@ function searchIupacWithMismatches(
   opts: {
     topology: Topology;
     strand: "both" | 1 | -1;
+    allowOverlaps: boolean;
     maxMismatches: number;
     includePalindromicReverse: boolean;
   },
@@ -1290,6 +1402,7 @@ function searchIupacWithMismatches(
   const pLen = pattern.length;
   if (pLen > len) return [];
 
+  const seqUsesU = seq.includes("U") && !seq.includes("T");
   const searchStr = opts.topology === "circular" ? seq + seq.slice(0, pLen - 1) : seq;
   const maxStart = opts.topology === "circular" ? len : len - pLen + 1;
   const isPal = isPalindromicIupac(pattern);
@@ -1307,17 +1420,21 @@ function searchIupacWithMismatches(
       }
       if (mm <= opts.maxMismatches) {
         const wrapsOrigin = i + pLen > len;
-        const end = wrapsOrigin ? mod(i + pLen, len) : i + pLen;
+        const rawEnd = wrapsOrigin ? mod(i + pLen, len) : i + pLen;
+        const end = wrapsOrigin && rawEnd === i && pLen === len ? i + len : rawEnd;
         const rawSlice = searchStr.slice(i, i + pLen);
         results.push({
           start: i,
           end,
           length: pLen,
           strand: strandVal,
-          matchedSequence: strandVal === 1 ? rawSlice : reverseComplement(rawSlice, false),
+          matchedSequence: strandVal === 1 ? rawSlice : reverseComplement(rawSlice, seqUsesU),
           wrapsOrigin,
           mismatches: mm,
         });
+        if (!opts.allowOverlaps) {
+          i += pLen - 1;
+        }
       }
     }
   };
@@ -1383,12 +1500,14 @@ function searchProteinSixFrames(
         if (strandVal === 1) {
           fwdStart = dnaStart;
           wrapsOrigin = dnaStart + dnaLen > len;
-          fwdEnd = wrapsOrigin ? mod(dnaStart + dnaLen, len) : dnaStart + dnaLen;
+          const rawEnd = wrapsOrigin ? mod(dnaStart + dnaLen, len) : dnaStart + dnaLen;
+          fwdEnd = wrapsOrigin && rawEnd === fwdStart && dnaLen === len ? fwdStart + len : rawEnd;
         } else {
           const rcEnd = dnaStart + dnaLen;
           fwdStart = mod(len - rcEnd, len);
           wrapsOrigin = fwdStart + dnaLen > len;
-          fwdEnd = wrapsOrigin ? mod(fwdStart + dnaLen, len) : len - dnaStart;
+          const rawEnd = wrapsOrigin ? mod(fwdStart + dnaLen, len) : len - dnaStart;
+          fwdEnd = wrapsOrigin && rawEnd === fwdStart && dnaLen === len ? fwdStart + len : rawEnd;
         }
 
         const key = `${strandVal}:${fwdStart}:${fwdEnd}`;

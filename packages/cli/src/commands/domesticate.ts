@@ -64,6 +64,7 @@ export function registerDomesticateCommand(program: Command): void {
             ok: true,
             constructName: result.domesticatedConstruct.name,
             enzyme: result.enzyme,
+            enzymes,
             organism: result.organism,
             sitesRemoved: result.sitesRemoved,
             sitesRemaining: result.sitesRemaining,

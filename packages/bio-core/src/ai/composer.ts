@@ -34,6 +34,7 @@ export interface FreezerOligoRef {
   notes?: string;
   tm?: number;
 }
+import { getEnzyme } from "@pstash/bio-data";
 import { autoAnnotateConstruct } from "../annotation/auto-annotate";
 import { optimizeCodons } from "../codon/optimizer";
 import { cloneGibsonAssembly } from "../cloning/gibson";
@@ -357,7 +358,7 @@ export function executeSelectionIntent(
   }
 
   // 2. Codon Optimization (e.g. "codon optimize for human", "optimize eGFP for E. coli")
-  if (/\b(codon\s*opt|optimize\s*codon|humanize|optimize\s+for)\b/.test(lower)) {
+  if (/\b(codon\s*opt\w*|optimize\s*codon\w*|humanize|optimize\s+for)\b/.test(lower)) {
     const organism = detectOrganism(trimmed);
     const targetFeature = findOverlappingCodingFeature(construct, selection);
     if (!targetFeature) {
@@ -368,7 +369,7 @@ export function executeSelectionIntent(
       };
     }
     const seg = targetFeature.segments[0];
-    const cdsSeq = construct.sequence.slice(seg.start, seg.end);
+    const cdsSeq = sliceCircular(construct.sequence, seg.start, seg.end, construct.topology);
     const codingDna = targetFeature.strand === -1 ? reverseComplement(cdsSeq) : cdsSeq;
     const opt = optimizeCodons(codingDna, {
       organism,
@@ -447,18 +448,27 @@ export function executeSelectionIntent(
   const tagKey = detectTagKey(trimmed);
   if (tagKey && /\b(insert|add|append|prepend|fuse|tag)\b/.test(lower)) {
     const tag = STANDARD_BIO_TAGS[tagKey];
+    const isEndRequest =
+      lower.includes("end") || lower.includes("c-term") || lower.includes("after");
+    const targetFeature = selection ? findOverlappingCodingFeature(construct, selection) : null;
+    const isMinusStrand = targetFeature?.strand === -1;
     const insertAt = selection
-      ? lower.includes("end") || lower.includes("c-term") || lower.includes("after")
-        ? selection.end
-        : selection.start
+      ? isMinusStrand
+        ? isEndRequest
+          ? selection.start
+          : selection.end
+        : isEndRequest
+          ? selection.end
+          : selection.start
       : 0;
-    const updated = insertSequence(construct, insertAt, tag.dna);
+    const insertDna = isMinusStrand ? reverseComplement(tag.dna) : tag.dna;
+    const updated = insertSequence(construct, insertAt, insertDna);
     const newFeature: Feature = {
       id: `feat-ai-${Date.now().toString(36)}`,
       name: tag.name,
       type: tag.type,
-      strand: 1,
-      segments: [{ start: insertAt, end: insertAt + tag.dna.length }],
+      strand: isMinusStrand ? -1 : 1,
+      segments: [{ start: insertAt, end: insertAt + insertDna.length }],
       color: "#8B5CF6",
       notes: tag.note,
     };
@@ -666,13 +676,22 @@ export function composeCloningPlan(input: CloningComposerInput): CloningComposer
     vaultConstructs.find((c) => c.id !== backbone.id) ??
     backbone;
 
-  // Pick insert feature if mentioned or first reporter/CDS in insertSource
+  // Pick insert feature if mentioned (preferring CDS/reporter over short tags like 6xHis mentioned in "with N-term 6xHis")
   const insertFeature =
     (input.insertFeatureName
       ? insertSource.features.find(
           (f) => f.name.toLowerCase() === input.insertFeatureName!.toLowerCase(),
         )
       : undefined) ??
+    insertSource.features.find(
+      (f) =>
+        (f.type === "reporter" || f.type === "CDS") &&
+        f.name.length >= 3 &&
+        lower.includes(f.name.toLowerCase()),
+    ) ??
+    insertSource.features.find(
+      (f) => f.type !== "tag" && f.name.length >= 3 && lower.includes(f.name.toLowerCase()),
+    ) ??
     insertSource.features.find(
       (f) => f.name.length >= 3 && lower.includes(f.name.toLowerCase()),
     ) ??
@@ -702,9 +721,13 @@ export function composeCloningPlan(input: CloningComposerInput): CloningComposer
   let workingBackbone = backbone;
 
   // Step 1: Optional N-term tag insertion at insert CDS start
+  let tagInsertStart: number | undefined;
+  let tagInsertLen = 0;
   if (tagKey && STANDARD_BIO_TAGS[tagKey] && insertFeature && insertFeature.segments.length > 0) {
     const tag = STANDARD_BIO_TAGS[tagKey];
     const insertAt = insertFeature.segments[0].start;
+    tagInsertStart = insertAt;
+    tagInsertLen = tag.dna.length;
     workingInsert = insertSequence(workingInsert, insertAt, tag.dna);
     steps.push({
       id: "step-tag",
@@ -735,12 +758,22 @@ export function composeCloningPlan(input: CloningComposerInput): CloningComposer
   }
 
   // Step 3: Execute deterministic cloning assembly
-  const insertSeg = insertFeature?.segments[0];
+  // Re-fetch insertFeature from workingInsert so coordinates reflect any Step 1 tag insertion
+  const activeInsertFeature = insertFeature
+    ? workingInsert.features.find((f) => f.id === insertFeature.id) ?? insertFeature
+    : undefined;
+  const insertSeg = activeInsertFeature?.segments[0];
+  const insertStartCoord =
+    tagInsertStart !== undefined && tagInsertLen > 0
+      ? tagInsertStart
+      : (insertSeg?.start ?? 0);
+  const insertEndCoord =
+    insertSeg?.end ?? Math.min(workingInsert.sequence.length, 900);
   const insertPart: CloningPart = {
     construct: workingInsert,
-    start: insertSeg?.start ?? 0,
-    end: insertSeg?.end ?? Math.min(workingInsert.sequence.length, 900),
-    label: insertFeature?.name ?? workingInsert.name,
+    start: insertStartCoord,
+    end: insertEndCoord,
+    label: activeInsertFeature?.name ?? workingInsert.name,
   };
 
   // For backbone, use full circular plasmid or open at MCS/origin
@@ -798,21 +831,66 @@ export function composeCloningPlan(input: CloningComposerInput): CloningComposer
         detail: `Inserted ${insertPart.label} into ${workingBackbone.name} (${assembledConstruct.sequence.length.toLocaleString()} bp forward orientation).`,
       });
     } else if (method === "restriction") {
-      // Pick first unique cutter in backbone or fallback to Gibson if none
-      const common = ["EcoRI", "BamHI", "HindIII", "XhoI", "NotI", "NcoI", "PstI", "XbaI", "KpnI"];
+      // Pick unique MCS cutters on backbone that do NOT cut inside the insert payload
+      const common = ["EcoRI", "BamHI", "HindIII", "XhoI", "NotI", "NcoI", "PstI", "XbaI", "KpnI", "SalI", "SpeI", "SacI"];
+      const insertRawSeq = sliceCircular(
+        workingInsert.sequence,
+        insertPart.start ?? 0,
+        insertPart.end ?? workingInsert.sequence.length,
+        workingInsert.topology,
+      ).toUpperCase();
       const sites = findRestrictionSites(workingBackbone, { enzymeNames: common });
       const counts = new Map<string, number>();
-      for (const s of sites) counts.set(s.enzymeName, (counts.get(s.enzymeName) ?? 0) + 1);
+      const firstPos = new Map<string, number>();
+      for (const s of sites) {
+        counts.set(s.enzymeName, (counts.get(s.enzymeName) ?? 0) + 1);
+        if (!firstPos.has(s.enzymeName)) firstPos.set(s.enzymeName, s.topCut);
+      }
       const uniqueEnzymes = [...counts.entries()]
-        .filter(([, count]) => count === 1)
+        .filter(([name, count]) => {
+          if (count !== 1) return false;
+          const enz = getEnzyme(name);
+          if (!enz) return false;
+          const rec = enz.recognitionSeq.toUpperCase();
+          return !insertRawSeq.includes(rec) && !insertRawSeq.includes(reverseComplement(rec, false));
+        })
+        .sort((a, b) => (firstPos.get(a[0]) ?? 0) - (firstPos.get(b[0]) ?? 0))
         .map(([name]) => name);
 
       if (uniqueEnzymes.length >= 1) {
         const chosen = uniqueEnzymes.slice(0, Math.min(2, uniqueEnzymes.length));
+        const leftEnz = getEnzyme(chosen[0])!;
+        const rightEnz = getEnzyme(chosen[chosen.length - 1])!;
+        const clamp = "CGCGCG";
+        const flankedSeq = `${clamp}${leftEnz.recognitionSeq}${insertRawSeq}${rightEnz.recognitionSeq}${clamp}`;
+        const flankedOffset = clamp.length + leftEnz.recognitionSeq.length;
+        const pcrInsertConstruct: Construct = {
+          ...workingInsert,
+          id: `${workingInsert.id}-re-amplicon`,
+          name: `${insertPart.label ?? workingInsert.name}_RE`,
+          topology: "linear",
+          sequence: flankedSeq,
+          features: workingInsert.features
+            .filter((f) => {
+              const s = f.segments[0];
+              return s && s.start >= (insertPart.start ?? 0) && s.end <= (insertPart.end ?? workingInsert.sequence.length);
+            })
+            .map((f) => ({
+              ...f,
+              segments: f.segments.map((s) => ({
+                start: s.start - (insertPart.start ?? 0) + flankedOffset,
+                end: s.end - (insertPart.start ?? 0) + flankedOffset,
+              })),
+            })),
+          primers: [],
+          alignments: [],
+        };
+
         const res = cloneRestrictionLigation({
           vector: workingBackbone,
-          inserts: [insertPart],
+          inserts: [{ construct: pcrInsertConstruct, label: insertPart.label }],
           vectorEnzymes: chosen,
+          insertEnzymes: chosen,
           dephosphorylateVector: chosen.length === 1,
           productName,
         });

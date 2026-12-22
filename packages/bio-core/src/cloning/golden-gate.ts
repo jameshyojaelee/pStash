@@ -766,6 +766,12 @@ export function scoreGoldenGateOverhangs(
   );
 
   const norm = matrix.overhangs;
+  const workingNorm = [...norm];
+  const reserved = new Set<string>();
+  for (const oh of norm) {
+    reserved.add(oh);
+    reserved.add(reverseComplementOverhang(oh));
+  }
   const seenCount = new Map<string, number>();
   for (const oh of norm) {
     seenCount.set(oh, (seenCount.get(oh) ?? 0) + 1);
@@ -781,22 +787,27 @@ export function scoreGoldenGateOverhangs(
 
     if (isPal || isDup || isRcClash || fid < 0.97) {
       let bestCand: string | undefined;
-      let bestOverall = matrix.overallFidelity;
+      let bestOverall = -1;
+      const baseFidelity = computePotapovMatrix(info.potapovEnzyme, workingNorm).overallFidelity;
 
       for (const cand of candidatePool) {
-        if (norm.includes(cand) || norm.includes(reverseComplementOverhang(cand))) {
+        const candRc = reverseComplementOverhang(cand);
+        if (reserved.has(cand) || reserved.has(candRc)) {
           continue;
         }
-        const trial = [...norm];
+        const trial = [...workingNorm];
         trial[i] = cand;
         const trialRes = computePotapovMatrix(info.potapovEnzyme, trial);
-        if (trialRes.overallFidelity > bestOverall + 1e-4) {
+        if (trialRes.overallFidelity > bestOverall) {
           bestOverall = trialRes.overallFidelity;
           bestCand = cand;
         }
       }
 
-      if (bestCand) {
+      if (bestCand && (bestOverall > baseFidelity + 1e-4 || isPal || isDup || isRcClash)) {
+        workingNorm[i] = bestCand;
+        reserved.add(bestCand);
+        reserved.add(reverseComplementOverhang(bestCand));
         const reason = isPal
           ? `Palindromic overhang "${oh}" self-ligates in inverted orientation.`
           : isDup

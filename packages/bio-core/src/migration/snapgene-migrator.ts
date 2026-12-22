@@ -22,6 +22,8 @@ import {
 } from "../parsers/utils";
 import {
   canonicalizeEnzymeList,
+  expandMigrationZipEntries,
+  isExpectedConstructFile,
   parseIni,
   parseXmlPlist,
   sanitizeZipEntryPath,
@@ -336,7 +338,9 @@ export function migrateSnapGeneFiles(
   const diagnostics: MigrationDiagnostic[] = [];
   let preferences: UserPreferencesMigration | undefined;
 
-  for (const entry of entries) {
+  const flatEntries = expandMigrationZipEntries(entries, diagnostics);
+
+  for (const entry of flatEntries) {
     const ext = fileExtension(entry.relativePath);
     const lowerPath = entry.relativePath.toLowerCase();
 
@@ -488,6 +492,13 @@ export function migrateSnapGeneFiles(
             }
           }
         }
+      } else if (isExpectedConstructFile(entry.relativePath)) {
+        diagnostics.push({
+          level: "error",
+          code: "PARSE_ERROR",
+          file: entry.relativePath,
+          message: `Unrecognized or corrupt construct file "${entry.relativePath}" (detected format: ${detected.format}).`,
+        });
       }
     } catch (err) {
       diagnostics.push({

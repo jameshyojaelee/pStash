@@ -165,7 +165,9 @@ function verifyAssembledConsensus(
   const revHits = revClusters[0]?.hits ?? 0;
 
   const isFullCircularLength =
-    circular && Math.abs(rawQuery.length - refLen) <= Math.max(50, refLen * 0.15);
+    circular &&
+    rawQuery.length >= Math.max(20, Math.floor(refLen * 0.4)) &&
+    rawQuery.length <= Math.max(refLen + 50, refLen * 2.0);
 
   let strand: 1 | -1 = 1;
   let orientedQuery = rawQuery;
@@ -176,6 +178,7 @@ function verifyAssembledConsensus(
   let refEnd = refLen;
   let wrapsOrigin = false;
   let rawVariants: VariantCall[] = [];
+  let matchesShorterSeqWell = false;
 
   if (isFullCircularLength && Math.max(fwdHits, revHits) > 0) {
     const runCircularAnchor = (useRev: boolean) => {
@@ -185,12 +188,22 @@ function verifyAssembledConsensus(
       const anchorQuery = mod(bestCluster.bestAnchorQuery, q.length);
       const rotRef = refSeq.slice(anchorRef) + refSeq.slice(0, anchorRef);
       const rotQuery = q.slice(anchorQuery) + q.slice(0, anchorQuery);
+      const lenDiff = Math.abs(rotQuery.length - rotRef.length);
+      const circBand =
+        options.bandWidth ??
+        (lenDiff > 64
+          ? Math.min(
+              Math.max(rotRef.length, rotQuery.length),
+              Math.max(192, Math.ceil(lenDiff / 2) + 128),
+            )
+          : undefined);
       const aln = alignPairwise(rotRef, rotQuery, {
         ...options,
         mode: "global",
         autoOrient: false,
         circularReference: false,
         readName: read.id,
+        ...(circBand !== undefined ? { bandWidth: circBand } : {}),
       });
       return { useRev, q, anchorRef, anchorQuery, aln };
     };
@@ -267,9 +280,15 @@ function verifyAssembledConsensus(
       };
     });
 
-    // Guard against unrelated junk that matched a single random 11-mer:
-    // do not blindly claim 100% coverage when alignment identity is low.
-    if (aln.identityPercent >= 70) {
+    // Guard against unrelated junk that matched a single random 11-mer, while still accepting
+    // genuine large structural deletions/insertions (>25%) where the non-indel flank matches cleanly.
+    const minSeqLen = Math.min(refLen, orientedQuery.length);
+    matchesShorterSeqWell =
+      minSeqLen > 0 &&
+      aln.matches / minSeqLen >= 0.85 &&
+      aln.mismatches <= aln.matches * 0.1;
+
+    if (aln.identityPercent >= 70 || matchesShorterSeqWell) {
       coverageByBase.fill(1);
     } else if (aln.identityPercent >= 65 && aln.alignedRef.length > 0) {
       let rPos = 0;
@@ -357,7 +376,7 @@ function verifyAssembledConsensus(
   let verificationStatus: VerificationStatus;
   let passed: boolean;
 
-  if (coveragePercent < minCoveragePercent || identityPercent < 65) {
+  if (coveragePercent < minCoveragePercent || (identityPercent < 65 && !matchesShorterSeqWell)) {
     status = "insufficient_coverage";
     verificationStatus = "unverified";
     passed = false;
@@ -476,16 +495,83 @@ function verifyNanoporeReadPile(
       continue;
     }
 
-    const aln = alignPairwise(refSeq, cleanSeq, {
+    // Fast k-mer seed pre-filter to reject unrelated/host gDNA reads in <0.1 ms before DP
+    if (refLen >= 25 && cleanSeq.length >= 60) {
+      const rcClean = reverseComplement(cleanSeq, false);
+      const fwdSeedHits = findSeedClusters(refIndex, cleanSeq, 2)[0]?.hits ?? 0;
+      const revSeedHits = findSeedClusters(refIndex, rcClean, 2)[0]?.hits ?? 0;
+      const minRequiredSeeds = cleanSeq.length >= 120 ? 3 : 2;
+      if (Math.max(fwdSeedHits, revSeedHits) < minRequiredSeeds) {
+        alignments.push({
+          id: `aln-ont-${rIdx + 1}`,
+          readName: read.id,
+          readFormat: read.qualities && read.qualities.length > 0 ? "fastq" : "fasta",
+          strand: 1,
+          refStart: 0,
+          refEnd: 0,
+          wrapsOrigin: false,
+          alignedLength: 0,
+          identityPercent: 0,
+          meanQuality: meanQual,
+          variants: [],
+          passed: false,
+          createdAt: verifiedAt,
+        });
+        continue;
+      }
+    }
+
+    const minLocalSpan = Math.min(200, Math.floor(Math.min(refLen, cleanSeq.length) * 0.25));
+    const preferLocalFirst =
+      options.mode === undefined && cleanSeq.length > refLen * 1.15;
+
+    let aln = alignPairwise(refSeq, cleanSeq, {
       ...options,
-      mode: options.mode ?? "semi_global",
+      mode: options.mode ?? (preferLocalFirst ? "local" : "semi_global"),
       autoOrient: options.autoOrient ?? true,
       circularReference: circular,
       readName: read.id,
       referenceIndex: refIndex,
     });
 
-    if (aln.alignedRef.length === 0 || aln.identityPercent < minReadIdentity) {
+    // If semi_global had poor identity (e.g. adapter/barcode overhang or cloned insert longer than backbone),
+    // try local soft-clipped alignment and adopt it if it covers a substantial span with markedly higher identity.
+    if (
+      options.mode === undefined &&
+      !preferLocalFirst &&
+      (aln.alignedRef.length === 0 ||
+        aln.identityPercent < Math.max(minReadIdentity, 85) ||
+        aln.insertions + aln.deletions > cleanSeq.length * 0.12)
+    ) {
+      const localAln = alignPairwise(refSeq, cleanSeq, {
+        ...options,
+        mode: "local",
+        autoOrient: options.autoOrient ?? true,
+        circularReference: circular,
+        readName: read.id,
+        referenceIndex: refIndex,
+      });
+      const localSpan = localAln.matches + localAln.mismatches;
+      if (
+        localSpan >= minLocalSpan &&
+        localAln.identityPercent >= minReadIdentity &&
+        (aln.identityPercent < minReadIdentity ||
+          localAln.identityPercent >= aln.identityPercent + 5)
+      ) {
+        aln = localAln;
+      }
+    }
+
+    const effectiveSpan = aln.matches + aln.mismatches;
+    const isLocalMode =
+      (options.mode ?? (preferLocalFirst ? "local" : "semi_global")) === "local" ||
+      aln.readStart > 0 ||
+      aln.readEnd < cleanSeq.length;
+    if (
+      aln.alignedRef.length === 0 ||
+      aln.identityPercent < minReadIdentity ||
+      (isLocalMode && effectiveSpan < minLocalSpan)
+    ) {
       alignments.push({
         id: `aln-ont-${rIdx + 1}`,
         readName: read.id,
@@ -714,6 +800,9 @@ function verifyNanoporeReadPile(
 
   // Pass 1: Call all deletions across 0..refLen-1 and populate `deletedMask` (including origin-wrapping spans
   // and noisy-length homopolymer deletions whose aggregate deletion rate meets `minAlleleFraction`).
+  // Separate variant-mask (to avoid duplicate variant calls on deleted bases) from
+  // consensus-deletion mask (strict majority > 50% so consensusSequence stays idempotent).
+  const consensusDeletedMask = new Uint8Array(refLen);
   for (let pos = 0; pos < refLen; pos++) {
     if (deletedMask[pos] === 1) continue;
     const depth = coverageByBase[pos];
@@ -743,9 +832,13 @@ function verifyNanoporeReadPile(
         type: "deletion",
         impact: "non_coding",
       });
+      const isMajorityDel = totalDelCount > depth / 2;
       for (let d = 0; d < bestDel.length; d++) {
         const dp = circular ? mod(pos + d, refLen) : pos + d;
-        if (dp < refLen) deletedMask[dp] = 1;
+        if (dp < refLen) {
+          deletedMask[dp] = 1;
+          if (isMajorityDel) consensusDeletedMask[dp] = 1;
+        }
       }
     }
   }
@@ -769,12 +862,17 @@ function verifyNanoporeReadPile(
           type: "insertion",
           impact: "non_coding",
         });
-        consensusParts.push(bestIns);
+        if (bestCount > depth / 2) {
+          consensusParts.push(bestIns);
+        }
       }
     }
 
-    // 2. Skip bases masked by any deletion (including origin-wrapping deletions from Pass 1)
+    // 2. Skip bases masked by a majority deletion; for minority deletions keep ref in consensus
     if (deletedMask[pos] === 1) {
+      if (consensusDeletedMask[pos] === 0) {
+        consensusParts.push(refSeq[pos]);
+      }
       continue;
     }
 
@@ -812,18 +910,23 @@ function verifyNanoporeReadPile(
         impact: "non_coding",
         quality: meanAltQual,
       });
-      consensusParts.push(altBase);
+      // Emit alt base into consensus only when it strictly beats ref (idempotent plurality/majority)
+      consensusParts.push(bestAltCount > refCount ? altBase : refCh);
     } else if (
       depth > 0 &&
       ((depth >= effectiveMinDepth && refCount / depth < 0.5) ||
         (depth < effectiveMinDepth && allowLowDepthPocket && refCount === 0))
     ) {
       // Reference allele has <50% support (or 0% in an allowed low-depth pocket):
-      // never silently verify as reference!
+      // never silently verify as reference, and never promote a sub-minAlleleFraction alt as a substitution.
       const delSpan = delSpanCounts[pos];
       const ambig = ambigCounts[pos];
       const minSpanThreshold = depth >= effectiveMinDepth ? minAltReads : 1;
-      if (delSpan >= minSpanThreshold && delSpan >= bestAltCount && delSpan >= ambig) {
+      const delMeetsSupport =
+        delSpan >= minSpanThreshold &&
+        (meetsVariantSupport(depth, delSpan) ||
+          (depth < effectiveMinDepth && allowLowDepthPocket && delSpan > 0));
+      if (delMeetsSupport && delSpan >= bestAltCount && delSpan >= ambig) {
         rawVariants.push({
           id: `pileup-v-${++varCounter}`,
           refPos: pos,
@@ -834,7 +937,17 @@ function verifyNanoporeReadPile(
           type: "deletion",
           impact: "non_coding",
         });
-      } else if (bestAltIdx >= 0 && bestAltCount >= ambig && bestAltCount > 0) {
+        if (delSpan <= depth / 2) {
+          consensusParts.push(refCh);
+        }
+      } else if (
+        depth < effectiveMinDepth &&
+        allowLowDepthPocket &&
+        refCount === 0 &&
+        bestAltIdx >= 0 &&
+        bestAltCount >= ambig &&
+        bestAltCount > 0
+      ) {
         const altBase = BASES[bestAltIdx];
         const qualSum = baseQualSums[offset + bestAltIdx];
         const meanAltQual =
@@ -852,6 +965,8 @@ function verifyNanoporeReadPile(
         });
         consensusParts.push(altBase);
       } else {
+        // Multi-allelic split or mostly-N site where no single alt allele met minAlleleFraction:
+        // emit ambiguous 'N' variant without calling a sub-threshold alt, and keep plurality ref in consensus.
         rawVariants.push({
           id: `pileup-v-${++varCounter}`,
           refPos: pos,
@@ -862,7 +977,9 @@ function verifyNanoporeReadPile(
           type: "ambiguous",
           impact: "non_coding",
         });
-        consensusParts.push("N");
+        consensusParts.push(
+          refCount >= bestAltCount && refCount >= ambig && refCount > 0 ? refCh : "N",
+        );
       }
     } else {
       // No variant met calling thresholds: keep reference base so `status: "verified"` never
@@ -888,7 +1005,9 @@ function verifyNanoporeReadPile(
           type: "insertion",
           impact: "non_coding",
         });
-        consensusParts.push(bestIns);
+        if (bestCount > endDepth / 2) {
+          consensusParts.push(bestIns);
+        }
       }
     }
   }

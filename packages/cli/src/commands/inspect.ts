@@ -15,7 +15,7 @@ export function registerInspectCommand(program: Command): void {
     .option("--json", "Output strict JSON")
     .action((file: string, opts: { minOrf: string; json?: boolean }) => {
       try {
-        const { construct, filePath } = loadConstructFromArg(file);
+        const { construct, filePath } = loadConstructFromArg(file, { strict: true });
         const isNucleic = construct.moleculeType !== "protein";
         const gc = isNucleic ? Number(gcContent(construct.sequence).toFixed(2)) : null;
         const minAaLength = parseStrictInt(opts.minOrf, "--min-orf", { min: 1 });

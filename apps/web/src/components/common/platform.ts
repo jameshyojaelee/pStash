@@ -1,17 +1,172 @@
 /**
- * Centralized platform detection & shortcut label formatting.
+ * Centralized platform detection, OSI iOS/iPadOS mobile bridge & shortcut label formatting.
  */
 
 import { requireOnline } from "../../lib/offline";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
-export type PlatformKey = "darwin" | "win32" | "linux";
+export type PlatformKey = "darwin" | "win32" | "linux" | "ios" | "ipados";
+
+export interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface OsiHostContext {
+  readonly schemaVersion: 1;
+  readonly hostVersion: string;
+  readonly platform: "ios" | "ipados";
+  readonly studioSlug: string;
+  readonly vaultRoot: string;
+  readonly safeAreaInsets: SafeAreaInsets;
+  readonly applePencilConnected: boolean;
+  readonly pendingOpenFile?: string | null;
+  readonly pendingHandoffId?: string | null;
+  readonly returnToHub: () => void;
+  readonly openStudio: (
+    slug: string,
+    options?: { handoffId?: string; filePath?: string },
+  ) => Promise<void>;
+}
+
+export interface OsiSystemInfo {
+  deviceClass: "iphone" | "ipad" | "desktop";
+  osVersion: string;
+  memoryTierMb: number;
+  safeAreaInsets: SafeAreaInsets;
+  vaultRoot: string;
+  strictOffline: boolean;
+  applePencilSupported: boolean;
+}
+
+export interface OsiPickedFile {
+  path: string;
+  name: string;
+  extension: string;
+  sizeBytes: number;
+}
+
+export interface OsiHandoffPayload {
+  handoffId: string;
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  label: string;
+  fileName: string;
+  filePath: string;
+  createdAtIso: string;
+  metadata?: Record<string, unknown>;
+}
+
+export type OsiHapticStyle =
+  | "light"
+  | "medium"
+  | "heavy"
+  | "selection"
+  | "success"
+  | "warning";
+
+export interface OsiSaveOrShareOptions {
+  filename?: string;
+  suggestedName?: string;
+  bytesBase64: string;
+  mimeType?: string;
+  anchorRect?: { x: number; y: number; width: number; height: number } | null;
+}
+
+export interface OsiCreateHandoffInput {
+  fromStudio: string;
+  toStudio: string;
+  mimeType: string;
+  label: string;
+  fileName?: string;
+  filename?: string;
+  bytesBase64: string;
+  metadata?: Record<string, unknown>;
+}
+
+type RawTauriInvoke = <T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+) => Promise<T>;
+
+type RawTauriListen = <T = unknown>(
+  event: string,
+  handler: (ev: { payload: T }) => void,
+) => Promise<() => void>;
+
+interface OsiWindow extends Window {
+  __OSI_HOST__?: OsiHostContext;
+  __TAURI__?: {
+    core?: { invoke?: RawTauriInvoke };
+    event?: { listen?: RawTauriListen };
+  };
+}
+
+function getOsiWindow(): OsiWindow | null {
+  if (typeof window === "undefined") return null;
+  return window as OsiWindow;
+}
+
+export function getOsiHost(): OsiHostContext | null {
+  return getOsiWindow()?.__OSI_HOST__ ?? null;
+}
+
+export function isOsiMobileHost(): boolean {
+  return getOsiHost() !== null;
+}
+
+export function isIosPlatform(): boolean {
+  if (isOsiMobileHost()) return true;
+  if (typeof navigator === "undefined") return false;
+  const ua = (navigator.userAgent || "").toLowerCase();
+  const plat = (navigator.platform || "").toLowerCase();
+  if (
+    ua.includes("iphone") ||
+    ua.includes("ipad") ||
+    ua.includes("ipod") ||
+    plat.includes("iphone") ||
+    plat.includes("ipad") ||
+    plat.includes("ipod")
+  ) {
+    return true;
+  }
+  return plat === "macintel" && (navigator.maxTouchPoints ?? 0) > 1;
+}
 
 export function detectPlatform(): PlatformKey {
+  const host = getOsiHost();
+  if (host) return host.platform;
   if (typeof navigator === "undefined") return "darwin";
-  const uaData = (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData;
-  const raw = (uaData?.platform || navigator.platform || navigator.userAgent || "").toLowerCase();
+  const ua = (navigator.userAgent || "").toLowerCase();
+  const plat = (navigator.platform || "").toLowerCase();
+  if (
+    ua.includes("ipad") ||
+    plat.includes("ipad") ||
+    (plat === "macintel" && (navigator.maxTouchPoints ?? 0) > 1)
+  ) {
+    return "ipados";
+  }
+  if (
+    ua.includes("iphone") ||
+    ua.includes("ipod") ||
+    plat.includes("iphone") ||
+    plat.includes("ipod")
+  ) {
+    return "ios";
+  }
+  const uaData = (
+    navigator as Navigator & { userAgentData?: { platform?: string } }
+  ).userAgentData;
+  const raw = (
+    uaData?.platform ||
+    navigator.platform ||
+    navigator.userAgent ||
+    ""
+  ).toLowerCase();
   if (raw.includes("mac") || raw.includes("darwin")) return "darwin";
   if (raw.includes("win")) return "win32";
   return "linux";
@@ -48,8 +203,15 @@ const networkCommands = new Set([
 export function getTauriInvoke(): TauriInvokeFn | null {
   if (!isTauriEnvironment()) return null;
   return async <T = unknown>(cmd: string, args?: Record<string, unknown>) => {
-    if (networkCommands.has(cmd)) requireOnline();
-    return tauriInvoke<T>(cmd, args);
+    const unprefixed = cmd.includes("|") ? cmd.slice(cmd.indexOf("|") + 1) : cmd;
+    if (networkCommands.has(cmd) || networkCommands.has(unprefixed)) {
+      requireOnline();
+    }
+    const qualified =
+      isOsiMobileHost() && !cmd.startsWith("plugin:")
+        ? `plugin:pstash|${cmd}`
+        : cmd;
+    return tauriInvoke<T>(qualified, args);
   };
 }
 
@@ -57,6 +219,178 @@ export function getTauriListen(): TauriListenFn | null {
   if (!isTauriEnvironment()) return null;
   return <T = unknown>(event: string, cb: (evt: { payload: T }) => void) =>
     tauriListen<T>(event, cb);
+}
+
+/**
+ * Invoke a shared native OpenScienceInfra iOS platform command (`plugin:osi-platform|<cmd>`).
+ */
+export async function invokeOsiPlatform<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const qualified = cmd.startsWith("plugin:")
+    ? cmd
+    : `plugin:osi-platform|${cmd}`;
+  if (isTauriEnvironment()) {
+    return tauriInvoke<T>(qualified, args);
+  }
+  const fallbackInvoke = getOsiWindow()?.__TAURI__?.core?.invoke;
+  if (fallbackInvoke) {
+    return fallbackInvoke<T>(qualified, args);
+  }
+  throw new Error(`OSI platform IPC unavailable for ${cmd}`);
+}
+
+function saveOrShareFile(
+  options: OsiSaveOrShareOptions,
+): Promise<{ path: string; shared: boolean }>;
+function saveOrShareFile(
+  suggestedName: string,
+  bytesBase64: string,
+  mimeType?: string,
+  anchorRect?: { x: number; y: number; width: number; height: number } | null,
+): Promise<{ path: string; shared: boolean }>;
+function saveOrShareFile(
+  nameOrOptions: string | OsiSaveOrShareOptions,
+  bytesBase64Arg?: string,
+  mimeTypeArg = "application/octet-stream",
+  anchorRectArg?: { x: number; y: number; width: number; height: number } | null,
+): Promise<{ path: string; shared: boolean }> {
+  if (typeof nameOrOptions === "string") {
+    return invokeOsiPlatform<{ path: string; shared: boolean }>(
+      "save_or_share_file",
+      {
+        suggestedName: nameOrOptions,
+        bytesBase64: bytesBase64Arg ?? "",
+        mimeType: mimeTypeArg,
+        anchorRect: anchorRectArg ?? null,
+      },
+    );
+  }
+  const suggestedName =
+    nameOrOptions.suggestedName ?? nameOrOptions.filename ?? "export.bin";
+  return invokeOsiPlatform<{ path: string; shared: boolean }>(
+    "save_or_share_file",
+    {
+      suggestedName,
+      bytesBase64: nameOrOptions.bytesBase64,
+      mimeType: nameOrOptions.mimeType ?? "application/octet-stream",
+      anchorRect: nameOrOptions.anchorRect ?? null,
+    },
+  );
+}
+
+export const osiPlatform = {
+  getSystemInfo: () => invokeOsiPlatform<OsiSystemInfo>("get_system_info"),
+  setStrictOffline: (enabled: boolean) =>
+    invokeOsiPlatform<boolean>("set_strict_offline", { enabled }),
+  pickFiles: (extensions: string[], multiple = true) =>
+    invokeOsiPlatform<OsiPickedFile[]>("pick_files", { extensions, multiple }),
+  saveOrShareFile,
+  vaultReadBytes: (path: string) =>
+    invokeOsiPlatform<{ bytesBase64: string; sizeBytes: number }>(
+      "vault_read_bytes",
+      { path },
+    ),
+  vaultWriteBytes: (
+    studioSlug: string,
+    relativeName: string,
+    bytesBase64: string,
+  ) =>
+    invokeOsiPlatform<OsiPickedFile>("vault_write_bytes", {
+      studioSlug,
+      relativeName,
+      bytesBase64,
+    }),
+  createHandoff: (input: OsiCreateHandoffInput) => {
+    const fileName = input.fileName ?? input.filename ?? "handoff.bin";
+    return invokeOsiPlatform<OsiHandoffPayload>("create_handoff", {
+      input: {
+        fromStudio: input.fromStudio,
+        toStudio: input.toStudio,
+        mimeType: input.mimeType,
+        label: input.label,
+        fileName,
+        bytesBase64: input.bytesBase64,
+        ...(input.metadata ? { metadata: input.metadata } : {}),
+      },
+    });
+  },
+  consumeHandoff: (handoffId: string) =>
+    invokeOsiPlatform<{ payload: OsiHandoffPayload; bytesBase64: string }>(
+      "consume_handoff",
+      { handoffId },
+    ),
+  triggerHaptic: (style: OsiHapticStyle = "light") =>
+    invokeOsiPlatform<void>("trigger_haptic", { style }).catch(() => {}),
+};
+
+/**
+ * Subscribe to OSI host lifecycle events (`osi:memory-warning`, `osi:open-file`,
+ * `osi:handoff-received`, `osi:pencil-double-tap`) across both Tauri events and
+ * `window` CustomEvent fallback.
+ */
+export async function listenOsiEvent<T = unknown>(
+  eventName: string,
+  cb: (payload: T) => void,
+): Promise<() => void> {
+  if (typeof window === "undefined") return () => {};
+  const cleanups: Array<() => void> = [];
+
+  const domHandler = (ev: Event) => {
+    cb((ev as CustomEvent<T>).detail);
+  };
+  window.addEventListener(eventName, domHandler);
+  cleanups.push(() => window.removeEventListener(eventName, domHandler));
+
+  try {
+    if (isTauriEnvironment()) {
+      const unlisten = await tauriListen<T>(eventName, (ev) => cb(ev.payload));
+      cleanups.push(unlisten);
+    } else if (getOsiWindow()?.__TAURI__?.event?.listen) {
+      const unlisten = await getOsiWindow()!.__TAURI__!.event!.listen!<T>(
+        eventName,
+        (ev) => cb(ev.payload),
+      );
+      cleanups.push(unlisten);
+    }
+  } catch {
+    // DOM CustomEvent listener remains active as fallback
+  }
+
+  return () => {
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  };
+}
+
+/**
+ * Mark document root with `.osi-mobile-host`, `data-osi-studio`, and sync
+ * `--osi-safe-*` CSS variables from `host.safeAreaInsets` if non-zero.
+ */
+export function initOsiMobileDocument(slug = "pstash"): void {
+  const host = getOsiHost();
+  if (!host || typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.classList.add("osi-mobile-host");
+  document.body?.classList.add("osi-mobile-host");
+  root.dataset.osiStudio = slug;
+
+  const insets = host.safeAreaInsets;
+  if (
+    insets &&
+    (insets.top > 0 || insets.right > 0 || insets.bottom > 0 || insets.left > 0)
+  ) {
+    root.style.setProperty("--osi-safe-top", `${insets.top}px`);
+    root.style.setProperty("--osi-safe-right", `${insets.right}px`);
+    root.style.setProperty("--osi-safe-bottom", `${insets.bottom}px`);
+    root.style.setProperty("--osi-safe-left", `${insets.left}px`);
+  }
 }
 
 /**

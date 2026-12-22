@@ -55,12 +55,25 @@ const ALLOWED_TABS = new Set<string>([
 const MAX_PARAM_LEN = 256;
 const MAX_EMBED_HASH_CHARS = 32_000;
 
-function sanitizeShortParam(raw: string | null): string | undefined {
+function sanitizeShortParam(raw: string | null, disallowPathChars = false): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_PARAM_LEN) return undefined;
-  if (/[\0\r\n<>]/.test(trimmed)) return undefined;
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f<>]/.test(trimmed)) return undefined;
+  if (disallowPathChars && (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\"))) {
+    return undefined;
+  }
   return trimmed;
+}
+
+function cleanBuiltParam(raw: string, disallowPathChars = false): string {
+  // eslint-disable-next-line no-control-regex
+  let cleaned = raw.trim().replace(/[\x00-\x1f\x7f<>]/g, "");
+  if (disallowPathChars) {
+    cleaned = cleaned.replace(/\.\./g, "").replace(/[/\\]+/g, "_");
+  }
+  return cleaned.slice(0, MAX_PARAM_LEN);
 }
 
 function parseRangeParam(
@@ -84,13 +97,15 @@ function parseRangeParam(
 export function buildPStashDeepLink(target: PStashDeepLinkTarget): string {
   const params = new URLSearchParams();
   if (target.construct?.trim()) {
-    params.set("construct", target.construct.trim().slice(0, MAX_PARAM_LEN));
+    const clean = cleanBuiltParam(target.construct, true);
+    if (clean) params.set("construct", clean);
   }
   if (target.view && ALLOWED_VIEWS.has(target.view)) {
     params.set("view", target.view);
   }
   if (target.feature?.trim()) {
-    params.set("feature", target.feature.trim().slice(0, MAX_PARAM_LEN));
+    const clean = cleanBuiltParam(target.feature, false);
+    if (clean) params.set("feature", clean);
   }
   if (target.range && target.range.start >= 0 && target.range.end >= 0) {
     params.set("range", `${Math.trunc(target.range.start)}..${Math.trunc(target.range.end)}`);
@@ -99,10 +114,12 @@ export function buildPStashDeepLink(target: PStashDeepLinkTarget): string {
     params.set("tab", target.tab);
   }
   if (target.entity?.trim()) {
-    params.set("entity", target.entity.trim().slice(0, MAX_PARAM_LEN));
+    const clean = cleanBuiltParam(target.entity, true);
+    if (clean) params.set("entity", clean);
   }
   if (target.note?.trim()) {
-    params.set("note", target.note.trim().slice(0, MAX_PARAM_LEN));
+    const clean = cleanBuiltParam(target.note, true);
+    if (clean) params.set("note", clean);
   }
   const query = params.toString();
   return query ? `pstash://open?${query}` : "pstash://open";
@@ -138,15 +155,36 @@ export function parsePStashDeepLink(rawUrl: string): PStashDeepLinkTarget | null
     return null;
   }
 
-  const construct = sanitizeShortParam(parsed.searchParams.get("construct"));
-  const feature = sanitizeShortParam(parsed.searchParams.get("feature"));
-  const entity = sanitizeShortParam(parsed.searchParams.get("entity"));
-  const note = sanitizeShortParam(parsed.searchParams.get("note"));
-  const rawView = parsed.searchParams.get("view")?.trim().toLowerCase();
+  const rawConstruct = parsed.searchParams.get("construct");
+  const rawFeature = parsed.searchParams.get("feature");
+  const rawEntity = parsed.searchParams.get("entity");
+  const rawNote = parsed.searchParams.get("note");
+  const rawViewParam = parsed.searchParams.get("view");
+  const rawTabParam = parsed.searchParams.get("tab");
+  const rawRangeParam = parsed.searchParams.get("range");
+
+  const construct = sanitizeShortParam(rawConstruct, true);
+  if (rawConstruct !== null && !construct) return null;
+
+  const feature = sanitizeShortParam(rawFeature, false);
+  if (rawFeature !== null && !feature) return null;
+
+  const entity = sanitizeShortParam(rawEntity, true);
+  if (rawEntity !== null && !entity) return null;
+
+  const note = sanitizeShortParam(rawNote, true);
+  if (rawNote !== null && !note) return null;
+
+  const rawView = rawViewParam?.trim().toLowerCase();
   const view = rawView && ALLOWED_VIEWS.has(rawView) ? (rawView as PStashDeepLinkView) : undefined;
-  const rawTab = parsed.searchParams.get("tab")?.trim().toLowerCase();
+  if (rawViewParam !== null && !view) return null;
+
+  const rawTab = rawTabParam?.trim().toLowerCase();
   const tab = rawTab && ALLOWED_TABS.has(rawTab) ? rawTab : undefined;
-  const range = parseRangeParam(parsed.searchParams.get("range"));
+  if (rawTabParam !== null && !tab) return null;
+
+  const range = parseRangeParam(rawRangeParam);
+  if (rawRangeParam !== null && !range) return null;
 
   if (!construct && !entity && !note && !view && !feature && !range && !tab) {
     return { view: "split" };
@@ -258,6 +296,20 @@ export function decodeEmbedConstructPayload(rawToken: string): Construct | null 
       typeof parsed.sequence !== "string" ||
       (parsed.topology !== "circular" && parsed.topology !== "linear")
     ) {
+      return null;
+    }
+    const molType = parsed.moleculeType ?? "dsDNA";
+    const validSeqRe =
+      molType === "protein"
+        ? /^[ACDEFGHIKLMNOPQRSTUVWYBXZJ*]*$/i
+        : /^[ACGTURYSWKMBDHVN]*$/i;
+    if (!validSeqRe.test(parsed.sequence)) {
+      return null;
+    }
+    if (parsed.features !== undefined && !Array.isArray(parsed.features)) {
+      return null;
+    }
+    if (parsed.primers !== undefined && !Array.isArray(parsed.primers)) {
       return null;
     }
     const seqLen = parsed.sequence.length;

@@ -3,7 +3,7 @@
  */
 
 import type { Construct, Feature, Topology } from "../types/construct";
-import { IUPAC_DNA_CODES, reverseComplement } from "./iupac";
+import { IUPAC_DNA_CODES, reverseComplement, usesUracilAlphabet } from "./iupac";
 import { sliceCircular } from "./operations";
 
 export interface GeneticCodeTable {
@@ -114,7 +114,14 @@ export const GENETIC_CODES: Readonly<Record<number, GeneticCodeTable>> = {
 };
 
 export function getGeneticCode(tableId = 1): GeneticCodeTable {
-  return GENETIC_CODES[tableId] ?? GENETIC_CODES[1];
+  const code = GENETIC_CODES[tableId];
+  if (!code) {
+    const supported = Object.keys(GENETIC_CODES).join(", ");
+    throw new RangeError(
+      `Unsupported NCBI genetic code table: ${String(tableId)}. Supported tables: ${supported}.`,
+    );
+  }
+  return code;
 }
 
 /**
@@ -286,25 +293,58 @@ export function translateSixFrames(
 }
 
 /**
- * Extract the spliced, strand-oriented DNA sequence of a construct feature.
- * Handles multi-segment spliced exons and circular origin-wrapping segments.
+ * Resolve GenBank `/codon_start` qualifier (1, 2, or 3) into a 0-indexed reading frame offset (0, 1, or 2).
+ */
+export function getFeatureCodonStartFrame(
+  feature: Pick<Feature, "qualifiers">,
+): 0 | 1 | 2 {
+  const raw = feature.qualifiers?.codon_start?.[0];
+  if (!raw) return 0;
+  const parsed = parseInt(String(raw).trim(), 10);
+  if (parsed === 2) return 1;
+  if (parsed === 3) return 2;
+  return 0;
+}
+
+/**
+ * Extract the spliced, strand-oriented DNA/RNA sequence of a construct feature.
+ * Handles multi-segment spliced exons, mixed-strand trans-spliced features
+ * (`qualifiers._gb_segment_strands`), and circular origin-wrapping segments.
  */
 export function extractFeatureSequence(
   construct: Pick<Construct, "sequence" | "topology"> & {
     moleculeType?: Construct["moleculeType"];
   },
-  feature: Pick<Feature, "segments" | "strand">,
+  feature: Pick<Feature, "segments" | "strand"> & {
+    qualifiers?: Feature["qualifiers"];
+  },
 ): string {
   const topology: Topology = construct.topology;
+  const isRna = usesUracilAlphabet(construct);
+  const segStrands = feature.qualifiers?._gb_segment_strands;
+  if (
+    Array.isArray(segStrands) &&
+    segStrands.length === feature.segments.length &&
+    feature.segments.length > 0
+  ) {
+    return feature.segments
+      .map((seg, idx) => {
+        const sliced = sliceCircular(construct.sequence, seg.start, seg.end, topology);
+        return String(segStrands[idx]) === "-1"
+          ? reverseComplement(sliced, isRna)
+          : sliced;
+      })
+      .join("");
+  }
   const joined = feature.segments
     .map((seg) => sliceCircular(construct.sequence, seg.start, seg.end, topology))
     .join("");
-  const isRna = construct.moleculeType === "RNA";
   return feature.strand === -1 ? reverseComplement(joined, isRna) : joined;
 }
 
 /**
- * Translate a Construct feature (supporting circular wrap-around and multi-segment spliced CDS).
+ * Translate a Construct feature (supporting circular wrap-around, multi-segment
+ * spliced/trans-spliced CDS, and GenBank `/codon_start` phase offsets).
  */
 export function translateFeature(
   construct: Pick<Construct, "sequence" | "topology"> & {
@@ -315,5 +355,6 @@ export function translateFeature(
 ): string {
   const dna = extractFeatureSequence(construct, feature);
   const table = options.table ?? feature.translationTable ?? 1;
-  return translateDna(dna, { ...options, table });
+  const frame = options.frame ?? getFeatureCodonStartFrame(feature);
+  return translateDna(dna, { ...options, table, frame });
 }

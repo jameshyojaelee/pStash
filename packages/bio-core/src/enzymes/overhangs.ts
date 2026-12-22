@@ -10,7 +10,7 @@
 
 import { getEnzyme as getDefaultEnzyme } from "@pstash/bio-data";
 import type { OverhangInfo, RestrictionEnzyme } from "../types/enzymes";
-import { iupacMatches, reverseComplement } from "../sequence/iupac";
+import { IUPAC_DNA_CODES, iupacMatches, reverseComplement } from "../sequence/iupac";
 
 export interface OverhangEnd extends OverhangInfo {
   /** Strand orientation of the cleavage site that generated this end (1 or -1). */
@@ -209,6 +209,86 @@ export function canLigate(
     options?.enzymeB ??
     (fragBEnd.enzymeName ? resolveFn(fragBEnd.enzymeName) : undefined);
 
+  const isUnambiguous = (seq: string): boolean => {
+    for (let i = 0; i < seq.length; i++) {
+      const ch = seq[i];
+      if (ch !== "A" && ch !== "C" && ch !== "G" && ch !== "T") return false;
+    }
+    return true;
+  };
+
+  const iupacCouldMatch = (pattern: string, target: string): boolean => {
+    if (pattern.length !== target.length) return false;
+    for (let i = 0; i < pattern.length; i++) {
+      const pSet = IUPAC_DNA_CODES[pattern[i]];
+      const tSet = IUPAC_DNA_CODES[target[i]];
+      if (!pSet || !tSet) return false;
+      let shared = false;
+      for (const base of tSet) {
+        if (pSet.includes(base)) {
+          shared = true;
+          break;
+        }
+      }
+      if (!shared) return false;
+    }
+    return true;
+  };
+
+  const evaluateSiteRecreation = (
+    enzyme: RestrictionEnzyme,
+    seq: string,
+  ): boolean | undefined => {
+    const rec = enzyme.recognitionSeq.toUpperCase();
+    const rcRec = reverseComplement(rec, false);
+    if (seq.length >= rec.length) {
+      for (let i = 0; i <= seq.length - rec.length; i++) {
+        const sub = seq.slice(i, i + rec.length);
+        if (iupacMatches(rec, sub) || iupacMatches(rcRec, sub)) {
+          return true;
+        }
+      }
+      // If scar contains degenerate IUPAC bases that could match depending on concrete site, return undefined
+      if (!isUnambiguous(seq)) {
+        for (let i = 0; i <= seq.length - rec.length; i++) {
+          const sub = seq.slice(i, i + rec.length);
+          if (iupacCouldMatch(rec, sub) || iupacCouldMatch(rcRec, sub)) {
+            return undefined;
+          }
+        }
+      }
+      return false;
+    }
+    // Scar is shorter than enzyme recognition site (e.g. BamHI + Sau3AI -> "GGATC"):
+    // if scar is a prefix/suffix of rec/rcRec, flanking bases outside scar determine recreation.
+    for (const motif of [rec, rcRec]) {
+      if (
+        iupacCouldMatch(motif.slice(0, seq.length), seq) ||
+        iupacCouldMatch(motif.slice(motif.length - seq.length), seq)
+      ) {
+        return undefined;
+      }
+    }
+    return false;
+  };
+
+  const typeIISSiteRetainedOnEnd = (
+    enzyme: RestrictionEnzyme,
+    end: OverhangEnd,
+    side: "leftFragRightEnd" | "rightFragLeftEnd",
+  ): boolean | undefined => {
+    if (end.strand === undefined) return undefined;
+    const recLen = enzyme.recognitionSeq.length;
+    const cutsDownstream = enzyme.topCutOffset >= recLen && enzyme.bottomCutOffset >= recLen;
+    const cutsUpstream = enzyme.topCutOffset <= 0 && enzyme.bottomCutOffset <= 0;
+    if (!cutsDownstream && !cutsUpstream) return undefined;
+    // For downstream-cutting Type IIS (e.g. BsaI):
+    // +1 strand leaves recognition motif on the upstream (left) fragment -> retained on leftFragRightEnd, excised on rightFragLeftEnd.
+    // -1 strand leaves recognition motif on the downstream (right) fragment -> excised on leftFragRightEnd, retained on rightFragLeftEnd.
+    const siteOnLeft = cutsDownstream ? end.strand === 1 : end.strand === -1;
+    return side === "leftFragRightEnd" ? siteOnLeft : !siteOnLeft;
+  };
+
   const matchesEnzyme = (enzyme: RestrictionEnzyme, seq: string): boolean => {
     const rec = enzyme.recognitionSeq.toUpperCase();
     const rcRec = reverseComplement(rec, false);
@@ -235,7 +315,10 @@ export function canLigate(
           fragAEnd.type === "5_prime"
             ? fragBEnd.sequence.toUpperCase()
             : fragAEnd.sequence.toUpperCase();
-        const recreates = matchesEnzyme(known, topOh);
+        const retainedA = typeIISSiteRetainedOnEnd(known, fragAEnd, "leftFragRightEnd");
+        const retainedB = typeIISSiteRetainedOnEnd(known, fragBEnd, "rightFragLeftEnd");
+        const recreates =
+          retainedA === true || retainedB === true || matchesEnzyme(known, topOh);
         return {
           compatible: true,
           junctionType,
@@ -258,19 +341,39 @@ export function canLigate(
     };
   }
 
-  // Type IIS enzymes cut outside their recognition site, so scarless Golden Gate ligation
-  // excises and destroys the parent recognition sites (unless the junction overhang itself contains the motif).
+  // Type IIS enzymes cut outside their recognition site. If the recognition site was excised
+  // (Golden Gate inward/outward orientation), ligation destroys the site unless the overhang
+  // itself contains the motif; if either fragment retained the recognition motif (e.g. re-ligating
+  // a single-cut linear digest), the ligated product remains cleavable by that enzyme.
   if (enzymeA.enzymeClass === "TypeIIS" || enzymeB.enzymeClass === "TypeIIS") {
     const topOh =
       fragAEnd.type === "5_prime"
         ? fragBEnd.sequence.toUpperCase()
         : fragAEnd.sequence.toUpperCase();
+    const retainedA =
+      enzymeA.enzymeClass === "TypeIIS"
+        ? typeIISSiteRetainedOnEnd(enzymeA, fragAEnd, "leftFragRightEnd")
+        : undefined;
+    const retainedB =
+      enzymeB.enzymeClass === "TypeIIS"
+        ? typeIISSiteRetainedOnEnd(enzymeB, fragBEnd, "rightFragLeftEnd")
+        : undefined;
+    const sameEnzyme = enzymeA.name.toLowerCase() === enzymeB.name.toLowerCase();
+
     const recreatesSiteA =
-      enzymeA.enzymeClass === "TypeIIS" ? matchesEnzyme(enzymeA, topOh) : undefined;
+      enzymeA.enzymeClass === "TypeIIS"
+        ? retainedA === true || (sameEnzyme && retainedB === true) || matchesEnzyme(enzymeA, topOh)
+        : undefined;
     const recreatesSiteB =
-      enzymeB.enzymeClass === "TypeIIS" ? matchesEnzyme(enzymeB, topOh) : undefined;
+      enzymeB.enzymeClass === "TypeIIS"
+        ? retainedB === true || (sameEnzyme && retainedA === true) || matchesEnzyme(enzymeB, topOh)
+        : undefined;
     const destroysBothSites =
-      recreatesSiteA === false && recreatesSiteB === false ? true : undefined;
+      recreatesSiteA === false && recreatesSiteB === false
+        ? true
+        : recreatesSiteA === true || recreatesSiteB === true
+          ? false
+          : undefined;
     return {
       compatible: true,
       junctionType,
@@ -288,15 +391,21 @@ export function canLigate(
     };
   }
 
-  const recreatesSiteA = matchesEnzyme(enzymeA, scarSequence);
-  const recreatesSiteB = matchesEnzyme(enzymeB, scarSequence);
+  const recreatesSiteA = evaluateSiteRecreation(enzymeA, scarSequence);
+  const recreatesSiteB = evaluateSiteRecreation(enzymeB, scarSequence);
+  const destroysBothSites =
+    recreatesSiteA === false && recreatesSiteB === false
+      ? true
+      : recreatesSiteA === true || recreatesSiteB === true
+        ? false
+        : undefined;
 
   return {
     compatible: true,
     junctionType,
-    recreatesSiteA,
-    recreatesSiteB,
-    destroysBothSites: !recreatesSiteA && !recreatesSiteB,
+    ...(recreatesSiteA !== undefined ? { recreatesSiteA } : {}),
+    ...(recreatesSiteB !== undefined ? { recreatesSiteB } : {}),
+    ...(destroysBothSites !== undefined ? { destroysBothSites } : {}),
     scarSequence,
   };
 }

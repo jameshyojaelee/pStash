@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-crispr-list-genomes"
+description = "Enables the crispr_list_genomes command without any pre-configured scope."
+commands.allow = ["crispr_list_genomes"]
+
+[[permission]]
+identifier = "deny-crispr-list-genomes"
+description = "Denies the crispr_list_genomes command without any pre-configured scope."
+commands.deny = ["crispr_list_genomes"]

@@ -48,16 +48,12 @@ import {
   type ContextMenuItem,
   VerificationStatusIcon,
   formatShortcut,
+  isMacPlatform,
+  isOsiMobileHost,
   isTauriEnvironment,
 } from "../common";
 import { useStrictOffline } from "../../lib/offline";
 import { formatPlatformLabel, openReleaseDownload } from "../../lib/update-checker";
-
-const isTauriEnv = isTauriEnvironment();
-const isMacTauri =
-  isTauriEnv &&
-  typeof navigator !== "undefined" &&
-  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
 
 const LinearDnaIcon: React.FC<{ className?: string }> = ({ className = "w-3.5 h-3.5" }) => (
   <svg viewBox="0 0 16 16" className={className} fill="none" aria-hidden="true">
@@ -192,6 +188,8 @@ export const TitleBar: React.FC = () => {
   }, [exportMenuOpen, helpMenuOpen, studiosMenuOpen, updateMenuOpen]);
 
   const isDark = theme === "dark";
+  const osiMobile = isOsiMobileHost();
+  const isMacTauri = isTauriEnvironment() && isMacPlatform() && !osiMobile;
   const openTabs = openTabIds
     .map((id) => constructs.find((c) => c.id === id))
     .filter((c): c is NonNullable<typeof c> => Boolean(c));
@@ -990,8 +988,8 @@ export const TitleBar: React.FC = () => {
           </kbd>
         </button>
 
-        {/* Live Bridge Status Pill */}
-        {wsBridgeStatus === "connected" && (
+        {/* Live Bridge Status Pill (desktop only) */}
+        {!osiMobile && wsBridgeStatus === "connected" && (
           <span
             title="Connected to local pStash CLI / MCP live bridge"
             className={`hidden 2xl:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
@@ -1020,8 +1018,8 @@ export const TitleBar: React.FC = () => {
           </button>
         )}
 
-        {/* Available Release Update Pill */}
-        {!offline && updateInfo?.updateAvailable && updateInfo.latestVersion !== updateSkippedVersion && (
+        {/* Available Release Update Pill (desktop only) */}
+        {!osiMobile && !offline && updateInfo?.updateAvailable && updateInfo.latestVersion !== updateSkippedVersion && (
           <div ref={updateMenuRef} className="relative">
             <button
               type="button"
@@ -1141,25 +1139,27 @@ export const TitleBar: React.FC = () => {
           </div>
         )}
 
-        {/* Terminal Drawer Toggle */}
-        <button
-          type="button"
-          onClick={() => setTerminalOpen(!terminalOpen)}
-          aria-label="Toggle Bio Console & Shell"
-          aria-pressed={terminalOpen}
-          title={`Bio Console & Shell (${formatShortcut("`", { ctrl: true })})`}
-          className={`cg-press p-1.5 rounded-md cursor-pointer ${
-            terminalOpen
-              ? isDark
-                ? "bg-cyan-500/20 text-cyan-300"
-                : "bg-cyan-100 text-cyan-800"
-              : isDark
-                ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
-                : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
-          }`}
-        >
-          <Terminal className="w-3.5 h-3.5" />
-        </button>
+        {/* Terminal Drawer Toggle (desktop only) */}
+        {!osiMobile && (
+          <button
+            type="button"
+            onClick={() => setTerminalOpen(!terminalOpen)}
+            aria-label="Toggle Bio Console & Shell"
+            aria-pressed={terminalOpen}
+            title={`Bio Console & Shell (${formatShortcut("`", { ctrl: true })})`}
+            className={`cg-press p-1.5 rounded-md cursor-pointer ${
+              terminalOpen
+                ? isDark
+                  ? "bg-cyan-500/20 text-cyan-300"
+                  : "bg-cyan-100 text-cyan-800"
+                : isDark
+                  ? "text-slate-400 hover:bg-white/[0.06] hover:text-slate-200"
+                  : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         {/* Help & Onboarding Menu (?) */}
         <div ref={helpMenuRef} className="relative">
@@ -1280,27 +1280,29 @@ export const TitleBar: React.FC = () => {
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
                 <span>Scientific Validation &amp; Self-Test…</span>
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                disabled={offline || updateChecking}
-                onClick={() => {
-                  setHelpMenuOpen(false);
-                  void checkForUpdates({ force: true, silent: false });
-                }}
-                className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer disabled:opacity-60 ${
-                  isDark
-                    ? "text-slate-200 hover:bg-indigo-500/20"
-                    : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
-                }`}
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 text-emerald-400 ${
-                    updateChecking ? "animate-spin" : ""
+              {!osiMobile && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={offline || updateChecking}
+                  onClick={() => {
+                    setHelpMenuOpen(false);
+                    void checkForUpdates({ force: true, silent: false });
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-2 cursor-pointer disabled:opacity-60 ${
+                    isDark
+                      ? "text-slate-200 hover:bg-indigo-500/20"
+                      : "text-slate-700 hover:bg-indigo-50 hover:text-indigo-800"
                   }`}
-                />
-                <span>{updateChecking ? "Checking for Updates…" : "Check for Updates…"}</span>
-              </button>
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-emerald-400 ${
+                      updateChecking ? "animate-spin" : ""
+                    }`}
+                  />
+                  <span>{updateChecking ? "Checking for Updates…" : "Check for Updates…"}</span>
+                </button>
+              )}
             </div>
           )}
         </div>

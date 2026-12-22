@@ -197,10 +197,17 @@ export const PlanResultsView: React.FC<PlanResultsViewProps> = ({ plan, resultTa
                 type="button"
                 disabled={fileEntries.length === 0}
                 onClick={() => {
-                  const ok = downloadOrderBundleZip(plan.files, "pstash_order_plan.zip");
-                  if (ok) {
-                    notify("success", "Downloaded pstash_order_plan.zip", `${fileEntries.length} file(s) bundled`);
-                  }
+                  void downloadOrderBundleZip(plan.files, "pstash_order_plan.zip").then((res) => {
+                    if (res.status === "saved") {
+                      notify(
+                        "success",
+                        "Downloaded pstash_order_plan.zip",
+                        res.path ? `${res.path} · ${fileEntries.length} file(s) bundled` : `${fileEntries.length} file(s) bundled`,
+                      );
+                    } else if (res.status === "error") {
+                      notify("error", "Could not save pstash_order_plan.zip", res.error);
+                    }
+                  });
                 }}
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-50 ${p.buttonSecondary}`}
               >

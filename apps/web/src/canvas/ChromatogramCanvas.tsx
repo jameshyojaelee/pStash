@@ -51,6 +51,10 @@ import {
   normalizeWheelDelta,
   prefersReducedMotion,
 } from "./motion";
+import {
+  TouchGestureController,
+  createSyntheticContextMenuEvent,
+} from "./touch-gestures";
 
 /** Structural mixed-peak / heterozygous base marker rendered on the chromatogram. */
 export interface ChromatogramMixedPeak {
@@ -84,6 +88,10 @@ export interface ChromatogramCanvasProps {
   className?: string;
   onBaseClick?: (baseIndex: number, refPos?: number) => void;
   onVariantSelect?: (variant: AlignmentVariant) => void;
+  onContextMenuCanvas?: (
+    e: React.MouseEvent<HTMLCanvasElement>,
+    baseIndex: number | null
+  ) => void;
 }
 
 export interface ChromatogramCanvasHandle {
@@ -144,6 +152,7 @@ export const ChromatogramCanvas = forwardRef<
     className = "",
     onBaseClick,
     onVariantSelect,
+    onContextMenuCanvas,
   },
   ref
 ) {
@@ -470,6 +479,7 @@ export const ChromatogramCanvas = forwardRef<
     sample: number;
     overScrubber: boolean;
   } | null>(null);
+  const touchControllerRef = useRef<TouchGestureController | null>(null);
 
   const dragRef = useRef<{
     mode: "none" | "pan" | "scrub";
@@ -499,6 +509,7 @@ export const ChromatogramCanvas = forwardRef<
     showReferenceRow,
     onBaseClick,
     onVariantSelect,
+    onContextMenuCanvas,
   });
 
   propsRef.current = {
@@ -517,6 +528,7 @@ export const ChromatogramCanvas = forwardRef<
     showReferenceRow,
     onBaseClick,
     onVariantSelect,
+    onContextMenuCanvas,
   };
 
   const getZoomBounds = useCallback((width: number, totalSamples: number) => {
@@ -1265,11 +1277,32 @@ export const ChromatogramCanvas = forwardRef<
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.button === 2) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+
+      const touchRes = touchControllerRef.current?.handlePointerDown({
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+        x,
+        y,
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+      if (touchRes?.consumed) {
+        if (touchRes.isPinching) {
+          try {
+            canvas.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
       canvas.setPointerCapture(e.pointerId);
 
       // Click / drag on bottom minimap scrubber bar
@@ -1301,6 +1334,19 @@ export const ChromatogramCanvas = forwardRef<
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+
+      const touchRes = touchControllerRef.current?.handlePointerMove({
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+        x,
+        y,
+        clientX: e.clientX,
+        clientY: e.clientY,
+      });
+      if (touchRes?.consumed) {
+        return;
+      }
+
       const drag = dragRef.current;
 
       if (drag.mode === "scrub") {
@@ -1343,6 +1389,22 @@ export const ChromatogramCanvas = forwardRef<
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
+
+      const touchRes = touchControllerRef.current?.handlePointerUp({
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+      });
+      if (touchRes?.consumed) {
+        if (canvas.hasPointerCapture(e.pointerId)) {
+          try {
+            canvas.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const drag = dragRef.current;
@@ -1395,8 +1457,89 @@ export const ChromatogramCanvas = forwardRef<
     [scheduleRender]
   );
 
+  const handlePointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      touchControllerRef.current?.handlePointerCancel({
+        pointerId: e.pointerId,
+        pointerType: e.pointerType,
+      });
+      cancelActiveDrag(e);
+    },
+    [cancelActiveDrag]
+  );
+
+  const handleContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLCanvasElement>) => {
+      const cb = propsRef.current.onContextMenuCanvas;
+      if (!cb) return;
+      e.preventDefault();
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const sample =
+        cameraRef.current.sampleStart + (x - LEFT_GUTTER_W) * cameraRef.current.samplesPerPx;
+      const baseIndex = x >= LEFT_GUTTER_W ? findNearestBase(sample) : null;
+      cb(e, baseIndex);
+    },
+    [findNearestBase]
+  );
+
+  // Wire Touch & Apple Pencil gesture controller (2-finger pinch horizontal zoom/pan, 500ms long-press, palm rejection)
   useEffect(() => {
-    const onBlur = () => cancelActiveDrag();
+    const controller = new TouchGestureController({
+      canLongPress: () => Boolean(propsRef.current.onContextMenuCanvas),
+      onCancelSinglePointer: () => {
+        dragRef.current.mode = "none";
+        dragRef.current.moved = false;
+      },
+      onPinchMove: (delta) => {
+        const cam = cameraRef.current;
+        const { width } = sizeRef.current;
+        const totalSamples = propsRef.current.traceStats.totalSamples;
+        const { minSpp, maxSpp } = getZoomBounds(width, totalSamples);
+        const prevMidPlotX = delta.midX - delta.dx - LEFT_GUTTER_W;
+        const curMidPlotX = delta.midX - LEFT_GUTTER_W;
+        const anchorSample = cam.sampleStart + prevMidPlotX * cam.samplesPerPx;
+        const safeScale = Math.max(0.1, delta.scaleFactor);
+        const nextSpp = Math.max(minSpp, Math.min(maxSpp, cam.samplesPerPx / safeScale));
+        const maxStart = Math.max(0, totalSamples - (width - LEFT_GUTTER_W) * nextSpp * 0.6);
+        const nextStart = Math.max(
+          0,
+          Math.min(maxStart, anchorSample - curMidPlotX * nextSpp)
+        );
+        cam.samplesPerPx = nextSpp;
+        cam.targetSamplesPerPx = nextSpp;
+        cam.sampleStart = nextStart;
+        cam.targetSampleStart = nextStart;
+        scheduleRender();
+      },
+      onLongPress: (evt) => {
+        const canvas = canvasRef.current;
+        const cb = propsRef.current.onContextMenuCanvas;
+        if (!canvas || !cb) return;
+        const sample =
+          cameraRef.current.sampleStart +
+          (evt.x - LEFT_GUTTER_W) * cameraRef.current.samplesPerPx;
+        const baseIndex = evt.x >= LEFT_GUTTER_W ? findNearestBase(sample) : null;
+        const synthetic = createSyntheticContextMenuEvent(canvas, evt.clientX, evt.clientY);
+        cb(synthetic, baseIndex);
+      },
+    });
+    touchControllerRef.current = controller;
+    return () => {
+      controller.dispose();
+      if (touchControllerRef.current === controller) {
+        touchControllerRef.current = null;
+      }
+    };
+  }, [findNearestBase, getZoomBounds, scheduleRender]);
+
+  useEffect(() => {
+    const onBlur = () => {
+      touchControllerRef.current?.reset();
+      cancelActiveDrag();
+    };
     window.addEventListener("blur", onBlur);
     return () => window.removeEventListener("blur", onBlur);
   }, [cancelActiveDrag]);
@@ -1459,12 +1602,14 @@ export const ChromatogramCanvas = forwardRef<
         role="application"
         tabIndex={0}
         className="block h-full w-full touch-none"
+        style={{ touchAction: "none" }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={cancelActiveDrag}
+        onPointerCancel={handlePointerCancel}
         onLostPointerCapture={cancelActiveDrag}
         onPointerLeave={handlePointerLeave}
+        onContextMenu={handleContextMenu}
         onKeyDown={handleKeyDown}
         onDoubleClick={resetView}
         aria-label={`Sanger chromatogram for ${trace.fileName}, ${trace.sequence.length} bases, ${mismatchList.length} mismatches. Use arrow keys to pan, plus/minus/zero to zoom, and N/P for mismatches.`}

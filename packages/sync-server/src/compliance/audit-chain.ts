@@ -51,32 +51,62 @@ export interface AuditVerificationResult {
   errors: AuditVerificationError[];
 }
 
-export function canonicalizeJson(value: unknown): string {
+function canonicalizeJsonInternal(value: unknown, ancestors: Set<object>): string {
   if (value === undefined) return "null";
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
+  if (ancestors.has(value)) {
+    throw new TypeError("Cannot canonicalize circular JSON structure");
   }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  const entries = keys.map(
-    (k) => `${JSON.stringify(k)}:${canonicalizeJson(obj[k])}`,
-  );
-  return `{${entries.join(",")}}`;
+  const maybeToJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof maybeToJson === "function") {
+    ancestors.add(value);
+    try {
+      return canonicalizeJsonInternal(
+        (maybeToJson as () => unknown).call(value),
+        ancestors,
+      );
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => canonicalizeJsonInternal(item, ancestors)).join(",")}]`;
+    }
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    const entries = keys.map(
+      (k) => `${JSON.stringify(k)}:${canonicalizeJsonInternal(obj[k], ancestors)}`,
+    );
+    return `{${entries.join(",")}}`;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+export function canonicalizeJson(value: unknown): string {
+  return canonicalizeJsonInternal(value, new Set<object>());
 }
 
 /**
  * 21 CFR Part 11 hash formula:
- * SHA256(prevHash|seq|actorId|timestamp|workspaceId|entityType|entityId|action|beforeJson|afterJson|reasonForChange)
+ * SHA256(JSON.stringify([prevHash, seq, id, orgId, workspaceId, actorId, actorName, timestamp, entityType, entityId, action, beforeJson, afterJson, reasonForChange]))
  */
 export function computeAuditEventHash(event: {
   prevHash: string;
   seq: number;
+  id?: string;
+  orgId?: string;
   actorId: string;
+  actorName?: string;
   timestamp: string;
   workspaceId: string;
   entityType: string;
@@ -86,19 +116,22 @@ export function computeAuditEventHash(event: {
   afterJson: string;
   reasonForChange: string;
 }): string {
-  const preimage = [
+  const preimage = JSON.stringify([
     event.prevHash,
     String(event.seq),
-    event.actorId,
-    event.timestamp,
+    event.id ?? "",
+    event.orgId ?? "",
     event.workspaceId,
+    event.actorId,
+    event.actorName ?? "",
+    event.timestamp,
     event.entityType,
     event.entityId,
     event.action,
     event.beforeJson,
     event.afterJson,
     event.reasonForChange,
-  ].join("|");
+  ]);
   return crypto.createHash("sha256").update(preimage, "utf8").digest("hex");
 }
 
@@ -210,10 +243,14 @@ export class AuditChainStore {
     const beforeJson = canonicalizeJson(input.before ?? null);
     const afterJson = canonicalizeJson(input.after ?? null);
 
+    const id = crypto.randomUUID();
     const unsigned = {
       prevHash,
       seq,
+      id,
+      orgId: input.orgId,
       actorId: input.actorId,
+      actorName: input.actorName ?? "",
       timestamp,
       workspaceId: input.workspaceId,
       entityType: input.entityType,
@@ -226,7 +263,7 @@ export class AuditChainStore {
 
     const event: AuditEvent = {
       seq,
-      id: crypto.randomUUID(),
+      id,
       orgId: input.orgId,
       workspaceId: input.workspaceId,
       actorId: input.actorId,
@@ -273,16 +310,19 @@ export class AuditChainStore {
   }
 }
 
+const CSV_FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
+
 function escapeCsvCell(value: string): string {
+  const safe = CSV_FORMULA_TRIGGER_RE.test(value) ? `'${value}` : value;
   if (
-    value.includes(",") ||
-    value.includes('"') ||
-    value.includes("\n") ||
-    value.includes("\r")
+    safe.includes(",") ||
+    safe.includes('"') ||
+    safe.includes("\n") ||
+    safe.includes("\r")
   ) {
-    return `"${value.replace(/"/g, '""')}"`;
+    return `"${safe.replace(/"/g, '""')}"`;
   }
-  return value;
+  return safe;
 }
 
 export function exportAuditCsv(events: readonly AuditEvent[]): string {

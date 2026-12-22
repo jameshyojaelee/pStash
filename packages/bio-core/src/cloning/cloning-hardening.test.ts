@@ -1016,7 +1016,7 @@ describe("Phase A Fix H3.1 — Origin-wrapping feature segment order (cloning/ut
 
     const gib = cloneGibsonAssembly({
       parts: [
-        { construct: parent, label: "WrapPart" },
+        { construct: parent, start: 200, end: 100, label: "WrapPart" },
         { construct: bb, label: "BB" },
       ],
       outputTopology: "circular",
@@ -1024,5 +1024,17 @@ describe("Phase A Fix H3.1 — Origin-wrapping feature segment order (cloning/ut
     const gibWrap = gib.construct.features.find((f) => f.name === "WrapCDS")!;
     expect(gibWrap).toBeDefined();
     expect(translateFeature(gib.construct, gibWrap)).toBe("MASEFLKPLAS*");
+
+    // Full circular part linearized at origin 0 with another part physically splits origin-wrapping WrapCDS
+    const gibSplit = cloneGibsonAssembly({
+      parts: [
+        { construct: parent, label: "WrapPart" },
+        { construct: bb, label: "BB" },
+      ],
+      outputTopology: "circular",
+    });
+    const splitFrags = gibSplit.construct.features.filter((f) => f.name.startsWith("WrapCDS"));
+    expect(splitFrags).toHaveLength(2);
+    expect(gibSplit.warnings.some((w) => w.includes("Origin-wrapping feature"))).toBe(true);
   });
 });

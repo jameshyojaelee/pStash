@@ -1,6 +1,7 @@
 pub mod agent_setup;
 pub mod crispr_offtarget;
 pub mod deep_link;
+pub mod fs_export;
 pub mod fs_vault;
 pub mod integrations;
 pub mod mcp_bridge;
@@ -221,6 +222,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .manage(PtyManager::new())
         .manage(HttpMcpManager::new())
+        .manage(fs_export::ApprovedExportDir::new())
         .manage(ApprovedVaultScope::new())
         .manage(ApprovedReadScope::new())
         .manage(integrations::IntegrationHttpClient::new())
@@ -279,6 +281,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_pending_open_files,
             deep_link::get_pending_deep_links,
+            fs_export::export_pick_folder,
+            fs_export::export_clear_default_folder,
+            fs_export::export_save_file,
             fs_vault::vault_pick_folder,
             fs_vault::vault_read_dir,
             fs_vault::vault_read_file,

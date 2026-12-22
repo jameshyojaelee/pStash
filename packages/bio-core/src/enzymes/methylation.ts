@@ -199,9 +199,33 @@ export function evaluateSiteMethylation(
     if (!level || level === "insensitive") return;
 
     if (level === "required") {
-      // Modification-dependent endonucleases (e.g. DpnI, GlaI, FspEI, LpnPI, MspJI, PvuRts1I)
-      // require methylation at the recognition site to cleave; unmethylated DNA is blocked.
+      // Modification-dependent endonucleases (e.g. DpnI, GlaI, FspEI, LpnPI, MspJI, PvuRts1I, SgeI)
+      // require methylation at specific target base(s) in the recognition site; unmethylated DNA is blocked.
       if (!active) {
+        blocked = true;
+        warnings.push(type);
+        return;
+      }
+      if (type === "cpg" && normRec && normRec.length === recLength) {
+        // Position-specific CpG 5-mC requirement:
+        // - MspJI (mCNNR), SgeI (mCNNG), PvuRts1I (mCN11G) require methylated C specifically at motif pos 0.
+        // - Other CpG-required enzymes (FspEI CC, LpnPI CCDG, GlaI GCGC) require a methylated C position,
+        //   not merely a downstream G overlapping an unrelated CpG.
+        if (normRec.startsWith("CN")) {
+          const targetOffset = strand === -1 ? recLength - 1 : 0;
+          const idx = (recStart + targetOffset) % len;
+          if (mask[idx] === 1) return;
+          blocked = true;
+          warnings.push(type);
+          return;
+        }
+        for (let offset = 0; offset < recLength; offset++) {
+          if (isNonContactedSpacer(offset)) continue;
+          const motifIdx = strand === -1 ? recLength - 1 - offset : offset;
+          if (normRec[motifIdx] !== "C") continue;
+          const idx = (recStart + offset) % len;
+          if (mask[idx] === 1) return;
+        }
         blocked = true;
         warnings.push(type);
         return;

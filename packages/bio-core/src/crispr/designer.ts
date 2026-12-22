@@ -239,8 +239,15 @@ function scoreGuideOnTarget(
     return scoreDoenchRS2(context30);
   }
 
-  // 5'-PAM Cas12a (23-nt spacer): score core 20-nt PAM-proximal spacer in 30-nt Doench frame
-  return scoreDoenchRS2(`NNNN${site.spacer.slice(0, 20)}NNNNNN`);
+  // 5'-PAM Cas12a (23-nt spacer): reverse the 20-nt PAM-proximal core so Cas12a's 5' seed
+  // aligns with Doench's PAM-proximal positions [16..23] instead of the PAM-distal end,
+  // and incorporate 5' TTTV PAM preference (TTTC/TTTG slightly preferred over TTTA) + distal 21-23 checks.
+  const reversedCore20 = site.spacer.slice(0, 20).split("").reverse().join("");
+  const baseScore = scoreDoenchRS2(`NNNN${reversedCore20}NNNNNN`);
+  const pamAdjust = site.pam === "TTTC" || site.pam === "TTTG" ? 1.5 : site.pam === "TTTA" ? -1.5 : 0;
+  const tail3 = site.spacer.slice(20);
+  const tailPenalty = tail3 === "TTT" || tail3 === "GGG" ? -2.0 : 0;
+  return Math.max(0, Math.min(100, Math.round((baseScore + pamAdjust + tailPenalty) * 10) / 10));
 }
 
 /**
@@ -316,12 +323,15 @@ class OffTargetIndex {
   private readonly blockLen: number;
   private readonly tables: Array<Map<string, number[]>>;
   private readonly pamSide: "3_prime" | "5_prime";
+  private readonly seenStamp: Int32Array;
+  private stamp = 0;
 
   constructor(sites: PamSite[], spacerLength: number, pamSide: "3_prime" | "5_prime") {
     this.sites = sites;
     this.pamSide = pamSide;
     this.blockLen = Math.max(3, Math.floor(spacerLength / 4));
     this.tables = [new Map(), new Map(), new Map(), new Map()];
+    this.seenStamp = new Int32Array(sites.length);
 
     for (let idx = 0; idx < sites.length; idx++) {
       const sp = sites[idx].spacer;
@@ -344,7 +354,8 @@ class OffTargetIndex {
   scoreSpecificity(candidate: PamSite): { specificityScore: number; offTargetHits: number } {
     const sp = candidate.spacer;
     const L = sp.length;
-    const seen = new Set<number>();
+    const stamp = ++this.stamp;
+    const seenStamp = this.seenStamp;
     let totalRisk = 0;
     let offTargetHits = 0;
 
@@ -355,8 +366,8 @@ class OffTargetIndex {
 
       for (let i = 0; i < bucket.length; i++) {
         const siteIdx = bucket[i];
-        if (seen.has(siteIdx)) continue;
-        seen.add(siteIdx);
+        if (seenStamp[siteIdx] === stamp) continue;
+        seenStamp[siteIdx] = stamp;
 
         const other = this.sites[siteIdx];
         if (other.start === candidate.start && other.strand === candidate.strand) {
@@ -630,12 +641,24 @@ export function designCrisprGuides(
     isSpacerInMask(mask, site.start, spec.spacerLength, seqLen, circular),
   );
 
-  interface RankedGuide {
-    guide: CrisprGuide;
+  interface ScoredSite {
+    site: PamSite;
+    gc: number;
+    hasPolyT: boolean;
+    onTargetScore: number;
+    specificityScore: number;
+    offTargetHits: number;
+    selfComp: number;
     compositeScore: number;
   }
 
-  const ranked: RankedGuide[] = [];
+  // Pass 1: filter by GC% / poly-T and compute fast Doench on-target score for all target sites
+  const filteredSites: Array<{
+    site: PamSite;
+    gc: number;
+    hasPolyT: boolean;
+    onTargetScore: number;
+  }> = [];
 
   for (const site of targetSites) {
     const gc = Math.round(gcContent(site.spacer) * 10) / 10;
@@ -645,8 +668,45 @@ export function designCrisprGuides(
     if (excludePolyT && hasPolyT) continue;
 
     const onTargetScore = scoreGuideOnTarget(seq, site, spec, circular);
-    const { specificityScore, offTargetHits } = offTargetIdx.scoreSpecificity(site);
-    const selfComp = computeSelfComplementarityScore(site.spacer, casEnzyme);
+    filteredSites.push({ site, gc, hasPolyT, onTargetScore });
+  }
+
+  // For massive PAM-relaxed scans (e.g. SpRY / xCas9 on 15-20 kb loci), pre-select a generous
+  // top pool by on-target score before running off-target/hairpin scoring when pool >> maxGuides
+  const shortlistCap = Math.max(maxGuides * 6, 1500);
+  let sitesToEvaluate = filteredSites;
+  if (filteredSites.length > shortlistCap) {
+    filteredSites.sort((a, b) => b.onTargetScore - a.onTargetScore || a.site.start - b.site.start);
+    sitesToEvaluate = filteredSites.slice(0, shortlistCap);
+  }
+
+  const ranked: ScoredSite[] = [];
+  for (const item of sitesToEvaluate) {
+    const { specificityScore, offTargetHits } = offTargetIdx.scoreSpecificity(item.site);
+    const selfComp = computeSelfComplementarityScore(item.site.spacer, casEnzyme);
+    const compositeScore =
+      0.6 * item.onTargetScore + 0.4 * specificityScore - selfComp * 0.15;
+
+    ranked.push({
+      ...item,
+      specificityScore,
+      offTargetHits,
+      selfComp,
+      compositeScore,
+    });
+  }
+
+  ranked.sort(
+    (a, b) =>
+      b.compositeScore - a.compositeScore ||
+      b.onTargetScore - a.onTargetScore ||
+      b.specificityScore - a.specificityScore ||
+      a.site.start - b.site.start,
+  );
+
+  // Pass 2: defer cloning oligo construction & CDS base-editing annotation until AFTER top-K slice
+  const guides: CrisprGuide[] = ranked.slice(0, maxGuides).map((r) => {
+    const { site, gc, hasPolyT, onTargetScore, specificityScore, offTargetHits, selfComp } = r;
     const cloningOligos = buildCloningOligos(site.spacer, casEnzyme, options.cloningVector);
 
     let baseEditingHits: CrisprGuide["baseEditingHits"];
@@ -712,7 +772,7 @@ export function designCrisprGuides(
       noteParts.push("Contains Pol III TTTT termination tract");
     }
 
-    const guide: CrisprGuide = {
+    return {
       id: `grna-${casEnzyme.toLowerCase()}-${site.start}-${site.strand === 1 ? "fwd" : "rev"}`,
       spacer: site.spacer,
       pam: site.pam,
@@ -730,22 +790,7 @@ export function designCrisprGuides(
       baseEditingHits,
       notes: noteParts.length > 0 ? noteParts.join("; ") : undefined,
     };
-
-    const compositeScore =
-      0.6 * onTargetScore + 0.4 * specificityScore - selfComp * 0.15;
-
-    ranked.push({ guide, compositeScore });
-  }
-
-  ranked.sort(
-    (a, b) =>
-      b.compositeScore - a.compositeScore ||
-      b.guide.onTargetScore - a.guide.onTargetScore ||
-      b.guide.specificityScore - a.guide.specificityScore ||
-      a.guide.start - b.guide.start,
-  );
-
-  const guides = ranked.slice(0, maxGuides).map((r) => r.guide);
+  });
   if (guides.length === 0 && targetSites.length > 0) {
     warnings.push(
       `All ${targetSites.length} candidate PAM sites were filtered out by GC% (${minGc}-${maxGc}%) or poly-T filters.`,

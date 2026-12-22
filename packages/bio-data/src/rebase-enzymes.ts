@@ -347,7 +347,7 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["DpnI", "GATC", 2, 2, "TypeII", "R--", "rCutSmart", 37, 80, "NTP", true],
   ["DpnII", "GATC", 0, 4, "TypeII", "B--", "r3.1", 37, 65, "N", true],
   ["MboI", "GATC", 0, 4, "TypeII", "B--", "rCutSmart", 37, 65, "NTPK", true],
-  ["Sau3AI", "GATC", 0, 4, "TypeII", "--I", "rCutSmart", 37, 65, "NTPK", true],
+  ["Sau3AI", "GATC", 0, 4, "TypeII", "--B", "rCutSmart", 37, 65, "NTPK", true],
   ["AluI", "AGCT", 2, 2, "TypeII", "---", "rCutSmart", 37, 80, "NTPK", true],
   ["HaeIII", "GGCC", 2, 2, "TypeII", "---", "rCutSmart", 37, 80, "NTPK", true],
   ["HhaI", "GCGC", 3, 1, "TypeII", "--B", "rCutSmart", 37, 65, "NTPK", true],
@@ -756,12 +756,21 @@ const RAW_ENZYMES: RawEnzymeTuple[] = [
   ["TsoI", "TARCCA", 17, 15, "TypeIIS", "---", "rCutSmart", 55, 80, "S", false],
   ["VneI", "GTGCAC", 1, 5, "TypeII", "--B", "rCutSmart", 37, 65, "S", false],
   ["ZrmI", "AGTACT", 3, 3, "TypeII", "---", "rCutSmart", 37, 80, "S", false],
+  // Commercial NEB Type IIB dual-cutters (cleave both upstream & downstream of asymmetric motif)
+  ["BcgI", "CGANNNNNNTGC", 24, 22, "TypeIIS", "--B", "r3.1", 37, 65, "N", false],
+  ["BsaXI", "ACNNNNNCTCC", 21, 18, "TypeIIS", "---", "rCutSmart", 37, undefined, "N", false],
+  ["BaeI", "ACNNNNGTAYC", 23, 18, "TypeIIS", "---", "rCutSmart", 25, 65, "N", false],
+  ["CspCI", "CAANNNNNGTGG", 24, 22, "TypeIIS", "---", "rCutSmart", 37, 65, "N", false],
 ];
 
 const TYPE_IIB_UPSTREAM_CUTS: Readonly<Record<string, readonly [number, number]>> = {
   AjuI: [-7, -12],
   AloI: [-7, -12],
   BplI: [-8, -13],
+  BcgI: [-10, -12],
+  BsaXI: [-9, -12],
+  BaeI: [-10, -15],
+  CspCI: [-11, -13],
 };
 
 /**

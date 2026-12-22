@@ -49,4 +49,35 @@ describe("pstash:// deep-link & #embed payload helpers", () => {
     expect(decodeEmbedConstructPayload("v1.not+valid!base64")).toBeNull();
     expect(decodeEmbedConstructPayload("v2.abc")).toBeNull();
   });
+
+  it("Batch 2: rejects path traversal, percent-encoded control chars, and malformed embed payloads", () => {
+    expect(parsePStashDeepLink("pstash://open?construct=../../etc/passwd")).toBeNull();
+    expect(parsePStashDeepLink("pstash://open?construct=foo/bar")).toBeNull();
+    expect(parsePStashDeepLink("pstash://open?construct=foo%0Abar")).toBeNull();
+    expect(parsePStashDeepLink("pstash://open?construct=<script>")).toBeNull();
+    expect(parsePStashDeepLink("pstash://open?note=..%2Fsecret")).toBeNull();
+
+    // Names with angle brackets are sanitized cleanly on build so links round-trip without degrading
+    const built = buildPStashDeepLink({ construct: "pUC19<v2>", view: "map" });
+    expect(parsePStashDeepLink(built)).toEqual({ construct: "pUC19v2", view: "map" });
+
+    // Malformed embed payloads: invalid sequence alphabet or non-array features/primers
+    const b64url = (obj: unknown) =>
+      `v1.${Buffer.from(JSON.stringify(obj), "utf8").toString("base64url")}`;
+    expect(
+      decodeEmbedConstructPayload(
+        b64url({ v: 1, name: "evil", topology: "circular", seq: "<script>alert(1)</script>" }),
+      ),
+    ).toBeNull();
+    expect(
+      decodeEmbedConstructPayload(
+        b64url({ v: 1, name: "bad-feats", topology: "circular", seq: "ATGCATGC", features: "not-an-array" }),
+      ),
+    ).toBeNull();
+    expect(
+      decodeEmbedConstructPayload(
+        b64url({ v: 1, name: "bad-primers", topology: "circular", seq: "ATGCATGC", primers: 42 }),
+      ),
+    ).toBeNull();
+  });
 });

@@ -363,6 +363,7 @@ export function mergeMigrationBundle(
 
   // 1. Constructs (O(1) Map lookup by normalized name OR sequence hash + topology)
   if (includeSet.has("constructs")) {
+    counts.constructs.failed = bundle.diagnostics.filter((d) => d.level === "error").length;
     const byName = new Map<string, number>();
     const bySeqHash = new Map<string, number[]>();
 
@@ -430,10 +431,21 @@ export function mergeMigrationBundle(
       } else if (conflictStrategy === "skip") {
         counts.constructs.skipped++;
       } else if (conflictStrategy === "overwrite") {
+        const nameConflictIdx = byName.get(lower);
         const prev = working.constructs[conflictIdx];
         deindexConstruct(prev, conflictIdx);
         working.constructs[conflictIdx] = incoming;
         indexConstruct(incoming, conflictIdx);
+        // If incoming conflicted by sequence with one construct and by name with a *different* construct,
+        // remove the extra colliding name entry and rebuild indices so no duplicate names remain.
+        if (nameConflictIdx !== undefined && nameConflictIdx !== conflictIdx) {
+          working.constructs.splice(nameConflictIdx, 1);
+          byName.clear();
+          bySeqHash.clear();
+          for (let i = 0; i < working.constructs.length; i++) {
+            indexConstruct(working.constructs[i], i);
+          }
+        }
         counts.constructs.overwritten++;
       } else {
         const newName = generateUniqueName(incoming.name, byName);

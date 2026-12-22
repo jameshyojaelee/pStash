@@ -553,8 +553,11 @@ describe("Hardening 3: FASTA, EMBL, GFF3, FASTQ, ABIF & format detection", () =>
     const fa = writeFasta(c);
     const headerLines = fa.split("\n").filter((l) => l.startsWith(">"));
     expect(headerLines).toHaveLength(1);
-    expect(headerLines[0]).toBe(">My Construct Name Desc line 1 Desc line 2");
-    expect(parseFasta(fa)[0].sequence).toBe("ATGCGTACGT");
+    expect(headerLines[0]).toBe(">My_Construct_Name Desc line 1 Desc line 2");
+    const reparsedFa = parseFasta(fa)[0];
+    expect(reparsedFa.name).toBe("My_Construct_Name");
+    expect(reparsedFa.description).toBe("Desc line 1 Desc line 2");
+    expect(reparsedFa.sequence).toBe("ATGCGTACGT");
 
     // .faa extension forces protein even when sequence contains only A/C/G/T
     const faaRecords = parseFasta(">pep1\nACGTACGT\n", "peptides.faa");

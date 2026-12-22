@@ -110,13 +110,12 @@ describe("quote-wrapped formula names in every TSV/CSV output", () => {
     expect(isUnsafeItemName('"=1+1"')).toBe(true);
     expect(isUnsafeItemName("fine_name")).toBe(false);
     const dq = '"=1+1"';
-    const tsv = exportIdtOligoOrder([{ name: dq, sequence: dna(30, 3) }], "idt_bulk_tsv");
-    expect(tsv.split("\n")[1].startsWith(`'${dq}\t`) || tsv.split("\n")[1].startsWith(`"'`)).toBe(true);
-    expect(tsv.split("\n")[1]).not.toMatch(/^"?=/);
-    const csv = exportIdtOligoOrder([{ name: dq, sequence: dna(30, 3) }], "idt_bulk_csv");
-    expect(csv.split("\n")[1]).not.toMatch(/^"?"?=/);
+    expect(() => exportIdtOligoOrder([{ name: dq, sequence: dna(30, 3) }], "idt_bulk_tsv")).toThrow(VendorOrderError);
+    expect(() => exportIdtOligoOrder([{ name: " =1+1", sequence: dna(30, 3) }], "idt_bulk_csv")).toThrow(VendorOrderError);
     const pool = exportIdtOpoolsCsv([{ name: "p", sequence: dna(60, 3), notes: dq }], "pool");
     expect(pool.keyTsv).toContain(`\t'${dq}`);
+    expect(() => exportIdtOpoolsCsv([{ name: "p", sequence: "" }], "pool")).toThrow(/empty/i);
+    expect(() => exportIdtOpoolsCsv([{ name: "p", sequence: dna(60, 3) }], dq)).toThrow(/pool name/i);
     const man = exportTwistClonalManifestTsv([{ name: "cg", sequence: dna(600, 3), vector: dq, insertionSite: "GCTAGC" }]);
     expect(man).toContain(`\t'${dq}\t`);
   });

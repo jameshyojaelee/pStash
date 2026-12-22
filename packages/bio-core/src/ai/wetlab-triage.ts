@@ -124,21 +124,30 @@ export function extractProtocolEntities(text: string): ExtractedProtocolEntities
   }
 
   const oligoMap = new Map<string, { name: string; sequence: string; length: number }>();
+  const usedNameCounts = new Map<string, number>();
   const lines = text.split(/\r?\n/);
   let autoIdx = 1;
   for (const line of lines) {
     const seqMatches = line.match(/\b[ACGTacgt]{18,120}\b/g);
     if (!seqMatches) continue;
+    const labelMatch = line.match(/^\s*([A-Za-z0-9_.-]{2,32})[\t,:= ]/);
+    let lineMatchIdx = 0;
     for (const raw of seqMatches) {
       const seq = raw.toUpperCase();
       if (oligoMap.has(seq)) continue;
-      // Try to grab a leading identifier on the same line (CSV/TSV/label)
-      const labelMatch = line.match(/^\s*([A-Za-z0-9_.-]{2,32})[\t,:= ]/);
-      const name =
+      lineMatchIdx++;
+      let baseName =
         labelMatch && labelMatch[1].toUpperCase() !== seq
-          ? labelMatch[1]
+          ? seqMatches.length > 1
+            ? `${labelMatch[1]}_${lineMatchIdx}`
+            : labelMatch[1]
           : `Extracted_Oligo_${autoIdx++}`;
-      oligoMap.set(seq, { name, sequence: seq, length: seq.length });
+      const prior = usedNameCounts.get(baseName) ?? 0;
+      usedNameCounts.set(baseName, prior + 1);
+      if (prior > 0) {
+        baseName = `${baseName}_${prior + 1}`;
+      }
+      oligoMap.set(seq, { name: baseName, sequence: seq, length: seq.length });
     }
   }
 
@@ -308,10 +317,21 @@ export function triageLabDrop(
       }
 
       if (readSeqs.length > 0) {
-        const probe = readSeqs[0].sequence;
-        const match = findBestVaultMatch(probe, vaultConstructs);
+        // Probe ALL parsed reads/contigs against the vault (not only readSeqs[0]) so a leading
+        // short/contaminant read never hides a valid matching colony read.
+        let match: { construct: Construct; score: number } | null = null;
+        for (const read of readSeqs) {
+          const candidate = findBestVaultMatch(read.sequence, vaultConstructs);
+          if (candidate && (!match || candidate.score > match.score)) {
+            match = candidate;
+          }
+        }
         if (match) {
-          const report = verifyWholePlasmid(match.construct, readSeqs);
+          const matchingReads = readSeqs.filter(
+            (r) => scoreKmerOverlap(r.sequence, match!.construct.sequence) >= 2,
+          );
+          const readsForVerify = matchingReads.length > 0 ? matchingReads : readSeqs;
+          const report = verifyWholePlasmid(match.construct, readsForVerify);
           const verdict = classifyVerdict(report);
           const meanId =
             report.alignments.length > 0
@@ -347,6 +367,25 @@ export function triageLabDrop(
           continue;
         }
       }
+
+      // Unmatched FASTA/FASTQ sequencing files must be recorded as unmatched colonies and
+      // never fall through into protocol oligo extraction.
+      colonies.push({
+        fileName: file.fileName,
+        kind: "nanopore",
+        matchedConstructId: null,
+        matchedConstructName: null,
+        verdict: "unmatched",
+        coveragePercent: 0,
+        meanIdentityPercent: 0,
+        variantCount: 0,
+        codingVariants: [],
+        note:
+          readSeqs.length === 0
+            ? "Failed to parse FASTA/FASTQ reads or file contained no valid sequences."
+            : `No matching construct found in vault across ${readSeqs.length} read(s)/contig(s).`,
+      });
+      continue;
     }
 
     // 4. Protocol / Paper / Primer sheet text

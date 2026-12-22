@@ -723,4 +723,169 @@ describe("v0.1.6 Adversarial Hardening Regressions (H4.1, H4.4, M4.6, L4.8)", ()
     });
     expect(entry.mentionedEntityIds).toEqual([grn.id, plm.id]);
   });
+
+  it("Batch 1: blocks signed/archived ELN lock bypass, validates snapshots, rejects lineage cycles, and syncs link fields on updateEntity", () => {
+    const db = new LimsDatabase();
+    const nb = db.createNotebook({ title: "Lock NB" });
+    const e1 = db.createElnEntry({ notebookId: nb.id, title: "Signed Entry", blocks: [] });
+    db.signElnEntry(e1.id, "QA");
+    expect(() => db.updateElnEntry(e1.id, { status: "draft" })).toThrow(/Signed ELN entries are locked/);
+    expect(() => db.updateElnEntry(e1.id, { title: "Tampered" })).toThrow(/Signed ELN entries are locked/);
+    expect(() => db.updateElnEntry(e1.id, { tags: ["x"] })).toThrow(/Signed ELN entries are locked/);
+
+    const e2 = db.createElnEntry({ notebookId: nb.id, title: "Archived Entry", blocks: [] });
+    db.updateElnEntry(e2.id, { status: "archived" });
+    expect(() => db.updateElnEntry(e2.id, { status: "draft" })).toThrow(/Archived ELN entries are locked/);
+
+    // Snapshot validation (bad version, partial JSON, orphan schemaId)
+    expect(() => LimsDatabase.fromJSON('{"schemas":[]}')).toThrow(/version/i);
+    const badSnap = db.toSnapshot();
+    badSnap.version = 999 as 1;
+    expect(() => LimsDatabase.fromSnapshot(badSnap)).toThrow(/version/i);
+    const orphanSnap = db.toSnapshot();
+    const a = db.registerEntity({ schemaIdOrPrefix: "PLM", name: "PlasmidA", fields: { resistance: "Ampicillin" } });
+    orphanSnap.entities.push({ ...a, schemaId: "missing-schema" });
+    expect(() => LimsDatabase.fromSnapshot(orphanSnap)).toThrow(/missing schemaId/i);
+
+    // Lineage self-loop & cycle rejection + updateEntity link sync
+    const b = db.registerEntity({ schemaIdOrPrefix: "PLM", name: "PlasmidB", fields: { resistance: "Ampicillin" } });
+    const c = db.registerEntity({ schemaIdOrPrefix: "PLM", name: "PlasmidC", fields: { resistance: "Ampicillin" } });
+    expect(() =>
+      db.addEntityLink({ sourceEntityId: a.id, targetEntityId: a.id, relationship: "derived_from" })
+    ).toThrow(/self-loop/i);
+    db.addEntityLink({ sourceEntityId: a.id, targetEntityId: b.id, relationship: "derived_from" });
+    db.addEntityLink({ sourceEntityId: b.id, targetEntityId: c.id, relationship: "derived_from" });
+    expect(() =>
+      db.addEntityLink({ sourceEntityId: c.id, targetEntityId: a.id, relationship: "derived_from" })
+    ).toThrow(/cycle/i);
+
+    // updateEntity resyncs entity_link field (`parent_vector`)
+    db.updateEntity(a.id, { fields: { parent_vector: c.id } });
+    expect(db.getLineage(a.id).parents.some((p) => p.link.fieldKey === "parent_vector" && p.entity.id === c.id)).toBe(true);
+    db.updateEntity(a.id, { fields: { parent_vector: b.id } });
+    const pvLinks = db.getLineage(a.id).parents.filter((p) => p.link.fieldKey === "parent_vector");
+    expect(pvLinks.map((p) => p.entity.id)).toEqual([b.id]);
+  });
+
+  it("P2 regressions: LIMS-HASH-01, LIMS-SORT-01, LIMS-SCHEMA-01, LIMS-ELN-02, LIMS-EXP-01/02/03", () => {
+    // LIMS-HASH-01: zero-width Unicode & BOM stripped from canonical sequence hash
+    expect(canonicalSequenceHash("ATG\u200BCCC\uFEFFGGG", "linear", "dsDNA")).toBe(
+      canonicalSequenceHash("ATGCCCGGG", "linear", "dsDNA")
+    );
+    expect(canonicalSequenceHash("ATG\u200DCCC\u2060GGG", "circular", "dsDNA")).toBe(
+      canonicalSequenceHash("ATGCCCGGG", "circular", "dsDNA")
+    );
+
+    // LIMS-SORT-01: numeric registryId sorting (PLM-9999 before PLM-10000)
+    const db = new LimsDatabase();
+    const snap = db.toSnapshot();
+    snap.schemas.find((s) => s.prefix === "PLM")!.nextSeqNumber = 9999;
+    const db10k = LimsDatabase.fromSnapshot(snap);
+    db10k.registerEntity({ schemaIdOrPrefix: "PLM", name: "N9999", fields: { resistance: "Ampicillin" } });
+    db10k.registerEntity({ schemaIdOrPrefix: "PLM", name: "N10000", fields: { resistance: "Ampicillin" } });
+    expect(db10k.listEntities({ prefix: "PLM" }).map((e) => e.registryId)).toEqual([
+      "PLM-9999",
+      "PLM-10000",
+    ]);
+
+    // LIMS-SCHEMA-01: enforce targetSchemaPrefix on entity_link and multi_link fields
+    const olg = db.registerEntity({ schemaIdOrPrefix: "OLG", name: "Primer1" });
+    expect(() =>
+      db.registerEntity({
+        schemaIdOrPrefix: "PLM",
+        name: "BadParentVector",
+        fields: { resistance: "Ampicillin", parent_vector: olg.id },
+      })
+    ).toThrow(SchemaValidationError);
+
+    db.createSchema({
+      name: "MultiCheck",
+      prefix: "MCH",
+      fields: [
+        { key: "plasmids", label: "Plasmids", type: "multi_link", targetSchemaPrefix: "PLM" },
+      ],
+    });
+    expect(() =>
+      db.registerEntity({
+        schemaIdOrPrefix: "MCH",
+        name: "BadMulti",
+        fields: { plasmids: [olg.id] },
+      })
+    ).toThrow(SchemaValidationError);
+
+    // LIMS-ELN-02: bulkRegisterFromElnTable reports an error when targetBoxId is full
+    const loc = db.createLocation({ name: "Lab Full", kind: "room" });
+    const fullBox = db.createBoxOrPlate({ locationId: loc.id, name: "FullBox", format: "9x9" });
+    for (let r = 0; r < 9; r++) {
+      for (let c = 0; c < 9; c++) {
+        db.placeContainer({
+          boxId: fullBox.id,
+          well: `${String.fromCharCode(65 + r)}${c + 1}`,
+          volumeUl: 10,
+        });
+      }
+    }
+    const nb = db.createNotebook({ title: "Full Box NB" });
+    const elnEntry = db.createElnEntry({
+      notebookId: nb.id,
+      title: "Overflow bulk",
+      blocks: [
+        {
+          id: "reg_full",
+          type: "registration_table",
+          title: "Overflow",
+          schemaPrefix: "PLM",
+          columns: ["resistance"],
+          targetBoxId: fullBox.id,
+          rows: [{ id: "r1", name: "OverflowPlm", fields: { resistance: "Ampicillin" } }],
+        },
+      ],
+    });
+    const bulkRes = db.bulkRegisterFromElnTable(elnEntry.id, "reg_full");
+    expect(bulkRes.registered).toHaveLength(1);
+    expect(bulkRes.containers).toHaveLength(0);
+    expect(bulkRes.errors).toHaveLength(1);
+    expect(bulkRes.errors[0].message).toMatch(/full/i);
+
+    // LIMS-EXP-01: reject sub-resolution positive volumes that would silently round to 0
+    expect(() =>
+      exportEchoWorklistCsv([{ sourceWell: "A1", destinationWell: "B1", volumeUl: 0.001 }])
+    ).toThrow(/2\.5 nL/);
+    expect(() =>
+      exportHamiltonWorklistCsv([{ sourceWell: "A1", destinationWell: "B1", volumeUl: 0.004 }])
+    ).toThrow(/rounds to 0/);
+    expect(() =>
+      exportOpentronsPython([{ sourceWell: "A1", destinationWell: "B1", volumeUl: 0.004 }])
+    ).toThrow(/rounds to 0/);
+
+    // LIMS-EXP-02: >96 transfers allocate multiple tip racks & mix_after never exceeds transfer volume
+    const manyTasks = Array.from({ length: 120 }, (_, i) => ({
+      sourceWell: `A${(i % 12) + 1}`,
+      destinationWell: `B${(i % 12) + 1}`,
+      volumeUl: i === 0 ? 0.5 : 10,
+    }));
+    const otMulti = exportOpentronsPython(manyTasks, { robotType: "OT-2", mixAfter: true });
+    expect((otMulti.match(/load_labware\("opentrons_96_tiprack_20ul"/g) ?? []).length).toBe(2);
+    expect(otMulti).toContain("tip_racks=[tiprack_1, tiprack_2]");
+    expect(otMulti).toContain("pipette.transfer(0.5,");
+    expect(otMulti).toContain("mix_after=(3, 0.4)");
+    expect(otMulti).not.toContain("mix_after=(3, 2)");
+
+    // LIMS-EXP-03: reject untrusted/injected robotType, apiLevel, pipetteMount
+    expect(() =>
+      exportOpentronsPython([{ sourceWell: "A1", destinationWell: "B1", volumeUl: 10 }], {
+        pipetteMount: 'left", tip_racks=[]); __import__("os").system("id"); #' as "left",
+      })
+    ).toThrow(/pipetteMount/i);
+    expect(() =>
+      exportOpentronsPython([{ sourceWell: "A1", destinationWell: "B1", volumeUl: 10 }], {
+        robotType: 'OT-2"}; import os; #' as "OT-2",
+      })
+    ).toThrow(/robotType/i);
+    expect(() =>
+      exportOpentronsPython([{ sourceWell: "A1", destinationWell: "B1", volumeUl: 10 }], {
+        apiLevel: '2.16"}; import os; #' as "2.16",
+      })
+    ).toThrow(/apiLevel/i);
+  });
 });

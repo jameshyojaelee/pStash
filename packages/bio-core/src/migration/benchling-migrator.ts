@@ -22,9 +22,9 @@ import { detectFormat } from "../parsers/detect";
 import { parseMultipleConstructs } from "../parsers/universal";
 import { decodeUtf8, fileExtension, fileStem, makeSlugId } from "../parsers/utils";
 import {
+  expandMigrationZipEntries,
   htmlToMarkdown,
-  isZipBytes,
-  readZipEntries,
+  isExpectedConstructFile,
   sanitizeZipEntryPath,
 } from "./archive-utils";
 import type {
@@ -43,63 +43,7 @@ function expandZipEntries(
   entries: MigrationFileEntry[],
   diagnostics: MigrationDiagnostic[]
 ): MigrationFileEntry[] {
-  const expanded: MigrationFileEntry[] = [];
-  for (const entry of entries) {
-    const ext = fileExtension(entry.relativePath);
-    if (ext === ".zip") {
-      if (!isZipBytes(entry.bytes)) {
-        diagnostics.push({
-          level: "error",
-          code: "PARSE_ERROR",
-          file: entry.relativePath,
-          message: "Invalid or corrupted ZIP archive (missing PK signature)",
-        });
-        continue;
-      }
-      try {
-        const zipFiles = readZipEntries(entry.bytes);
-        for (const zf of zipFiles) {
-          if (zf.isDirectory) continue;
-          const safePath = sanitizeZipEntryPath(zf.path);
-          if (!safePath) continue;
-          // Skip macOS AppleDouble junk entries (root or nested)
-          if (
-            safePath.startsWith("__MACOSX/") ||
-            safePath.startsWith("._") ||
-            safePath.includes("/._")
-          ) {
-            continue;
-          }
-          expanded.push({
-            relativePath: safePath,
-            bytes: zf.data,
-            modifiedAt: entry.modifiedAt,
-          });
-        }
-      } catch (err) {
-        diagnostics.push({
-          level: "error",
-          code: "PARSE_ERROR",
-          file: entry.relativePath,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-    } else {
-      const safePath = sanitizeZipEntryPath(entry.relativePath) || entry.relativePath;
-      if (
-        safePath.startsWith("__MACOSX/") ||
-        safePath.startsWith("._") ||
-        safePath.includes("/._")
-      ) {
-        continue;
-      }
-      expanded.push({
-        ...entry,
-        relativePath: safePath,
-      });
-    }
-  }
-  return expanded;
+  return expandMigrationZipEntries(entries, diagnostics);
 }
 
 function folderOf(relativePath: string): string {
@@ -130,17 +74,30 @@ function classifyBenchlingCsv(
     return "features";
   }
 
-  const hasOligoCols =
-    headers.some((h) => /^(bases|sequence|oligo sequence|primer sequence)$/.test(h)) &&
-    (headers.some((h) => /tm|melting|length|oligo|primer/.test(h)) ||
-      !headers.some((h) => /^(resistance|backbone|strain|sequence verified)$/.test(h)));
+  const hasSeqCol = headers.some((h) =>
+    /^(bases|sequence|oligo sequence|primer sequence|sequence\s*\(.*)$/.test(h)
+  );
+  const hasPlasmidCollectionCol = headers.some((h) =>
+    /^(resistance|backbone|strain|sequence verified)$/.test(h)
+  );
+  const hasExplicitOligoCue = headers.some((h) => /tm|melting|oligo|primer/.test(h));
 
-  if (
-    headers.some((h) => /^(resistance|backbone|strain|sequence verified|box location)$/.test(h))
-  ) {
+  // Oligo tables frequently include `Box Location` alongside `Name,Sequence/Bases,Tm`:
+  // classify as oligos unless plasmid-specific collection columns are present.
+  if (hasSeqCol && hasExplicitOligoCue && !hasPlasmidCollectionCol) {
+    return "oligos";
+  }
+  if (hasPlasmidCollectionCol) {
     return "collection";
   }
-  if (hasOligoCols) return "oligos";
+  if (hasSeqCol && !headers.some((h) => /^box location$/.test(h))) {
+    return "oligos";
+  }
+  if (headers.some((h) => /^box location$/.test(h))) {
+    // Box Location + Bases/Sequence (without plasmid columns) is still an oligo/primer box table
+    if (hasSeqCol) return "oligos";
+    return "collection";
+  }
   return "unknown";
 }
 
@@ -217,6 +174,7 @@ export function migrateBenchlingFiles(
     Array<{ filename: string; bytes: Uint8Array }>
   >();
   const metadataRows: CollectionMetadataRow[] = [];
+  const pendingCsvConstructs: ImportedConstructEntry[] = [];
 
   for (const entry of entries) {
     const ext = fileExtension(entry.relativePath);
@@ -299,10 +257,10 @@ export function migrateBenchlingFiles(
         if (kind === "collection") {
           const rows = parseCollectionTable(text);
           metadataRows.push(...rows);
-          // If the CSV itself contains sequences, also turn them into constructs
+          // Defer CSV-derived constructs until after sequence files are parsed so we never duplicate a `.gb`/`.dna` construct
           const seqConstructs = collectionRowsToConstructs(rows);
           for (const c of seqConstructs) {
-            constructs.push({
+            pendingCsvConstructs.push({
               folder,
               construct: c,
               sourceFile: entry.relativePath,
@@ -335,10 +293,29 @@ export function migrateBenchlingFiles(
         detected.format === "snapgene-prot" ||
         detected.format === "pstash" ||
         detected.format === "embl" ||
-        detected.format === "gff3"
+        detected.format === "gff3" ||
+        detected.format === "xdna" ||
+        detected.format === "geneious" ||
+        detected.format === "vector-nti" ||
+        detected.format === "sbol" ||
+        detected.format === "gcg" ||
+        detected.format === "clustal"
       ) {
         const parsed = parseMultipleConstructs(entry.bytes, entry.relativePath);
         for (const c of parsed) {
+          if (
+            (detected.format === "genbank" || detected.format === "ape") &&
+            c.sequence.length === 0 &&
+            !c.metadata.customFields?.gb_contig
+          ) {
+            diagnostics.push({
+              level: "error",
+              code: "PARSE_ERROR",
+              file: entry.relativePath,
+              message: `Truncated or incomplete GenBank record "${c.name}": missing ORIGIN sequence.`,
+            });
+            continue;
+          }
           if (folder && !c.metadata.tags.includes(`folder:${folder}`)) {
             c.metadata.tags.push(`folder:${folder}`);
           }
@@ -361,6 +338,13 @@ export function migrateBenchlingFiles(
             }
           }
         }
+      } else if (isExpectedConstructFile(entry.relativePath)) {
+        diagnostics.push({
+          level: "error",
+          code: "PARSE_ERROR",
+          file: entry.relativePath,
+          message: `Unrecognized or corrupt construct file "${entry.relativePath}" (detected format: ${detected.format}).`,
+        });
       }
     } catch (err) {
       diagnostics.push({
@@ -369,6 +353,19 @@ export function migrateBenchlingFiles(
         file: entry.relativePath,
         message: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  // Add CSV-only constructs that were NOT already imported from dedicated sequence files (.gb/.dna/.fasta)
+  if (pendingCsvConstructs.length > 0) {
+    const existingNames = new Set(
+      constructs.map((item) => item.construct.name.toLowerCase())
+    );
+    for (const csvItem of pendingCsvConstructs) {
+      const lowerName = csvItem.construct.name.toLowerCase();
+      if (existingNames.has(lowerName)) continue;
+      existingNames.add(lowerName);
+      constructs.push(csvItem);
     }
   }
 

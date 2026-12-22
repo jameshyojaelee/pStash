@@ -17,6 +17,7 @@
  */
 
 import { create } from "zustand";
+import { type SaveFileResult, saveExportFile } from "../lib/file-export";
 import {
   type Ab1TraceData,
   type BioProposal,
@@ -1029,25 +1030,12 @@ function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "construct";
 }
 
-function triggerDownload(data: string | Uint8Array, filename: string, mimeType: string): void {
-  if (typeof document === "undefined") return;
-  let blobPart: BlobPart;
-  if (typeof data === "string") {
-    blobPart = data;
-  } else {
-    const ab = new ArrayBuffer(data.byteLength);
-    new Uint8Array(ab).set(data);
-    blobPart = ab;
-  }
-  const blob = new Blob([blobPart], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+function triggerDownload(
+  data: string | Uint8Array,
+  filename: string,
+  mimeType: string,
+): Promise<SaveFileResult> {
+  return saveExportFile({ filename, content: data, mimeType });
 }
 
 const VAULT_FOLDER_SESSION_KEY = "pstash.vaultFolderPath.v1";
@@ -1601,6 +1589,7 @@ export interface WorkbenchState {
   handleSyncEvent: (event: SyncEvent) => void;
   copyToClipboard: (text: string, label?: string) => Promise<boolean>;
   resetStarterVault: () => void;
+  trimMemoryForWarning: () => void;
 }
 
 const { snapshot: persistedDocs, corrupted: corruptedStorageRecovered } =
@@ -3894,6 +3883,24 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const theme = get().theme;
     const publicationMode = get().publicationMode;
     const activeEnzymes = get().activeEnzymes;
+    const notifySave = (savePromise: Promise<SaveFileResult>, successTitle: string) => {
+      void savePromise.then((res) => {
+        if (res.status === "saved") {
+          get().addToast({
+            kind: "success",
+            title: successTitle,
+            ...(res.path ? { description: res.path } : {}),
+          });
+        } else if (res.status === "error") {
+          get().addToast({
+            kind: "error",
+            title: "Export failed",
+            description: res.error,
+          });
+        }
+      });
+    };
+    const extLabel = format === "pstash" ? "pstash.json" : format;
     try {
       if (format === "svg") {
         const svgTheme = publicationMode ? "light" : theme === "light" ? "light" : "dark";
@@ -3914,10 +3921,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 fontMono,
                 ...(publicationMode ? { maxEnzymes: 10, showScaleBar: true } : {}),
               });
-        triggerDownload(svg, `${safeName}.svg`, "image/svg+xml;charset=utf-8");
+        notifySave(
+          triggerDownload(svg, `${safeName}.svg`, "image/svg+xml;charset=utf-8"),
+          `Exported ${construct.name} (.${extLabel})`,
+        );
       } else if (format === "pdf") {
         const pdfBytes = exportConstructPdf(construct);
-        triggerDownload(pdfBytes, `${safeName}.pdf`, "application/pdf");
+        notifySave(
+          triggerDownload(pdfBytes, `${safeName}.pdf`, "application/pdf"),
+          `Exported ${construct.name} (.${extLabel})`,
+        );
       } else {
         const mapFmt: ExportFormat = format === "gb" ? "genbank" : format;
         const payload = serializeConstruct(construct, mapFmt);
@@ -3939,16 +3952,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           gff3: "text/plain;charset=utf-8",
           pstash: "application/json;charset=utf-8",
         };
-        triggerDownload(
-          payload,
-          `${safeName}${extMap[format]}`,
-          mimeMap[format],
+        notifySave(
+          triggerDownload(
+            payload,
+            `${safeName}${extMap[format]}`,
+            mimeMap[format],
+          ),
+          `Exported ${construct.name} (.${extLabel})`,
         );
       }
-      get().addToast({
-        kind: "success",
-        title: `Exported ${construct.name} (.${format === "pstash" ? "pstash.json" : format})`,
-      });
     } catch (err) {
       get().addToast({
         kind: "error",
@@ -4247,15 +4259,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       notes: state.notes,
       activeNoteId: state.activeNoteId,
     };
-    triggerDownload(
+    const summary = `${state.constructs.length} constructs · ${state.oligos.length} oligos · ${state.notes.length} notes`;
+    void triggerDownload(
       JSON.stringify(payload, null, 2),
       `pstash-workspace-backup-${new Date().toISOString().slice(0, 10)}.json`,
       "application/json;charset=utf-8",
-    );
-    state.addToast({
-      kind: "success",
-      title: "Exported Workspace JSON Backup",
-      description: `${state.constructs.length} constructs · ${state.oligos.length} oligos · ${state.notes.length} notes`,
+    ).then((res) => {
+      if (res.status === "saved") {
+        state.addToast({
+          kind: "success",
+          title: "Exported Workspace JSON Backup",
+          description: res.path ? `${res.path} · ${summary}` : summary,
+        });
+      } else if (res.status === "error") {
+        state.addToast({
+          kind: "error",
+          title: "Export failed",
+          description: res.error,
+        });
+      }
     });
   },
 
@@ -4738,6 +4760,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       kind: "info",
       title: "Reset workspace to starter plasmids",
       description: "Previous snapshot backed up locally for recovery.",
+    });
+  },
+
+  trimMemoryForWarning: () => {
+    const state = get();
+    const keepId = state.activeConstructId;
+    const nextTraces: Record<string, StoredVerificationEvidence> =
+      keepId && state.loadedTracesByConstruct[keepId]
+        ? { [keepId]: state.loadedTracesByConstruct[keepId] }
+        : {};
+    set({
+      undoStack: state.undoStack.slice(-5),
+      redoStack: [],
+      loadedTracesByConstruct: nextTraces,
     });
   },
 }));

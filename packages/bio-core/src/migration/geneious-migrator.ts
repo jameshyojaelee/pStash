@@ -11,7 +11,7 @@ import { detectFormat } from "../parsers/detect";
 import { parseGeneiousDetailed } from "../parsers/legacy-formats";
 import { parseMultipleConstructs } from "../parsers/universal";
 import { decodeUtf8, fileExtension, fileStem, makeSlugId } from "../parsers/utils";
-import { canonicalizeEnzymeList, sanitizeZipEntryPath } from "./archive-utils";
+import { canonicalizeEnzymeList, isExpectedConstructFile, sanitizeZipEntryPath } from "./archive-utils";
 import type {
   CustomEnzymeSet,
   ImportedConstructEntry,
@@ -53,8 +53,19 @@ export function migrateGeneiousFiles(
       // 1. Native .geneious ZIP+XML archive
       if (detected.format === "geneious" || ext === ".geneious") {
         const docs = parseGeneiousDetailed(entry.bytes, entry.relativePath);
+        if (docs.length === 0) {
+          diagnostics.push({
+            level: "error",
+            code: "PARSE_ERROR",
+            file: entry.relativePath,
+            message: `No valid documents could be parsed from Geneious archive "${entry.relativePath}".`,
+          });
+        }
         for (const doc of docs) {
-          const combinedFolder = [baseFolder, doc.folder].filter(Boolean).join("/");
+          const combinedFolder =
+            doc.sourceEntry === entry.relativePath
+              ? doc.folder
+              : [baseFolder, doc.folder].filter(Boolean).join("/");
           if (doc.isOligoDocument) {
             oligos.push({
               id: makeSlugId("gen-oligo", doc.construct.name, oligos.length),
@@ -173,6 +184,13 @@ export function migrateGeneiousFiles(
             originalFormat: detected.format,
           });
         }
+      } else if (isExpectedConstructFile(entry.relativePath)) {
+        diagnostics.push({
+          level: "error",
+          code: "PARSE_ERROR",
+          file: entry.relativePath,
+          message: `Unrecognized or corrupt construct file "${entry.relativePath}" (detected format: ${detected.format}).`,
+        });
       }
     } catch (err) {
       diagnostics.push({

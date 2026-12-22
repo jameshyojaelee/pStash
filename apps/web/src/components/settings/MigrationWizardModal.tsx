@@ -136,10 +136,18 @@ export const MigrationWizardModal: React.FC = () => {
 
   const platform = detectPlatform();
   const platformLabel =
-    platform === "darwin" ? "macOS" : platform === "win32" ? "Windows" : "Linux";
+    platform === "darwin"
+      ? "macOS"
+      : platform === "win32"
+        ? "Windows"
+        : platform === "ipados"
+          ? "iPadOS"
+          : platform === "ios"
+            ? "iOS"
+            : "Linux";
 
   const osPaths =
-    platform === "linux"
+    platform !== "darwin" && platform !== "win32"
       ? LINUX_FALLBACK_PATHS
       : source === "snapgene" || source === "ape" || source === "geneious"
         ? KnownAppPaths[source][platform]

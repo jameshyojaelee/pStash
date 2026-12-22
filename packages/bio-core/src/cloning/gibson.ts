@@ -54,7 +54,7 @@ function selectOptimalOverlap(
   targetTm: number,
   thermo: ThermoParams,
 ): Omit<JunctionOverlapSpec, "leftIdx" | "rightIdx"> {
-  const maxPossible = Math.min(40, leftSeq.length * 2, rightSeq.length * 2);
+  const maxPossible = Math.min(40, leftSeq.length + rightSeq.length);
   const minAllowed = Math.min(15, maxPossible);
   const warnings: string[] = [];
 
@@ -234,18 +234,70 @@ export function cloneGibsonAssembly(options: ExtendedGibsonOptions): CloningResu
     assembledPartsOffsets.push(offset);
     assembledSeq += ep.sequence;
 
-    remappedFeatures.push(
-      ...remapFeaturesFromSpan(
-        ep.part.construct,
-        ep.parentStart,
-        ep.parentEnd,
-        ep.sequence.length,
-        ep.wrapsOrigin,
-        ep.reversed,
-        offset,
-        `p${i + 1}`,
-      ),
+    const partFeatures = remapFeaturesFromSpan(
+      ep.part.construct,
+      ep.parentStart,
+      ep.parentEnd,
+      ep.sequence.length,
+      ep.wrapsOrigin,
+      ep.reversed,
+      offset,
+      `p${i + 1}`,
     );
+
+    // When a full circular construct is linearized at coordinate 0 and assembled with other
+    // fragments, any feature that wrapped across origin 0 in that parent is physically split
+    // by the inserted fragments at coordinate 0 (not spliced across them as an intron).
+    const isLinearizedFullCircular =
+      numParts > 1 &&
+      ep.part.construct.topology === "circular" &&
+      !ep.wrapsOrigin &&
+      ep.parentStart === 0 &&
+      ep.parentEnd === ep.part.construct.sequence.length;
+
+    if (isLinearizedFullCircular) {
+      const parentOriginWrapIds = new Set<string>();
+      for (const origFeat of ep.part.construct.features) {
+        const hasWrapSeg = origFeat.segments.some((s) => s.start > s.end);
+        const touchesBothEnds =
+          origFeat.segments.length >= 2 &&
+          origFeat.segments.some((s) => s.end === ep.part.construct.sequence.length) &&
+          origFeat.segments.some((s) => s.start === 0);
+        if (hasWrapSeg || touchesBothEnds) {
+          parentOriginWrapIds.add(`${origFeat.id}-p${i + 1}`);
+        }
+      }
+      for (const feat of partFeatures) {
+        if (parentOriginWrapIds.has(feat.id) && feat.segments.length >= 2) {
+          const partEnd = offset + ep.sequence.length;
+          const tailSegs = feat.segments.filter((s) => s.end === partEnd || s.start >= offset + Math.floor(ep.sequence.length / 2));
+          const headSegs = feat.segments.filter((s) => !tailSegs.includes(s));
+          if (tailSegs.length > 0 && headSegs.length > 0) {
+            remappedFeatures.push(
+              {
+                ...feat,
+                id: `${feat.id}-frag1`,
+                name: `${feat.name} (fragment 1)`,
+                segments: tailSegs,
+              },
+              {
+                ...feat,
+                id: `${feat.id}-frag2`,
+                name: `${feat.name} (fragment 2)`,
+                segments: headSegs,
+              },
+            );
+            warnings.push(
+              `Origin-wrapping feature "${feat.name}" on "${ep.label}" was split across the assembly junction at coordinate 0.`,
+            );
+            continue;
+          }
+        }
+        remappedFeatures.push(feat);
+      }
+    } else {
+      remappedFeatures.push(...partFeatures);
+    }
     remappedPrimers.push(
       ...remapPrimersFromSpan(
         ep.part.construct,
@@ -445,6 +497,36 @@ export function cloneGibsonAssembly(options: ExtendedGibsonOptions): CloningResu
       metricLabel: `Overlap Tm (${ov.overlapLength} bp)`,
       warnings: jWarnings,
     });
+  }
+
+  // Screen for cross-junction homology / repeated overlaps that risk mis-assembly or part deletion
+  for (let i = 0; i < overlapSpecs.length; i++) {
+    const seqI = overlapSpecs[i].overlapSeq.toUpperCase();
+    const rcSeqI = reverseComplement(seqI, false);
+    for (let j = i + 1; j < overlapSpecs.length; j++) {
+      const seqJ = overlapSpecs[j].overlapSeq.toUpperCase();
+      const minLen = Math.min(seqI.length, seqJ.length);
+      if (minLen < 10) continue;
+
+      let repeatFound = seqI === seqJ || rcSeqI === seqJ;
+      if (!repeatFound) {
+        const probeLen = Math.min(12, Math.max(10, Math.ceil(minLen * 0.75)));
+        for (let k = 0; k <= seqI.length - probeLen; k++) {
+          const sub = seqI.slice(k, k + probeLen);
+          if (seqJ.includes(sub) || seqJ.includes(reverseComplement(sub, false))) {
+            repeatFound = true;
+            break;
+          }
+        }
+      }
+
+      if (repeatFound) {
+        const msg = `Cross-junction repeat/homology between junction ${i + 1} (${extractedParts[overlapSpecs[i].leftIdx].label} -> ${extractedParts[overlapSpecs[i].rightIdx].label}) and junction ${j + 1} (${extractedParts[overlapSpecs[j].leftIdx].label} -> ${extractedParts[overlapSpecs[j].rightIdx].label}); risk of mis-assembly or part deletion.`;
+        warnings.push(msg);
+        junctions[i].warnings.push(msg);
+        junctions[j].warnings.push(msg);
+      }
+    }
   }
 
   const productId = makeUniqueId("construct-gib");
