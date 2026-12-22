@@ -302,7 +302,7 @@ export const SettingsModal: React.FC = () => {
   const fontRadioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const titleId = useId();
 
-  useModalFocusTrap(isOpen && !confirmResetOpen, dialogRef, () => setOpen(false));
+  useModalFocusTrap(isOpen, dialogRef, () => setOpen(false), { paused: confirmResetOpen });
 
   const refreshAgentDetection = useCallback(async () => {
     const invoke = getTauriInvoke();
