@@ -30,7 +30,8 @@ import {
   translateDna,
 } from "@pstash/bio-core";
 import { requireOnline, workbenchFetch } from "./offline";
-import { getTauriInvoke } from "../components/common";
+// Not from "../components/common": its index loads the workbench store, which needs this file first.
+import { getTauriInvoke } from "../components/common/platform";
 
 export type AiProviderMode =
   | "local_deterministic"
