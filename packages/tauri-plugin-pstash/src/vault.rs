@@ -359,25 +359,6 @@ fn collect_entries(
     Ok(())
 }
 
-/// Updates the active OSI Vault root path (creating the directory if needed).
-#[tauri::command]
-pub async fn vault_set_root(
-    scope: State<'_, MobileVaultScope>,
-    root_path: String,
-) -> Result<String, String> {
-    let trimmed = root_path.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("Vault root path cannot be empty".to_string());
-    }
-    let scope_clone = scope.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        let resolved = scope_clone.set_root(PathBuf::from(trimmed))?;
-        Ok(resolved.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|e| format!("Vault set-root task failed: {}", e))?
-}
-
 pub fn vault_read_dir_scoped(
     scope: &MobileVaultScope,
     root_path: Option<String>,

@@ -14,8 +14,11 @@ import type {
   BaseChannel,
   MixedPeakCall,
   MixedPeakSummary,
+  TargetInterval,
+  TargetIntervalCoverage,
   VariantCall,
   VerificationReport,
+  VerificationScope,
 } from "../types/alignment";
 import { alignPairwise, createReferenceKmerIndex } from "./pairwise";
 import {
@@ -338,8 +341,19 @@ export interface SangerVerifyOptions extends AlignmentOptions {
   minTrimmedLength?: number;
   /** Minimum percent identity for an aligned trace to be accepted (default: 70). */
   minIdentityPercent?: number;
-  /** Minimum % of construct covered to pass (default: 0; requires at least 1 aligned base). */
+  /**
+   * Minimum % of the verification scope covered at >= 1x depth to pass.
+   * Defaults to `100` (100% of declared `targetIntervals`, or 100% of whole construct).
+   * Even when explicitly overridden, verification never passes with 0 covered bases.
+   */
   minCoveragePercent?: number;
+  /** Optional 0-indexed half-open intervals to verify (e.g. insert or junction regions). */
+  targetIntervals?: TargetInterval[];
+  /**
+   * Explicit verification scope (inferred as `"target_intervals"` if `targetIntervals`
+   * is non-empty, otherwise `"whole_construct"`).
+   */
+  verificationScope?: VerificationScope;
 }
 
 export interface TraceMixedPeakCall extends MixedPeakCall {
@@ -354,6 +368,14 @@ export interface SangerVerificationReport extends VerificationReport {
   verifiedPercent: number;
   /** Construct-level verification status ready for `Construct.metadata.inventory.sequenceVerified`. */
   verificationStatus: VerificationStatus;
+  /** Effective verification scope evaluated (`"whole_construct"` or `"target_intervals"`). */
+  verificationScope: VerificationScope;
+  /** Minimum coverage percentage threshold actually applied (0-100). */
+  minCoveragePercentApplied: number;
+  /** Coverage % across the verification scope (equals `coveragePercent` for whole construct, or exact % of declared `targetIntervals` covered >= 1x). */
+  targetCoveragePercent: number;
+  /** Per-interval coverage breakdown when `verificationScope === "target_intervals"`. */
+  targetIntervalCoverage?: TargetIntervalCoverage[];
   /** Heterozygous / mixed-peak summary across evaluated Sanger trace(s). */
   mixedPeaks?: Omit<MixedPeakSummary, "peaks"> & { peaks: TraceMixedPeakCall[] };
   /** Per-trace mixed-peak summaries keyed by trace index order. */
@@ -494,7 +516,15 @@ export function verifySangerTraces(
   const retrimWithMott = options.retrimWithMott ?? true;
   const minTrimmedLength = options.minTrimmedLength ?? 15;
   const minIdentityPercent = options.minIdentityPercent ?? 70;
-  const minCoveragePercent = options.minCoveragePercent ?? 0;
+  const rawMinCoverage = options.minCoveragePercent ?? 100;
+  const minCoveragePercentApplied = Number.isFinite(rawMinCoverage)
+    ? Math.max(0, Math.min(100, rawMinCoverage))
+    : 100;
+  const verificationScope: VerificationScope =
+    options.verificationScope ??
+    (options.targetIntervals && options.targetIntervals.length > 0
+      ? "target_intervals"
+      : "whole_construct");
 
   const refIndex = createReferenceKmerIndex(reference.sequence, circular, 11);
   const codingFeatures = indexCodingFeatures(reference);
@@ -793,6 +823,82 @@ export function verifySangerTraces(
   const verifiedPercent =
     refLen > 0 ? Math.round((verifiedBases / refLen) * 10000) / 100 : 0;
 
+  let targetCoveragePercent = coveragePercent;
+  let targetCoveredBases = coveredBases;
+  let targetTotalBases = refLen;
+  let targetIntervalCoverage: TargetIntervalCoverage[] | undefined;
+
+  if (verificationScope === "target_intervals") {
+    const intervals = options.targetIntervals ?? [];
+    const targetMask = new Uint8Array(refLen);
+    targetIntervalCoverage = intervals.map((interval) => {
+      const rawStart = Number.isFinite(interval.start) ? Math.floor(interval.start) : 0;
+      const rawEnd = Number.isFinite(interval.end) ? Math.floor(interval.end) : 0;
+      const clampedStart = Math.max(0, Math.min(refLen, rawStart));
+      const clampedEnd = Math.max(0, Math.min(refLen, rawEnd));
+
+      const ranges: Array<{ s: number; e: number }> =
+        circular && refLen > 0 && rawStart > rawEnd && clampedEnd > 0
+          ? [
+              { s: clampedStart, e: refLen },
+              { s: 0, e: clampedEnd },
+            ]
+          : [{ s: clampedStart, e: Math.max(clampedStart, clampedEnd) }];
+
+      let intervalLen = 0;
+      let intervalCovered = 0;
+      const uncoveredIntervals: Array<{ start: number; end: number }> = [];
+
+      for (const { s, e } of ranges) {
+        intervalLen += e - s;
+        let runStart = -1;
+        for (let p = s; p < e; p++) {
+          targetMask[p] = 1;
+          if (coverageByBase[p] > 0) {
+            intervalCovered++;
+            if (runStart !== -1) {
+              uncoveredIntervals.push({ start: runStart, end: p });
+              runStart = -1;
+            }
+          } else if (runStart === -1) {
+            runStart = p;
+          }
+        }
+        if (runStart !== -1) {
+          uncoveredIntervals.push({ start: runStart, end: e });
+        }
+      }
+
+      const intervalCovPct =
+        intervalLen > 0 ? Math.round((intervalCovered / intervalLen) * 10000) / 100 : 0;
+
+      return {
+        start: clampedStart,
+        end: circular && rawStart > rawEnd && clampedEnd > 0 ? clampedEnd : Math.max(clampedStart, clampedEnd),
+        ...(interval.label !== undefined ? { label: interval.label } : {}),
+        coveredBases: intervalCovered,
+        length: intervalLen,
+        coveragePercent: intervalCovPct,
+        uncoveredIntervals,
+      };
+    });
+
+    targetTotalBases = 0;
+    targetCoveredBases = 0;
+    for (let p = 0; p < refLen; p++) {
+      if (targetMask[p] === 1) {
+        targetTotalBases++;
+        if (coverageByBase[p] > 0) {
+          targetCoveredBases++;
+        }
+      }
+    }
+    targetCoveragePercent =
+      targetTotalBases > 0
+        ? Math.round((targetCoveredBases / targetTotalBases) * 10000) / 100
+        : 0;
+  }
+
   const mixedPeaksByTrace = traces.map((trace, tIdx) => {
     const trim = computedTrims[tIdx];
     const traceId = traceIds[tIdx] || trace.sampleName || trace.fileName || `sanger-${tIdx + 1}`;
@@ -891,13 +997,17 @@ export function verifySangerTraces(
   let verificationStatus: VerificationStatus;
   let passed: boolean;
 
-  if (acceptedReads === 0 || coveredBases === 0 || coveragePercent < minCoveragePercent) {
+  if (acceptedReads === 0 || coveredBases === 0 || targetCoveredBases === 0) {
     status = "insufficient_coverage";
-    verificationStatus = "unverified";
+    verificationStatus = "insufficient_coverage";
     passed = false;
   } else if (variants.length > 0 || hasSevereMixedPeaks) {
     status = "mismatches";
     verificationStatus = "mismatches";
+    passed = false;
+  } else if (targetCoveragePercent < minCoveragePercentApplied) {
+    status = "insufficient_coverage";
+    verificationStatus = "insufficient_coverage";
     passed = false;
   } else {
     status = "verified";
@@ -907,7 +1017,10 @@ export function verifySangerTraces(
 
   let summary: string;
   if (status === "verified") {
-    summary = `100% identity across ${coveredBases.toLocaleString()} bp (${coveragePercent}% of ${refLen.toLocaleString()} bp; ${acceptedReads}/${traces.length} traces passed)`;
+    summary =
+      verificationScope === "target_intervals"
+        ? `100% identity across target intervals (${targetCoveredBases.toLocaleString()}/${targetTotalBases.toLocaleString()} bp, ${targetCoveragePercent}% target cov; ${coveragePercent}% whole construct; ${acceptedReads}/${traces.length} traces passed)`
+        : `100% identity across ${coveredBases.toLocaleString()} bp (${coveragePercent}% of ${refLen.toLocaleString()} bp; ${acceptedReads}/${traces.length} traces passed)`;
   } else if (status === "mismatches") {
     if (hasSevereMixedPeaks) {
       const mixedNote =
@@ -924,7 +1037,10 @@ export function verifySangerTraces(
       summary = `${variants.length} variant${variants.length === 1 ? "" : "s"} detected across ${coveredBases.toLocaleString()} bp (${acceptedReads}/${traces.length} traces aligned)`;
     }
   } else {
-    summary = `Insufficient coverage (${coveragePercent}%, ${acceptedReads}/${traces.length} traces aligned)`;
+    summary =
+      verificationScope === "target_intervals"
+        ? `Insufficient target interval coverage (${targetCoveragePercent}% < ${minCoveragePercentApplied}% required across ${targetIntervalCoverage?.length ?? 0} interval(s); ${acceptedReads}/${traces.length} traces aligned)`
+        : `Insufficient coverage (${coveragePercent}% < ${minCoveragePercentApplied}% required, ${acceptedReads}/${traces.length} traces aligned)`;
   }
 
   return {
@@ -935,6 +1051,10 @@ export function verifySangerTraces(
     passed,
     status,
     verificationStatus,
+    verificationScope,
+    minCoveragePercentApplied,
+    targetCoveragePercent,
+    ...(targetIntervalCoverage !== undefined ? { targetIntervalCoverage } : {}),
     coveragePercent,
     verifiedPercent,
     coverageByBase,

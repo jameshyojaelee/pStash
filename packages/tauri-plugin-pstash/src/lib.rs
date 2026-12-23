@@ -114,7 +114,6 @@ pub fn init<R: Runtime>() -> tauri::plugin::TauriPlugin<R> {
         })
         .invoke_handler(tauri::generate_handler![
             proxy::api_proxy_request,
-            vault::vault_set_root,
             vault::vault_list,
             vault::vault_read_dir,
             vault::vault_read_file,
@@ -174,5 +173,19 @@ mod tests {
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
         assert!(json.get("isMobile").is_some(), "expected camelCase isMobile field");
         assert!(json.get("is_mobile").is_none(), "unexpected snake_case is_mobile field");
+    }
+
+    #[test]
+    fn default_permissions_do_not_expose_vault_set_root() {
+        let default_toml = include_str!("../permissions/default.toml");
+        assert!(
+            !default_toml.contains("allow-vault-set-root"),
+            "default.toml must not grant webview permission to override vault root"
+        );
+        let build_rs = include_str!("../build.rs");
+        assert!(
+            !build_rs.contains("vault_set_root"),
+            "build.rs must not expose vault_set_root as a webview command"
+        );
     }
 }

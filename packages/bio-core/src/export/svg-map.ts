@@ -9,17 +9,140 @@
  * restriction enzyme cut ticks, and bp scale bars.
  */
 
-import type { Construct, Feature } from "../types/construct";
+import type { Construct, Feature, FeatureType } from "../types/construct";
 import type { CutSite, GelSimulationResult } from "../types/enzymes";
 import { findRestrictionSites } from "../enzymes/digest";
 import { gcContent } from "../sequence/iupac";
 
 export type SvgTheme = "light" | "dark";
+export type SvgPalette = "okabe-ito" | "feature";
+
+/**
+ * Canonical Okabe-Ito colorblind-safe categorical palette (OSI v2 publication standard).
+ */
+export const OKABE_ITO_PALETTE = [
+  "#E69F00",
+  "#56B4E9",
+  "#009E73",
+  "#F0E442",
+  "#0072B2",
+  "#D55E00",
+  "#CC79A7",
+  "#000000",
+] as const;
+
+const OKABE_ITO_FEATURE_TYPE_INDEX: Readonly<Partial<Record<FeatureType, number>>> = {
+  rep_origin: 0,
+  oriT: 0,
+  terminator: 1,
+  polyA_signal: 1,
+  promoter: 2,
+  enhancer: 2,
+  regulatory: 2,
+  RBS: 3,
+  operator: 3,
+  primer_bind: 3,
+  gRNA: 3,
+  sgRNA_scaffold: 3,
+  CDS: 4,
+  gene: 4,
+  exon: 4,
+  resistance: 5,
+  reporter: 6,
+  tag: 6,
+  signal_peptide: 6,
+  linker: 6,
+};
+
+function resolveFeatureFillColor(
+  feature: Feature,
+  index: number,
+  palette: SvgPalette,
+): string {
+  if (palette === "feature") {
+    return sanitizeSvgColor(feature.color);
+  }
+  const mappedIdx = OKABE_ITO_FEATURE_TYPE_INDEX[feature.type];
+  if (mappedIdx !== undefined) {
+    return OKABE_ITO_PALETTE[mappedIdx];
+  }
+  // Deterministic categorical assignment over chromatic Okabe-Ito entries (0..6)
+  let hash = 0;
+  for (let i = 0; i < feature.type.length; i++) {
+    hash = ((hash * 31) + feature.type.charCodeAt(i)) >>> 0;
+  }
+  return OKABE_ITO_PALETTE[(hash + index) % 7];
+}
+
+function pxToMm(px: number): number {
+  return Math.round(((px / 96) * 25.4) * 100) / 100;
+}
+
+function resolveDimensionMm(explicitMm: number | undefined, fallbackPx: number): number {
+  if (explicitMm !== undefined && Number.isFinite(explicitMm) && explicitMm > 0) {
+    return Math.round(explicitMm * 100) / 100;
+  }
+  return pxToMm(fallbackPx);
+}
+
+function sanitizeSvgIdToken(raw: string, fallback: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+function allocateUniqueFeatureSvgId(
+  feature: Feature,
+  index: number,
+  usedIds: Set<string>,
+): string {
+  const token = sanitizeSvgIdToken(feature.id || feature.name || `f${index}`, `f${index}`);
+  const base = `pstash-feat-${token}`;
+  if (!usedIds.has(base)) {
+    usedIds.add(base);
+    return base;
+  }
+  let suffix = 2;
+  while (usedIds.has(`${base}-${suffix}`)) {
+    suffix++;
+  }
+  const unique = `${base}-${suffix}`;
+  usedIds.add(unique);
+  return unique;
+}
+
+function buildFeatureOsiAttrs(
+  feature: Feature,
+  index: number,
+  bpStart: number,
+  bpEnd: number,
+  usedIds: Set<string>,
+): string {
+  const svgId = allocateUniqueFeatureSvgId(feature, index, usedIds);
+  const refId = feature.id || sanitizeSvgIdToken(feature.name || `f${index}`, `f${index}`);
+  return [
+    `id="${svgId}"`,
+    `data-osi-ref="${escapeXml(`pstash:feature:${refId}`)}"`,
+    `data-feature-name="${escapeXml(feature.name)}"`,
+    `data-feature-type="${escapeXml(feature.type)}"`,
+    `data-bp-start="${bpStart}"`,
+    `data-bp-end="${bpEnd}"`,
+  ].join(" ");
+}
 
 export interface CircularMapSvgOptions {
   width?: number;
   height?: number;
+  /** Physical width in millimeters for OSI v2 publication metadata (default: derived from `width` at 96 dpi). */
+  widthMm?: number;
+  /** Physical height in millimeters for OSI v2 publication metadata (default: derived from `height` at 96 dpi). */
+  heightMm?: number;
   theme?: SvgTheme;
+  /** Feature color palette mode: `"okabe-ito"` (colorblind-safe default) or `"feature"` (raw feature colors). */
+  palette?: SvgPalette;
   /** Explicit restriction enzyme names to display (default: unique common cutters). */
   enzymes?: string[];
   /** Show restriction enzyme cut ticks & labels (default: true). */
@@ -41,7 +164,13 @@ export interface CircularMapSvgOptions {
 export interface LinearMapSvgOptions {
   width?: number;
   height?: number;
+  /** Physical width in millimeters for OSI v2 publication metadata (default: derived from `width` at 96 dpi). */
+  widthMm?: number;
+  /** Physical height in millimeters for OSI v2 publication metadata (default: derived from `height` at 96 dpi). */
+  heightMm?: number;
   theme?: SvgTheme;
+  /** Feature color palette mode: `"okabe-ito"` (colorblind-safe default) or `"feature"` (raw feature colors). */
+  palette?: SvgPalette;
   enzymes?: string[];
   showEnzymes?: boolean;
   maxEnzymes?: number;
@@ -362,7 +491,10 @@ export function exportCircularMapSvg(
 ): string {
   const width = options.width ?? 840;
   const height = options.height ?? 720;
+  const widthMm = resolveDimensionMm(options.widthMm, width);
+  const heightMm = resolveDimensionMm(options.heightMm, height);
   const themeKey: SvgTheme = options.theme ?? "light";
+  const palette: SvgPalette = options.palette ?? "okabe-ito";
   const t = THEMES[themeKey];
   const fontSans = sanitizeSvgCssFont(options.fontSans ?? options.fontFamily, DEFAULT_FONT_SANS);
   const fontMono = sanitizeSvgCssFont(options.fontMono, DEFAULT_FONT_MONO);
@@ -382,7 +514,7 @@ export function exportCircularMapSvg(
 
   const svg: string[] = [];
   svg.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
   );
   svg.push(
     `  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`,
@@ -452,6 +584,7 @@ export function exportCircularMapSvg(
   }
 
   const labelCandidates: LabelCandidate[] = [];
+  const usedFeatureIds = new Set<string>();
 
   svg.push(`  <g class="features">`);
   featureSpans.forEach((fs, idx) => {
@@ -461,7 +594,10 @@ export function exportCircularMapSvg(
     const outerR = innerR + effTrackHeight;
     const startAng = bpToAngle(fs.start, seqLen);
     const endAng = bpToAngle(fs.end, seqLen);
-    const fill = sanitizeSvgColor(f.color);
+    const fill = resolveFeatureFillColor(f, idx, palette);
+    const bpStart = f.segments[0].start;
+    const bpEnd = f.segments[f.segments.length - 1].end;
+    const osiAttrs = buildFeatureOsiAttrs(f, idx, bpStart, bpEnd, usedFeatureIds);
 
     if (fs.isCaret) {
       const tip = polarToCartesian(cx, cy, innerR, startAng);
@@ -476,12 +612,12 @@ export function exportCircularMapSvg(
       const caretPath = `M ${tip.x.toFixed(2)} ${tip.y.toFixed(2)} L ${leftX.toFixed(2)} ${leftY.toFixed(2)} L ${rightX.toFixed(2)} ${rightY.toFixed(2)} Z`;
 
       svg.push(
-        `    <path d="${caretPath}" data-caret="true" fill="${escapeXml(fill)}" fill-opacity="0.92" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start}^${fs.start + 1})</title></path>`,
+        `    <path d="${caretPath}" data-caret="true" ${osiAttrs} fill="${escapeXml(fill)}" fill-opacity="0.92" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start}^${fs.start + 1})</title></path>`,
       );
     } else {
       const pathD = buildCircularArrowPath(cx, cy, innerR, outerR, startAng, endAng, f.strand);
       svg.push(
-        `    <path d="${pathD}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start + 1}..${fs.end > seqLen ? fs.end - seqLen : fs.end})</title></path>`,
+        `    <path d="${pathD}" ${osiAttrs} fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.9"><title>${escapeXml(f.name)} (${fs.start + 1}..${fs.end > seqLen ? fs.end - seqLen : fs.end})</title></path>`,
       );
     }
 
@@ -628,6 +764,7 @@ export function exportLinearMapSvg(
 ): string {
   const width = options.width ?? 920;
   const themeKey: SvgTheme = options.theme ?? "light";
+  const palette: SvgPalette = options.palette ?? "okabe-ito";
   const t = THEMES[themeKey];
   const fontSans = sanitizeSvgCssFont(options.fontSans ?? options.fontFamily, DEFAULT_FONT_SANS);
   const fontMono = sanitizeSvgCssFont(options.fontMono, DEFAULT_FONT_MONO);
@@ -707,10 +844,12 @@ export function exportLinearMapSvg(
   const featuresTopY = backboneY + 26;
   const autoHeight = featuresTopY + numTracks * (trackH + trackGap) + 46;
   const height = options.height ?? Math.max(240, autoHeight);
+  const widthMm = resolveDimensionMm(options.widthMm, width);
+  const heightMm = resolveDimensionMm(options.heightMm, height);
 
   const svg: string[] = [];
   svg.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
   );
   svg.push(`  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
@@ -766,6 +905,7 @@ export function exportLinearMapSvg(
   }
 
   // Directional feature arrows
+  const usedFeatureIds = new Set<string>();
   svg.push(`  <g class="features">`);
   featureItems.forEach((fi, idx) => {
     const f = fi.feature;
@@ -775,7 +915,8 @@ export function exportLinearMapSvg(
     const y = featuresTopY + tracks[idx] * (trackH + trackGap);
     const h = trackH;
     const headW = Math.min(11, w * 0.35);
-    const fill = sanitizeSvgColor(f.color);
+    const fill = resolveFeatureFillColor(f, idx, palette);
+    const osiAttrs = buildFeatureOsiAttrs(f, idx, fi.origStart, fi.origEnd, usedFeatureIds);
 
     const drawForwardTip = f.strand === 1 && fi.wrappedPart !== "tail";
     const drawReverseTip = f.strand === -1 && fi.wrappedPart !== "head";
@@ -813,22 +954,25 @@ export function exportLinearMapSvg(
       : fi.wrappedPart
         ? `${fi.origStart + 1}..${fi.origEnd} (wraps origin)`
         : `${fi.start + 1}..${fi.end}`;
+    const insideTextFill = fill.toUpperCase() === "#F0E442" ? "#0F172A" : "#FFFFFF";
 
     svg.push(
-      `    <polygon points="${points}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.8"><title>${escapeXml(label)} (${titleCoords})</title></polygon>`,
+      `    <g class="feature-item" ${osiAttrs}>`,
+      `      <polygon points="${points}" fill="${escapeXml(fill)}" fill-opacity="0.88" stroke="${t.bg}" stroke-width="0.8"><title>${escapeXml(label)} (${titleCoords})</title></polygon>`,
     );
 
     if (fitsInside) {
       svg.push(
-        `    <text x="${(x1 + w / 2).toFixed(1)}" y="${(y + h / 2 + 3.5).toFixed(1)}" font-size="10.5" font-weight="600" fill="#FFFFFF" text-anchor="middle">${escapeXml(label)}</text>`,
+        `      <text x="${(x1 + w / 2).toFixed(1)}" y="${(y + h / 2 + 3.5).toFixed(1)}" font-size="10.5" font-weight="600" fill="${insideTextFill}" text-anchor="middle">${escapeXml(label)}</text>`,
       );
     } else {
       const labelX = x1 + w + 5 < width - padX - 40 ? x1 + w + 5 : Math.max(padX, x1 - 5);
       const anchor = x1 + w + 5 < width - padX - 40 ? "start" : "end";
       svg.push(
-        `    <text x="${labelX.toFixed(1)}" y="${(y + h / 2 + 3.5).toFixed(1)}" font-size="10.5" font-weight="600" fill="${t.textPrimary}" text-anchor="${anchor}">${escapeXml(label)}</text>`,
+        `      <text x="${labelX.toFixed(1)}" y="${(y + h / 2 + 3.5).toFixed(1)}" font-size="10.5" font-weight="600" fill="${t.textPrimary}" text-anchor="${anchor}">${escapeXml(label)}</text>`,
       );
     }
+    svg.push(`    </g>`);
   });
   svg.push(`  </g>`);
 

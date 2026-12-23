@@ -1,6 +1,5 @@
 const COMMANDS: &[&str] = &[
     "api_proxy_request",
-    "vault_set_root",
     "vault_list",
     "vault_read_dir",
     "vault_read_file",

@@ -327,8 +327,10 @@ describe("pStash Wet-Lab End-to-End Integration Benchmarks", () => {
       ),
     ).toBe(true);
 
-    // 4b. Verifying the same Sanger traces against the BFP mutant construct returns "verified"
-    const vsMutant = verifySangerTraces(sdm.construct, sangerTraces);
+    // 4b. Verifying the same Sanger traces against the BFP mutant construct returns "verified" across the sequenced SDM window
+    const vsMutant = verifySangerTraces(sdm.construct, sangerTraces, {
+      targetIntervals: [{ start: egfpStart - 60, end: egfpStart + 540, label: "eGFP SDM region" }],
+    });
     expect(vsMutant.passed).toBe(true);
     expect(vsMutant.status).toBe("verified");
     expect(vsMutant.verificationStatus).toBe("verified");

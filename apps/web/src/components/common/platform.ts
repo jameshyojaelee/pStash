@@ -1,5 +1,5 @@
 /**
- * Centralized platform detection, OSI iOS/iPadOS mobile bridge & shortcut label formatting.
+ * Centralized platform detection, OSI Desktop/Mobile host bridge & shortcut label formatting.
  */
 
 import { requireOnline } from "../../lib/offline";
@@ -15,10 +15,12 @@ export interface SafeAreaInsets {
   left: number;
 }
 
+export type OsiHostPlatform = "macos" | "windows" | "linux" | "ios" | "ipados";
+
 export interface OsiHostContext {
   readonly schemaVersion: 1;
   readonly hostVersion: string;
-  readonly platform: "ios" | "ipados";
+  readonly platform: OsiHostPlatform;
   readonly studioSlug: string;
   readonly vaultRoot: string;
   readonly safeAreaInsets: SafeAreaInsets;
@@ -115,8 +117,13 @@ export function getOsiHost(): OsiHostContext | null {
   return getOsiWindow()?.__OSI_HOST__ ?? null;
 }
 
-export function isOsiMobileHost(): boolean {
+export function isOsiHost(): boolean {
   return getOsiHost() !== null;
+}
+
+export function isOsiMobileHost(): boolean {
+  const host = getOsiHost();
+  return host !== null && (host.platform === "ios" || host.platform === "ipados");
 }
 
 export function isIosPlatform(): boolean {
@@ -139,7 +146,20 @@ export function isIosPlatform(): boolean {
 
 export function detectPlatform(): PlatformKey {
   const host = getOsiHost();
-  if (host) return host.platform;
+  if (host) {
+    switch (host.platform) {
+      case "macos":
+        return "darwin";
+      case "windows":
+        return "win32";
+      case "linux":
+        return "linux";
+      case "ios":
+        return "ios";
+      case "ipados":
+        return "ipados";
+    }
+  }
   if (typeof navigator === "undefined") return "darwin";
   const ua = (navigator.userAgent || "").toLowerCase();
   const plat = (navigator.platform || "").toLowerCase();
@@ -375,7 +395,7 @@ export async function listenOsiEvent<T = unknown>(
  */
 export function initOsiMobileDocument(slug = "pstash"): void {
   const host = getOsiHost();
-  if (!host || typeof document === "undefined") return;
+  if (!host || !isOsiMobileHost() || typeof document === "undefined") return;
   const root = document.documentElement;
   root.classList.add("osi-mobile-host");
   document.body?.classList.add("osi-mobile-host");

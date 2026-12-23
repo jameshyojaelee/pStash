@@ -28,7 +28,11 @@ export type SourceFormat =
   | "ensembl"
   | "uniprot";
 
-export type VerificationStatus = "unverified" | "verified" | "mismatches";
+export type VerificationStatus =
+  | "unverified"
+  | "verified"
+  | "mismatches"
+  | "insufficient_coverage";
 
 export type FeatureType =
   | "promoter"

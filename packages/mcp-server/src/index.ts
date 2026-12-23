@@ -24,9 +24,11 @@ import { ALL_TOOL_NAMES } from "./tools/register-tools";
 export {
   MCP_SERVER_VERSION,
   createPStashMcpServer,
+  resolvePrivacyTier,
   runMcpStdioServer,
   type PStashMcpServerInstance,
   type PStashMcpServerOptions,
+  type PStashPrivacyTier,
 } from "./server";
 export {
   DEFAULT_HTTP_MAX_SESSIONS,
@@ -46,7 +48,9 @@ export {
   type SyncBridgeOptions,
 } from "./sync-bridge";
 export {
+  DEFAULT_OSI_VAULT_DIR,
   VaultManager,
+  atomicWriteFileSync,
   sanitizeFilename,
   sanitizeRelativeSubpath,
   extensionForFormat,
@@ -80,12 +84,14 @@ interface McpCliFlags {
   port?: number;
   host?: string;
   token?: string;
+  tokenFilePath?: string;
   requireAuth: boolean;
   allowNoAuth?: boolean;
   allowExternalPaths: boolean;
   allowedOrigins: string[];
   vaultDir?: string;
   wsUrl?: string;
+  privacyTier?: "open_local_default" | "summary_only" | "strict_offline";
 }
 
 function parsePortValue(raw: string): number {
@@ -105,12 +111,14 @@ function parseCliFlags(argv: string[]): McpCliFlags {
   let port: number | undefined;
   let host: string | undefined;
   let token: string | undefined;
+  let tokenFilePath: string | undefined;
   let requireAuth = false;
   let allowNoAuth: boolean | undefined;
   let allowExternalPaths = false;
   const allowedOrigins: string[] = [];
   let vaultDir: string | undefined;
   let wsUrl: string | undefined;
+  let privacyTier: "open_local_default" | "summary_only" | "strict_offline" | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -142,6 +150,24 @@ function parseCliFlags(argv: string[]): McpCliFlags {
       token = argv[++i];
     } else if (arg.startsWith("--token=")) {
       token = arg.slice("--token=".length);
+    } else if (arg === "--token-file" && argv[i + 1]) {
+      tokenFilePath = argv[++i];
+    } else if (arg.startsWith("--token-file=")) {
+      tokenFilePath = arg.slice("--token-file=".length);
+    } else if (arg === "--privacy-tier" && argv[i + 1]) {
+      const val = argv[++i].trim().toLowerCase();
+      if (val === "open_local_default" || val === "summary_only" || val === "strict_offline") {
+        privacyTier = val;
+      } else {
+        throw new Error(`Invalid --privacy-tier "${val}". Expected open_local_default, summary_only, or strict_offline.`);
+      }
+    } else if (arg.startsWith("--privacy-tier=")) {
+      const val = arg.slice("--privacy-tier=".length).trim().toLowerCase();
+      if (val === "open_local_default" || val === "summary_only" || val === "strict_offline") {
+        privacyTier = val;
+      } else {
+        throw new Error(`Invalid --privacy-tier "${val}". Expected open_local_default, summary_only, or strict_offline.`);
+      }
     } else if (arg === "--vault" && argv[i + 1]) {
       vaultDir = argv[++i];
     } else if (arg.startsWith("--vault=")) {
@@ -157,12 +183,14 @@ function parseCliFlags(argv: string[]): McpCliFlags {
     port,
     host,
     token,
+    tokenFilePath,
     requireAuth,
     allowNoAuth,
     allowExternalPaths,
     allowedOrigins,
     vaultDir,
     wsUrl,
+    privacyTier,
   };
 }
 
@@ -193,12 +221,14 @@ if (isDirectEntrypoint()) {
         port: flags.port ?? DEFAULT_HTTP_MCP_PORT,
         host: flags.host ?? DEFAULT_HTTP_MCP_HOST,
         token: flags.token,
+        tokenFilePath: flags.tokenFilePath,
         requireAuth: flags.requireAuth,
         allowNoAuth: flags.allowNoAuth,
         allowExternalPaths: flags.allowExternalPaths,
         allowedOrigins: flags.allowedOrigins,
         vaultDir: flags.vaultDir,
         wsUrl: flags.wsUrl,
+        privacyTier: flags.privacyTier,
       })
         .then((instance) => {
           const authLine = instance.generatedToken
@@ -229,6 +259,7 @@ if (isDirectEntrypoint()) {
         vaultDir: flags.vaultDir,
         allowExternalPaths: flags.allowExternalPaths,
         wsUrl: flags.wsUrl,
+        privacyTier: flags.privacyTier,
       }).catch((err) => {
         process.stderr.write(
           `[pstash-mcp] fatal error: ${err instanceof Error ? err.message : String(err)}\n`,

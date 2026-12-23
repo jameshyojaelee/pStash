@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   type Ab1TraceData,
@@ -36,10 +37,87 @@ import {
   writePstash,
 } from "@pstash/bio-core";
 
+export const DEFAULT_OSI_VAULT_DIR = path.join(os.homedir(), "OSI-Vault");
+
+function sha256Hex(bytes: Uint8Array | Buffer): string {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Atomically write a file inside its parent directory using a hidden temp file,
+ * `fs.fsyncSync(fd)`, optional POSIX `mode`, and `fs.renameSync`.
+ * Rejects symlinks on the target path and cleans up the temp file on any failure.
+ */
+export function atomicWriteFileSync(
+  absPath: string,
+  content: string | Uint8Array,
+  mode?: number,
+): void {
+  const dir = path.dirname(absPath);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    if (fs.lstatSync(absPath).isSymbolicLink()) {
+      throw new Error(`Refusing to write through symlink "${absPath}"`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  const base = path.basename(absPath);
+  const tmpName = `.${base}.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const tmpPath = path.join(dir, tmpName);
+  const buf =
+    typeof content === "string"
+      ? Buffer.from(content, "utf8")
+      : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+
+  let fd: number | undefined;
+  try {
+    const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY;
+    fd = fs.openSync(tmpPath, flags, mode ?? 0o666);
+    let written = 0;
+    while (written < buf.length) {
+      written += fs.writeSync(fd, buf, written, buf.length - written);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    if (mode !== undefined && process.platform !== "win32") {
+      fs.chmodSync(tmpPath, mode);
+    }
+
+    try {
+      if (fs.lstatSync(absPath).isSymbolicLink()) {
+        throw new Error(`Refusing to write through symlink "${absPath}"`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+
+    fs.renameSync(tmpPath, absPath);
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close failure during error cleanup
+      }
+    }
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
+
 export interface VaultConstructSummary {
   id: string;
   name: string;
   relativePath: string;
+  address: string;
   absolutePath: string;
   format: string;
   length: number;
@@ -240,6 +318,9 @@ interface LoadedVaultConstruct {
   absolutePath: string;
   sourceRecordIndex: number;
   sourceRecordCount: number;
+  fileMtimeMs?: number;
+  fileSize?: number;
+  fileSha256?: string;
 }
 
 const MAX_SYMLINK_DEPTH = 40;
@@ -324,7 +405,7 @@ export class VaultManager {
   private lastLoadedConstructs: LoadedVaultConstruct[] | null = null;
 
   constructor(vaultDir?: string, options?: VaultManagerOptions) {
-    this.rootDir = path.resolve(vaultDir ?? process.env.PSTASH_VAULT ?? process.cwd());
+    this.rootDir = path.resolve(vaultDir ?? process.env.PSTASH_VAULT ?? DEFAULT_OSI_VAULT_DIR);
     this.allowExternalPaths = Boolean(options?.allowExternalPaths);
   }
 
@@ -401,6 +482,7 @@ export class VaultManager {
             id: construct.id,
             name: construct.name,
             relativePath: relPath,
+            address: records.length > 1 ? `${relPath}#${recordIndex}` : relPath,
             absolutePath: absPath,
             format: formatFromFilename(absPath),
             length: construct.sequence.length,
@@ -462,11 +544,16 @@ export class VaultManager {
     relativePath: string;
     sourceRecordIndex: number;
     sourceRecordCount: number;
+    fileMtimeMs: number;
+    fileSha256: string;
   } {
     if (!this.allowExternalPaths && !this.isInsideVault(candidate)) {
       throw new Error(`Path "${rawRef}" escapes the configured vault "${this.rootDir}" via symlink.`);
     }
+    const stat = fs.statSync(candidate);
     const bytes = fs.readFileSync(candidate);
+    const fileSha256 = sha256Hex(bytes);
+    const fileMtimeMs = stat.mtimeMs;
     const records = parseMultipleConstructs(new Uint8Array(bytes), path.basename(candidate));
     if (records.length === 0) {
       throw new Error(`No construct records found in "${rawRef}".`);
@@ -482,6 +569,8 @@ export class VaultManager {
         relativePath: rel,
         sourceRecordIndex: 0,
         sourceRecordCount: records.length,
+        fileMtimeMs,
+        fileSha256,
       };
     }
 
@@ -499,6 +588,8 @@ export class VaultManager {
         relativePath: rel,
         sourceRecordIndex: idx,
         sourceRecordCount: records.length,
+        fileMtimeMs,
+        fileSha256,
       };
     }
 
@@ -513,6 +604,8 @@ export class VaultManager {
         relativePath: rel,
         sourceRecordIndex: idMatches[0].index,
         sourceRecordCount: records.length,
+        fileMtimeMs,
+        fileSha256,
       };
     }
 
@@ -526,6 +619,8 @@ export class VaultManager {
         relativePath: rel,
         sourceRecordIndex: nameMatches[0].index,
         sourceRecordCount: records.length,
+        fileMtimeMs,
+        fileSha256,
       };
     }
     if (nameMatches.length > 1) {
@@ -550,6 +645,8 @@ export class VaultManager {
     relativePath: string;
     sourceRecordIndex?: number;
     sourceRecordCount?: number;
+    fileMtimeMs?: number;
+    fileSha256?: string;
   } {
     const trimmed = ref.trim();
     if (!trimmed) {
@@ -666,6 +763,8 @@ export class VaultManager {
       folder?: string;
       format?: ExportFormat;
       sourceRecordIndex?: number;
+      expectedSha256?: string;
+      expectedMtimeMs?: number;
     },
   ): { absolutePath: string; relativePath: string } {
     this.ensureVaultDir();
@@ -683,44 +782,83 @@ export class VaultManager {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
 
+    // Optimistic concurrency lock check
+    if (options?.expectedSha256 !== undefined || options?.expectedMtimeMs !== undefined) {
+      if (!fs.existsSync(absPath)) {
+        throw new Error(
+          `CONCURRENT_MODIFICATION_REFUSED: Target construct file "${relativePath}" was deleted or moved on disk before save.`,
+        );
+      }
+      const curStat = fs.statSync(absPath);
+      const curBytes = fs.readFileSync(absPath);
+      const curSha = sha256Hex(curBytes);
+      if (options.expectedSha256 !== undefined && curSha !== options.expectedSha256) {
+        throw new Error(
+          `CONCURRENT_MODIFICATION_REFUSED: Construct file "${relativePath}" changed on disk (SHA-256 mismatch) since it was loaded.`,
+        );
+      }
+      if (
+        options.expectedMtimeMs !== undefined &&
+        Math.abs(curStat.mtimeMs - options.expectedMtimeMs) > 1 &&
+        (options.expectedSha256 === undefined || curSha !== options.expectedSha256)
+      ) {
+        throw new Error(
+          `CONCURRENT_MODIFICATION_REFUSED: Construct file "${relativePath}" mtime changed on disk since it was loaded.`,
+        );
+      }
+    }
+
     let serialized: string | Uint8Array | undefined;
     if (
       MULTI_RECORD_FORMATS.has(format) &&
       fs.existsSync(absPath) &&
       fs.statSync(absPath).isFile()
     ) {
+      let existingBytes: Buffer;
+      let existingRecords: Construct[];
       try {
-        const existingBytes = fs.readFileSync(absPath);
-        const existingRecords = parseMultipleConstructs(
+        existingBytes = fs.readFileSync(absPath);
+        existingRecords = parseMultipleConstructs(
           new Uint8Array(existingBytes),
           path.basename(absPath),
         );
-        if (existingRecords.length > 1) {
-          let targetIdx = -1;
-          if (
-            options?.sourceRecordIndex !== undefined &&
-            options.sourceRecordIndex >= 0 &&
-            options.sourceRecordIndex < existingRecords.length
-          ) {
-            targetIdx = options.sourceRecordIndex;
-          }
-          if (targetIdx === -1) {
-            targetIdx = existingRecords.findIndex((r) => r.id === construct.id);
-          }
-          if (targetIdx === -1) {
-            const lowerName = construct.name.toLowerCase();
-            targetIdx = existingRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
-          }
-          const nextRecords = [...existingRecords];
-          if (targetIdx >= 0) {
-            nextRecords[targetIdx] = construct;
-          } else {
-            nextRecords.push(construct);
-          }
-          serialized = serializeMultipleConstructsLocal(nextRecords, format);
+      } catch (parseErr) {
+        const reason = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        throw new Error(
+          `PARSE_ERROR_REFUSED: Refusing to overwrite unreadable multi-record file "${relativePath}": ${reason}`,
+        );
+      }
+      if (
+        existingRecords.length === 0 ||
+        (existingBytes.length > 0 && existingRecords.every((r) => r.sequence.length === 0))
+      ) {
+        throw new Error(
+          `PARSE_ERROR_REFUSED: Refusing to overwrite unreadable multi-record file "${relativePath}" (no valid sequence records parsed).`,
+        );
+      }
+      if (existingRecords.length > 1) {
+        let targetIdx = -1;
+        if (
+          options?.sourceRecordIndex !== undefined &&
+          options.sourceRecordIndex >= 0 &&
+          options.sourceRecordIndex < existingRecords.length
+        ) {
+          targetIdx = options.sourceRecordIndex;
         }
-      } catch {
-        // Existing file is unreadable/unparseable; fall back to normal single-record write
+        if (targetIdx === -1) {
+          targetIdx = existingRecords.findIndex((r) => r.id === construct.id);
+        }
+        if (targetIdx === -1) {
+          const lowerName = construct.name.toLowerCase();
+          targetIdx = existingRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
+        }
+        const nextRecords = [...existingRecords];
+        if (targetIdx >= 0) {
+          nextRecords[targetIdx] = construct;
+        } else {
+          nextRecords.push(construct);
+        }
+        serialized = serializeMultipleConstructsLocal(nextRecords, format);
       }
     }
 
@@ -729,11 +867,7 @@ export class VaultManager {
         format === "pstash" ? writePstash(construct, true) : serializeConstruct(construct, format);
     }
 
-    if (typeof serialized === "string") {
-      fs.writeFileSync(absPath, serialized, "utf8");
-    } else {
-      fs.writeFileSync(absPath, serialized);
-    }
+    atomicWriteFileSync(absPath, serialized);
 
     return {
       absolutePath: absPath,
@@ -748,21 +882,7 @@ export class VaultManager {
     allowOutsideVault?: boolean,
   ): string {
     const absPath = this.resolvePath(targetPath, allowOutsideVault);
-    fs.mkdirSync(path.dirname(absPath), { recursive: true });
-    // Reject an existing symlink at the final component (including a dangling one, which realpath cannot resolve).
-    // This is an inspect-then-write check, not an atomic containment guarantee.
-    try {
-      if (fs.lstatSync(absPath).isSymbolicLink()) {
-        throw new Error(`Refusing to write through symlink "${targetPath}"`);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-    if (typeof content === "string") {
-      fs.writeFileSync(absPath, content, "utf8");
-    } else {
-      fs.writeFileSync(absPath, content);
-    }
+    atomicWriteFileSync(absPath, content);
     return absPath;
   }
 
@@ -897,56 +1017,80 @@ export class VaultManager {
   readOligos(): ImportedOligoEntry[] {
     const p = path.join(this.rootDir, "oligos.json");
     if (!fs.existsSync(p)) return [];
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
-      return Array.isArray(parsed) ? (parsed as ImportedOligoEntry[]) : [];
-    } catch {
-      return [];
+      parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
+    } catch (err) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt oligos library file "${p}": ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+    if (!Array.isArray(parsed)) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt oligos library file "${p}": expected a JSON array.`,
+      );
+    }
+    return parsed as ImportedOligoEntry[];
   }
 
   writeOligos(oligos: ImportedOligoEntry[]): string {
     this.ensureVaultDir();
     const p = path.join(this.rootDir, "oligos.json");
-    fs.writeFileSync(p, `${JSON.stringify(oligos, null, 2)}\n`, "utf8");
+    atomicWriteFileSync(p, `${JSON.stringify(oligos, null, 2)}\n`);
     return p;
   }
 
   readCustomFeatures(): CustomFeatureEntry[] {
     const p = path.join(this.rootDir, ".pstash", "custom-features.json");
     if (!fs.existsSync(p)) return [];
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
-      return Array.isArray(parsed) ? (parsed as CustomFeatureEntry[]) : [];
-    } catch {
-      return [];
+      parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
+    } catch (err) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt custom-features library file "${p}": ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+    if (!Array.isArray(parsed)) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt custom-features library file "${p}": expected a JSON array.`,
+      );
+    }
+    return parsed as CustomFeatureEntry[];
   }
 
   writeCustomFeatures(features: CustomFeatureEntry[]): string {
     const dir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, "custom-features.json");
-    fs.writeFileSync(p, `${JSON.stringify(features, null, 2)}\n`, "utf8");
+    atomicWriteFileSync(p, `${JSON.stringify(features, null, 2)}\n`);
     return p;
   }
 
   readEnzymeSets(): CustomEnzymeSet[] {
     const p = path.join(this.rootDir, ".pstash", "enzyme-sets.json");
     if (!fs.existsSync(p)) return [];
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
-      return Array.isArray(parsed) ? (parsed as CustomEnzymeSet[]) : [];
-    } catch {
-      return [];
+      parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
+    } catch (err) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt enzyme-sets library file "${p}": ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+    if (!Array.isArray(parsed)) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt enzyme-sets library file "${p}": expected a JSON array.`,
+      );
+    }
+    return parsed as CustomEnzymeSet[];
   }
 
   writeEnzymeSets(sets: CustomEnzymeSet[]): string {
     const dir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, "enzyme-sets.json");
-    fs.writeFileSync(p, `${JSON.stringify(sets, null, 2)}\n`, "utf8");
+    atomicWriteFileSync(p, `${JSON.stringify(sets, null, 2)}\n`);
     return p;
   }
 
@@ -969,34 +1113,39 @@ export class VaultManager {
 
   writePreferences(prefs: UserPreferencesMigration): string {
     this.ensureVaultDir();
+    const payload = `${JSON.stringify(prefs, null, 2)}\n`;
     const rootPrefs = path.join(this.rootDir, "preferences.json");
-    fs.writeFileSync(rootPrefs, `${JSON.stringify(prefs, null, 2)}\n`, "utf8");
+    atomicWriteFileSync(rootPrefs, payload);
     const hiddenDir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(hiddenDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(hiddenDir, "preferences.json"),
-      `${JSON.stringify(prefs, null, 2)}\n`,
-      "utf8",
-    );
+    atomicWriteFileSync(path.join(hiddenDir, "preferences.json"), payload);
     return rootPrefs;
   }
 
   readCrisprGuides(): ImportedCrisprEntry[] {
     const p = path.join(this.rootDir, ".pstash", "crispr-guides.json");
     if (!fs.existsSync(p)) return [];
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
-      return Array.isArray(parsed) ? (parsed as ImportedCrisprEntry[]) : [];
-    } catch {
-      return [];
+      parsed = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
+    } catch (err) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt crispr-guides library file "${p}": ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+    if (!Array.isArray(parsed)) {
+      throw new Error(
+        `PARSE_ERROR_REFUSED: Corrupt crispr-guides library file "${p}": expected a JSON array.`,
+      );
+    }
+    return parsed as ImportedCrisprEntry[];
   }
 
   writeCrisprGuides(guides: ImportedCrisprEntry[]): string {
     const dir = path.join(this.rootDir, ".pstash");
     fs.mkdirSync(dir, { recursive: true });
     const p = path.join(dir, "crispr-guides.json");
-    fs.writeFileSync(p, `${JSON.stringify(guides, null, 2)}\n`, "utf8");
+    atomicWriteFileSync(p, `${JSON.stringify(guides, null, 2)}\n`);
     return p;
   }
 
@@ -1059,7 +1208,7 @@ export class VaultManager {
     }
 
     fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.writeFileSync(full, note.markdown, "utf8");
+    atomicWriteFileSync(full, note.markdown);
     if (note.attachments.length > 0) {
       const assetsDir = this.resolvePath(path.posix.join("notes", "assets"), false);
       fs.mkdirSync(assetsDir, { recursive: true });
@@ -1068,7 +1217,7 @@ export class VaultManager {
           path.posix.join("notes", "assets", sanitizeFilename(att.filename)),
           false,
         );
-        fs.writeFileSync(attPath, att.bytes);
+        atomicWriteFileSync(attPath, att.bytes);
       }
     }
     return full;
@@ -1081,7 +1230,9 @@ export class VaultManager {
     for (const absPath of files) {
       if (!this.isInsideVault(absPath)) continue;
       try {
+        const stat = fs.statSync(absPath);
         const bytes = fs.readFileSync(absPath);
+        const fileSha256 = sha256Hex(bytes);
         const records = parseMultipleConstructs(new Uint8Array(bytes), path.basename(absPath));
         const relativePath = path.relative(this.rootDir, absPath).split(path.sep).join("/");
         for (let idx = 0; idx < records.length; idx++) {
@@ -1091,6 +1242,9 @@ export class VaultManager {
             absolutePath: absPath,
             sourceRecordIndex: idx,
             sourceRecordCount: records.length,
+            fileMtimeMs: stat.mtimeMs,
+            fileSize: stat.size,
+            fileSha256,
           });
         }
       } catch {
@@ -1104,46 +1258,86 @@ export class VaultManager {
     return loaded;
   }
 
-  private removeRecordFromFileOrDelete(replaced: LoadedVaultConstruct): void {
+  private removeRecordFromFileOrDelete(
+    replaced: LoadedVaultConstruct,
+    siblings?: LoadedVaultConstruct[],
+  ): void {
     const absPath = replaced.absolutePath;
     if (!fs.existsSync(absPath) || !this.isInsideVault(absPath)) return;
 
+    const lstat = fs.lstatSync(absPath);
+    if (lstat.isSymbolicLink()) {
+      throw new Error(`Refusing to modify or delete through symlink "${replaced.relativePath}".`);
+    }
+
+    const diskStat = fs.statSync(absPath);
+    const diskBytes = fs.readFileSync(absPath);
+    const diskSha256 = sha256Hex(diskBytes);
+
+    if (replaced.fileSha256 !== undefined && diskSha256 !== replaced.fileSha256) {
+      throw new Error(
+        `CONCURRENT_MODIFICATION_REFUSED: Refusing to delete or rewrite "${replaced.relativePath}" because it was modified on disk since it was loaded.`,
+      );
+    }
+    if (
+      replaced.fileSha256 === undefined &&
+      replaced.fileMtimeMs !== undefined &&
+      Math.abs(diskStat.mtimeMs - replaced.fileMtimeMs) > 1
+    ) {
+      throw new Error(
+        `CONCURRENT_MODIFICATION_REFUSED: Refusing to delete or rewrite "${replaced.relativePath}" because its mtime changed on disk since it was loaded.`,
+      );
+    }
+
     const detectedFmt = formatFromFilename(absPath);
     if (detectedFmt !== "svg" && MULTI_RECORD_FORMATS.has(detectedFmt)) {
+      let diskRecords: Construct[];
       try {
-        const diskBytes = fs.readFileSync(absPath);
-        const diskRecords = parseMultipleConstructs(
-          new Uint8Array(diskBytes),
-          path.basename(absPath),
+        diskRecords = parseMultipleConstructs(new Uint8Array(diskBytes), path.basename(absPath));
+      } catch (parseErr) {
+        const reason = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        throw new Error(
+          `PARSE_ERROR_REFUSED: Refusing to delete unreadable multi-record file "${replaced.relativePath}": ${reason}`,
         );
-        if (diskRecords.length > 1) {
-          let removeIdx = diskRecords.findIndex((r) => r.id === replaced.construct.id);
-          if (removeIdx === -1) {
-            const lowerName = replaced.construct.name.toLowerCase();
-            removeIdx = diskRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
-          }
-          if (
-            removeIdx === -1 &&
-            replaced.sourceRecordIndex >= 0 &&
-            replaced.sourceRecordIndex < diskRecords.length
-          ) {
-            removeIdx = replaced.sourceRecordIndex;
-          }
-          if (removeIdx >= 0) {
-            const remaining = diskRecords.filter((_, idx) => idx !== removeIdx);
-            if (remaining.length > 0) {
-              const serialized = serializeMultipleConstructsLocal(remaining, detectedFmt);
-              if (typeof serialized === "string") {
-                fs.writeFileSync(absPath, serialized, "utf8");
-              } else {
-                fs.writeFileSync(absPath, serialized);
+      }
+      if (diskRecords.length === 0) {
+        throw new Error(
+          `PARSE_ERROR_REFUSED: Refusing to delete unreadable multi-record file "${replaced.relativePath}" (0 parsed records).`,
+        );
+      }
+      if (diskRecords.length > 1) {
+        let removeIdx = diskRecords.findIndex((r) => r.id === replaced.construct.id);
+        if (removeIdx === -1) {
+          const lowerName = replaced.construct.name.toLowerCase();
+          removeIdx = diskRecords.findIndex((r) => r.name.toLowerCase() === lowerName);
+        }
+        if (
+          removeIdx === -1 &&
+          replaced.sourceRecordIndex >= 0 &&
+          replaced.sourceRecordIndex < diskRecords.length
+        ) {
+          removeIdx = replaced.sourceRecordIndex;
+        }
+        if (removeIdx >= 0) {
+          const remaining = diskRecords.filter((_, idx) => idx !== removeIdx);
+          if (remaining.length > 0) {
+            const serialized = serializeMultipleConstructsLocal(remaining, detectedFmt);
+            atomicWriteFileSync(absPath, serialized);
+            if (siblings) {
+              const newStat = fs.statSync(absPath);
+              const newBytes = fs.readFileSync(absPath);
+              const newSha = sha256Hex(newBytes);
+              for (const sib of siblings) {
+                if (sib.absolutePath === absPath) {
+                  sib.fileMtimeMs = newStat.mtimeMs;
+                  sib.fileSize = newStat.size;
+                  sib.fileSha256 = newSha;
+                }
               }
-              return;
             }
+            return;
           }
         }
-      } catch {
-        // Fall through to rmSync if file is unreadable
       }
     }
 
@@ -1231,7 +1425,7 @@ export class VaultManager {
           format: "pstash",
         });
         if (replacedExisting.relativePath !== saved.relativePath) {
-          this.removeRecordFromFileOrDelete(replacedExisting);
+          this.removeRecordFromFileOrDelete(replacedExisting, existingRecords);
         }
         writtenConstructs.push(saved.relativePath);
         continue;
@@ -1243,7 +1437,7 @@ export class VaultManager {
         format: "pstash",
       });
       if (exactExisting && exactExisting.relativePath !== saved.relativePath) {
-        this.removeRecordFromFileOrDelete(exactExisting);
+        this.removeRecordFromFileOrDelete(exactExisting, existingRecords);
       }
       writtenConstructs.push(saved.relativePath);
     }

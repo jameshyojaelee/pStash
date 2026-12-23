@@ -22,6 +22,7 @@
     "test:core": "vitest run packages/bio-data packages/bio-core",
     "test:mcp": "vitest run packages/mcp-server packages/cli",
     "dev:web": "npm run dev --workspace=@pstash/web",
+    "build": "npm run build:web && npm run build:cli && npm run build:mcp",
     "build:web": "npm run build --workspace=@pstash/web",
     "build:ios-module": "npm run build:ios-module --workspace=@pstash/web",
     "build:cli": "npm run build --workspace=@pstash/cli",

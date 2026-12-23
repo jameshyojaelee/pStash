@@ -6,10 +6,13 @@ import {
 import type { Construct } from "../types/construct";
 import {
   bytesToBase64,
+  computeConstructContentHash,
   concatBytes,
+  createBaseConstruct,
   createZipArchive,
   detectFormat,
   encodeUtf8,
+  makeSlugId,
   parseAb1,
   parsePstash,
   parseClustal,
@@ -899,5 +902,53 @@ SeqB      ATGCGTGACGT
       expect(parsed.sequence).toBe(PUC19_CONSTRUCT.sequence);
     }
     expect(parseMultipleConstructs(writeFasta([PUC19_CONSTRUCT, PET28A_EGFP_CONSTRUCT]))).toHaveLength(2);
+  });
+
+  it("P0-PS-3: createBaseConstruct generates collision-free IDs with slug, content hash, and unique UUID suffix while preserving makeSlugId determinism", () => {
+    const c1 = createBaseConstruct({
+      name: "pUC19",
+      sequence: "ATGCGTACGTACGT",
+      topology: "circular",
+    });
+    const c2 = createBaseConstruct({
+      name: "pUC19",
+      sequence: "ATGCGTACGTACGT",
+      topology: "circular",
+    });
+    const cDiffSeq = createBaseConstruct({
+      name: "pUC19",
+      sequence: "GGGGCCCCAAAATTTT",
+      topology: "circular",
+    });
+    const cDiffTopo = createBaseConstruct({
+      name: "pUC19",
+      sequence: "ATGCGTACGTACGT",
+      topology: "linear",
+    });
+
+    const expectedHash = computeConstructContentHash("pUC19", "ATGCGTACGTACGT", "circular");
+    expect(expectedHash).toMatch(/^[0-9a-f]{8}$/);
+    expect(c1.id).toMatch(new RegExp(`^construct-puc19-${expectedHash}-[0-9a-f]{8}$`));
+    expect(c2.id).toMatch(new RegExp(`^construct-puc19-${expectedHash}-[0-9a-f]{8}$`));
+    expect(c1.id).not.toBe(c2.id);
+
+    const hashDiffSeq = computeConstructContentHash("pUC19", "GGGGCCCCAAAATTTT", "circular");
+    const hashDiffTopo = computeConstructContentHash("pUC19", "ATGCGTACGTACGT", "linear");
+    expect(hashDiffSeq).not.toBe(expectedHash);
+    expect(hashDiffTopo).not.toBe(expectedHash);
+    expect(cDiffSeq.id).toContain(`-${hashDiffSeq}-`);
+    expect(cDiffTopo.id).toContain(`-${hashDiffTopo}-`);
+
+    // Explicit params.id is preserved verbatim
+    const explicit = createBaseConstruct({
+      id: "custom-construct-id",
+      name: "pUC19",
+      sequence: "ATGCGTACGTACGT",
+    });
+    expect(explicit.id).toBe("custom-construct-id");
+
+    // makeSlugId remains deterministic for feature/primer slugs
+    expect(makeSlugId("feat", "AmpR Promoter", 0)).toBe("feat-ampr-promoter-0");
+    expect(makeSlugId("feat", "AmpR Promoter", 0)).toBe(makeSlugId("feat", "AmpR Promoter", 0));
   });
 });

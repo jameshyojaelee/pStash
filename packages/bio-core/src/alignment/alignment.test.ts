@@ -184,14 +184,25 @@ describe("Sanger trace verification on pET28a-eGFP", () => {
       false,
     );
 
-    const report = verifySangerTraces(PET28A_EGFP_CONSTRUCT, [
-      makeTrace("origin_fwd.ab1", fwdOriginSeq),
-      makeTrace("origin_rev.ab1", revOriginSeq),
-    ]);
+    const report = verifySangerTraces(
+      PET28A_EGFP_CONSTRUCT,
+      [
+        makeTrace("origin_fwd.ab1", fwdOriginSeq),
+        makeTrace("origin_rev.ab1", revOriginSeq),
+      ],
+      {
+        targetIntervals: [{ start: len - 350, end: 450, label: "origin junction" }],
+      },
+    );
 
     expect(report.passed).toBe(true);
     expect(report.status).toBe("verified");
     expect(report.verificationStatus).toBe("verified");
+    expect(report.verificationScope).toBe("target_intervals");
+    expect(report.minCoveragePercentApplied).toBe(100);
+    expect(report.targetCoveragePercent).toBe(100);
+    expect(report.targetIntervalCoverage).toHaveLength(1);
+    expect(report.targetIntervalCoverage![0].uncoveredIntervals).toEqual([]);
     expect(report.variants).toHaveLength(0);
     expect(report.alignments).toHaveLength(2);
     expect(report.alignments[0].strand).toBe(1);
@@ -317,6 +328,100 @@ describe("Sanger trace verification on pET28a-eGFP", () => {
       aaChange: "K86del",
     });
     expect(report.impactSummary.inFrameIndel).toBe(1);
+  });
+
+  it("P0-PS-6: rejects partial-coverage clean traces with distinct 'insufficient_coverage' status by default and supports targetIntervals scope", () => {
+    const seq = PET28A_EGFP_CONSTRUCT.sequence;
+    const partialSlice = seq.slice(5200, 5400); // 200 bp of 6,052 bp (~3.3%)
+
+    // 1. Default whole_construct scope requires 100% coverage -> MUST NOT silently pass
+    const wholeReport = verifySangerTraces(PET28A_EGFP_CONSTRUCT, [
+      makeTrace("partial_clean.ab1", partialSlice),
+    ]);
+    expect(wholeReport.passed).toBe(false);
+    expect(wholeReport.status).toBe("insufficient_coverage");
+    expect(wholeReport.verificationStatus).toBe("insufficient_coverage");
+    expect(wholeReport.verificationScope).toBe("whole_construct");
+    expect(wholeReport.minCoveragePercentApplied).toBe(100);
+    expect(wholeReport.targetCoveragePercent).toBe(wholeReport.coveragePercent);
+    expect(wholeReport.targetCoveragePercent).toBeLessThan(10);
+    expect(wholeReport.variants).toHaveLength(0);
+
+    // 2. Explicit targetIntervals fully covered -> passes at 100% target coverage
+    const targetedPass = verifySangerTraces(
+      PET28A_EGFP_CONSTRUCT,
+      [makeTrace("partial_clean.ab1", partialSlice)],
+      {
+        targetIntervals: [{ start: 5200, end: 5400, label: "eGFP core" }],
+      },
+    );
+    expect(targetedPass.passed).toBe(true);
+    expect(targetedPass.status).toBe("verified");
+    expect(targetedPass.verificationStatus).toBe("verified");
+    expect(targetedPass.verificationScope).toBe("target_intervals");
+    expect(targetedPass.minCoveragePercentApplied).toBe(100);
+    expect(targetedPass.targetCoveragePercent).toBe(100);
+    expect(targetedPass.targetIntervalCoverage).toEqual([
+      {
+        start: 5200,
+        end: 5400,
+        label: "eGFP core",
+        coveredBases: 200,
+        length: 200,
+        coveragePercent: 100,
+        uncoveredIntervals: [],
+      },
+    ]);
+
+    // 3. Explicit targetIntervals only partially covered -> fails with exact uncoveredIntervals
+    const targetedPartial = verifySangerTraces(
+      PET28A_EGFP_CONSTRUCT,
+      [makeTrace("partial_clean.ab1", partialSlice)],
+      {
+        targetIntervals: [
+          { start: 5150, end: 5450, label: "eGFP extended" },
+        ],
+      },
+    );
+    expect(targetedPartial.passed).toBe(false);
+    expect(targetedPartial.status).toBe("insufficient_coverage");
+    expect(targetedPartial.verificationStatus).toBe("insufficient_coverage");
+    expect(targetedPartial.targetCoveragePercent).toBeCloseTo(66.67, 1);
+    expect(targetedPartial.targetIntervalCoverage).toEqual([
+      {
+        start: 5150,
+        end: 5450,
+        label: "eGFP extended",
+        coveredBases: 200,
+        length: 300,
+        coveragePercent: 66.67,
+        uncoveredIntervals: [
+          { start: 5150, end: 5200 },
+          { start: 5400, end: 5450 },
+        ],
+      },
+    ]);
+
+    // 4. Explicit minCoveragePercent: 0 STILL never passes when targetCoveredBases === 0 or coveredBases === 0
+    const zeroTargetCov = verifySangerTraces(
+      PET28A_EGFP_CONSTRUCT,
+      [makeTrace("partial_clean.ab1", partialSlice)],
+      {
+        targetIntervals: [{ start: 100, end: 300, label: "uncovered backbone" }],
+        minCoveragePercent: 0,
+      },
+    );
+    expect(zeroTargetCov.passed).toBe(false);
+    expect(zeroTargetCov.status).toBe("insufficient_coverage");
+    expect(zeroTargetCov.verificationStatus).toBe("insufficient_coverage");
+    expect(zeroTargetCov.targetCoveragePercent).toBe(0);
+
+    const zeroReadsReport = verifySangerTraces(PET28A_EGFP_CONSTRUCT, [], {
+      minCoveragePercent: 0,
+    });
+    expect(zeroReadsReport.passed).toBe(false);
+    expect(zeroReadsReport.status).toBe("insufficient_coverage");
+    expect(zeroReadsReport.verificationStatus).toBe("insufficient_coverage");
   });
 });
 

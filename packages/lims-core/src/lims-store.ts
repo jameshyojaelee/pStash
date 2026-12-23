@@ -144,8 +144,8 @@ export function createBuiltinSchemas(timestamp = nowIso()): EntitySchema[] {
           label: "Antibiotic Resistance",
           type: "dropdown",
           required: true,
-          options: ["Ampicillin", "Kanamycin", "Chloramphenicol", "Spectinomycin", "Gentamicin", "Zeocin", "None"],
-          defaultValue: "Ampicillin",
+          options: ["unknown", "Ampicillin", "Kanamycin", "Chloramphenicol", "Spectinomycin", "Gentamicin", "Zeocin", "None"],
+          defaultValue: "unknown",
         },
         {
           key: "origin",
@@ -1043,10 +1043,12 @@ export class LimsDatabase {
       this.getSchema("PLM")?.fields.find((f) => f.key === "resistance")?.options ?? [];
 
     const matchedResistance = inferredResistance
-      ? resistanceOptions.find((opt) =>
-          inferredResistance.toLowerCase().includes(opt.toLowerCase().slice(0, 3))
-        ) ?? "Ampicillin"
-      : "Ampicillin";
+      ? resistanceOptions.find(
+          (opt) =>
+            opt !== "unknown" &&
+            inferredResistance.toLowerCase().includes(opt.toLowerCase().slice(0, 3))
+        ) ?? "unknown"
+      : "unknown";
 
     const promoter = construct.features.find((f) => f.type === "promoter")?.name;
 

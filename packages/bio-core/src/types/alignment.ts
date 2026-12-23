@@ -117,6 +117,34 @@ export interface CoverageInterval {
   depth: number;
 }
 
+export type VerificationScope = "whole_construct" | "target_intervals";
+
+export interface TargetInterval {
+  /** 0-indexed inclusive start coordinate on the construct sequence. */
+  start: number;
+  /** 0-indexed exclusive end coordinate on the construct sequence. */
+  end: number;
+  /** Optional human-readable label (e.g. "eGFP insert", "5' junction"). */
+  label?: string;
+}
+
+export interface TargetIntervalCoverage {
+  /** 0-indexed inclusive start coordinate on the construct sequence. */
+  start: number;
+  /** 0-indexed exclusive end coordinate on the construct sequence. */
+  end: number;
+  /** Optional label inherited from `TargetInterval`. */
+  label?: string;
+  /** Number of bases within this interval covered at >= 1x depth. */
+  coveredBases: number;
+  /** Total length in bp of this target interval. */
+  length: number;
+  /** Percentage of bases in this interval covered at >= 1x depth (0-100). */
+  coveragePercent: number;
+  /** Contiguous 0-indexed half-open intervals within this target region with 0x coverage. */
+  uncoveredIntervals: Array<{ start: number; end: number }>;
+}
+
 export interface VerificationReport {
   constructId: string;
   constructName: string;

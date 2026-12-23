@@ -462,7 +462,9 @@ describe("Hardening regressions — 2. sanger-verify.ts", () => {
 
     const refSlice = PET28A_EGFP_CONSTRUCT.sequence.slice(5130, 5250);
     const trace = makeSyntheticTrace(refSlice, { qualities: zeroQuals });
-    const report = verifySangerTraces(PET28A_EGFP_CONSTRUCT, [trace]);
+    const report = verifySangerTraces(PET28A_EGFP_CONSTRUCT, [trace], {
+      targetIntervals: [{ start: 5130, end: 5250, label: "eGFP window" }],
+    });
     expect(report.passed).toBe(true);
     expect(report.status).toBe("verified");
     expect(report.alignments[0].alignedLength).toBe(120);

@@ -5,9 +5,11 @@
  * safely via `VaultManager`, and emits non-blocking live updates via `SyncBridge`.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import {
   type AssembledContig,
@@ -136,9 +138,11 @@ import {
   type LiquidTransferTask,
   type SchemaFieldValue,
 } from "@pstash/lims-core";
+import type { PStashPrivacyTier } from "../server";
 import type { SyncBridge } from "../sync-bridge";
 import {
   type VaultManager,
+  atomicWriteFileSync,
   formatFromFilename,
   sanitizeFilename,
 } from "../vault-io";
@@ -203,6 +207,174 @@ export const ALL_TOOL_NAMES = [
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
+
+const READ_ONLY_LOCAL: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const WRITE_ADDITIVE_LOCAL: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
+const WRITE_DESTRUCTIVE_LOCAL: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
+const WRITE_DESTRUCTIVE_IDEMPOTENT_LOCAL: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+export const TOOL_ANNOTATIONS: Record<PStashToolName, ToolAnnotations> = {
+  vault_list_constructs: READ_ONLY_LOCAL,
+  construct_get: READ_ONLY_LOCAL,
+  construct_create: WRITE_DESTRUCTIVE_LOCAL,
+  construct_edit_sequence: WRITE_DESTRUCTIVE_LOCAL,
+  construct_search_motif: READ_ONLY_LOCAL,
+  construct_export: WRITE_DESTRUCTIVE_IDEMPOTENT_LOCAL,
+  construct_auto_annotate: WRITE_DESTRUCTIVE_IDEMPOTENT_LOCAL,
+  construct_find_orfs: READ_ONLY_LOCAL,
+  construct_find_restriction_sites: READ_ONLY_LOCAL,
+  construct_simulate_digest: READ_ONLY_LOCAL,
+  construct_simulate_gel: READ_ONLY_LOCAL,
+  protein_analyze: READ_ONLY_LOCAL,
+  clone_restriction_ligation: WRITE_ADDITIVE_LOCAL,
+  clone_gibson_assembly: WRITE_ADDITIVE_LOCAL,
+  clone_golden_gate: WRITE_ADDITIVE_LOCAL,
+  sequence_domesticate: WRITE_ADDITIVE_LOCAL,
+  pcr_design_primers: READ_ONLY_LOCAL,
+  pcr_amplify: WRITE_ADDITIVE_LOCAL,
+  mutagenesis_design: WRITE_ADDITIVE_LOCAL,
+  clone_combinatorial_batch: WRITE_ADDITIVE_LOCAL,
+  oligo_thermodynamics: READ_ONLY_LOCAL,
+  verify_sanger_ab1: WRITE_DESTRUCTIVE_IDEMPOTENT_LOCAL,
+  verify_whole_plasmid: READ_ONLY_LOCAL,
+  crispr_design_guides: READ_ONLY_LOCAL,
+  codon_optimize: WRITE_DESTRUCTIVE_LOCAL,
+  construct_diff: READ_ONLY_LOCAL,
+  vault_migrate_import: WRITE_DESTRUCTIVE_LOCAL,
+  clone_gateway: WRITE_ADDITIVE_LOCAL,
+  clone_topo_ta: WRITE_ADDITIVE_LOCAL,
+  protein_analyze_digest: READ_ONLY_LOCAL,
+  construct_export_pdf: WRITE_DESTRUCTIVE_IDEMPOTENT_LOCAL,
+  lims_registry_search: READ_ONLY_LOCAL,
+  lims_registry_register: WRITE_ADDITIVE_LOCAL,
+  lims_inventory_locate: READ_ONLY_LOCAL,
+  lims_export_worklist: READ_ONLY_LOCAL,
+  ui_get_active_context: READ_ONLY_LOCAL,
+  ui_focus_range: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  ui_add_callout: WRITE_ADDITIVE_LOCAL,
+  construct_diagnose: READ_ONLY_LOCAL,
+  construct_propose_edit: WRITE_ADDITIVE_LOCAL,
+  cloning_compose_plan: WRITE_ADDITIVE_LOCAL,
+  notion_sync: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  google_workspace_sync: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  db_fetch_public_sequence: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  },
+  sequence_blast_local: READ_ONLY_LOCAL,
+  construct_synthesis_screen: READ_ONLY_LOCAL,
+  crispr_design_prime_editing: READ_ONLY_LOCAL,
+  protein_analyze_antibody: READ_ONLY_LOCAL,
+  rna_fold_mfe: READ_ONLY_LOCAL,
+  assay_analyze_plate: READ_ONLY_LOCAL,
+  assemble_sanger_contig: WRITE_DESTRUCTIVE_LOCAL,
+  notion_sync_database: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+  order_export_vendor_sheet: WRITE_DESTRUCTIVE_IDEMPOTENT_LOCAL,
+  order_plan_experiment: WRITE_ADDITIVE_LOCAL,
+  crispr_design_hdr: READ_ONLY_LOCAL,
+  crispr_design_base_editing: READ_ONLY_LOCAL,
+};
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const prev = new Array<number>(n + 1);
+  const curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= n; j++) prev[j] = curr[j];
+  }
+  return prev[n];
+}
+
+function findClosestKey(
+  unknownKey: string,
+  declaredKeys: readonly string[],
+  maxDistance = 3,
+): string | undefined {
+  const lowerUnknown = unknownKey.toLowerCase();
+  let bestKey: string | undefined;
+  let bestDist = maxDistance + 1;
+  for (const key of declaredKeys) {
+    const dist = levenshteinDistance(lowerUnknown, key.toLowerCase());
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestKey = key;
+    }
+  }
+  return bestDist <= maxDistance ? bestKey : undefined;
+}
+
+interface UntrustedTextRef {
+  trust: "untrusted";
+  field: string;
+  ref: string;
+  sha256: string;
+  byteLength: number;
+}
+
+function makeUntrustedTextRef(field: string, ref: string, text: string): UntrustedTextRef {
+  return {
+    trust: "untrusted",
+    field,
+    ref,
+    sha256: crypto.createHash("sha256").update(text, "utf8").digest("hex"),
+    byteLength: Buffer.byteLength(text, "utf8"),
+  };
+}
 
 const OrganismEnum = z.enum(["ecoli", "human", "mouse", "yeast", "cho", "insect"]);
 const PolymeraseEnum = z.enum(["q5", "phusion", "taq", "basic"]);
@@ -473,11 +645,15 @@ function vaultInventory(vault: VaultManager, warnings: string[]): InventoryRecor
   }
   for (const summary of vault.listConstructs()) {
     if (summary.moleculeType === "protein") continue;
+    const ref =
+      summary.recordCount > 1
+        ? `${summary.relativePath}#${summary.recordIndex}`
+        : summary.relativePath;
     try {
-      const { construct } = vault.loadConstruct(summary.relativePath);
-      out.push({ id: `vault:${summary.id}`, name: summary.name, sequence: construct.sequence, kind: "construct", source: "vault", location: summary.relativePath, topology: construct.topology });
+      const { construct } = vault.loadConstruct(ref);
+      out.push({ id: `vault:${summary.id}`, name: summary.name, sequence: construct.sequence, kind: "construct", source: "vault", location: ref, topology: construct.topology });
     } catch (e) {
-      warnings.push(`vault construct ${summary.relativePath} skipped in reuse check: ${e instanceof Error ? e.message : String(e)}`);
+      warnings.push(`vault construct ${ref} skipped in reuse check: ${e instanceof Error ? e.message : String(e)}`);
     }
   }
   return out;
@@ -560,7 +736,125 @@ export function registerAllTools(
   server: McpServer,
   vault: VaultManager,
   sync: SyncBridge,
+  options?: { privacyTier?: PStashPrivacyTier },
 ): void {
+  const privacyTier: PStashPrivacyTier = options?.privacyTier ?? "summary_only";
+  const isSummaryOnly = privacyTier === "summary_only" || privacyTier === "strict_offline";
+  const isStrictOffline = privacyTier === "strict_offline";
+
+  const redactPath = (p: string): string => {
+    if (!isSummaryOnly) return p;
+    if (vault.isInsideVault(p)) {
+      return path.relative(vault.rootDir, p).split(path.sep).join("/");
+    }
+    return path.basename(p);
+  };
+
+  const assertOnlineAllowed = (toolName: string): void => {
+    if (isStrictOffline) {
+      throw new Error(
+        `STRICT_OFFLINE_BLOCKED: Tool "${toolName}" requires external network access, which is disabled under privacyTier "strict_offline".`,
+      );
+    }
+  };
+
+  const declaredKeysByTool = new Map<string, string[]>();
+  const origRegisterTool = server.registerTool.bind(server);
+
+  // Enforce closed-schema validation (additionalProperties: false) & MCP safety annotations on all 56 tools
+  (server as unknown as { registerTool: typeof server.registerTool }).registerTool = ((
+    name: string,
+    config: {
+      title?: string;
+      description?: string;
+      inputSchema?: unknown;
+      outputSchema?: unknown;
+      annotations?: ToolAnnotations;
+      _meta?: Record<string, unknown>;
+    },
+    cb: unknown,
+  ) => {
+    const rawInputSchema = config.inputSchema;
+    let strictInputSchema = rawInputSchema;
+    if (
+      rawInputSchema &&
+      typeof rawInputSchema === "object" &&
+      !(rawInputSchema instanceof z.ZodType)
+    ) {
+      const shape = rawInputSchema as z.ZodRawShape;
+      declaredKeysByTool.set(name, Object.keys(shape));
+      strictInputSchema = z.object(shape).strict();
+    } else if (rawInputSchema instanceof z.ZodObject) {
+      declaredKeysByTool.set(name, Object.keys(rawInputSchema.shape));
+      strictInputSchema = rawInputSchema.strict();
+    } else {
+      declaredKeysByTool.set(name, []);
+    }
+
+    const annotations = config.annotations ?? TOOL_ANNOTATIONS[name as PStashToolName];
+    return origRegisterTool(
+      name,
+      {
+        ...config,
+        inputSchema: strictInputSchema,
+        annotations,
+      } as never,
+      cb as never,
+    );
+  }) as typeof server.registerTool;
+
+  // Intercept unknown/misspelled arguments before tool execution to return structured error.v1 with did_you_mean
+  const serverInternal = server as unknown as {
+    validateToolInput: (tool: unknown, args: unknown, toolName: string) => Promise<unknown>;
+  };
+  const origValidateToolInput = serverInternal.validateToolInput.bind(server);
+  serverInternal.validateToolInput = async (
+    tool: unknown,
+    args: unknown,
+    toolName: string,
+  ): Promise<unknown> => {
+    const declaredKeys = declaredKeysByTool.get(toolName);
+    if (
+      declaredKeys &&
+      args !== undefined &&
+      args !== null &&
+      typeof args === "object" &&
+      !Array.isArray(args)
+    ) {
+      const declaredSet = new Set(declaredKeys);
+      const unknownArguments = Object.keys(args as Record<string, unknown>).filter(
+        (key) => !declaredSet.has(key),
+      );
+      if (unknownArguments.length > 0) {
+        const did_you_mean: Record<string, string> = {};
+        for (const unknownKey of unknownArguments) {
+          const closest = findClosestKey(unknownKey, declaredKeys, 3);
+          if (closest) {
+            did_you_mean[unknownKey] = closest;
+          }
+        }
+        throw new Error(
+          JSON.stringify(
+            {
+              ok: false,
+              schemaVersion: "error.v1",
+              code: "UNKNOWN_ARGUMENT",
+              executed: false,
+              tool: toolName,
+              unknownArguments,
+              did_you_mean,
+              error: `Unknown argument(s) for tool "${toolName}": ${unknownArguments.join(", ")}.`,
+            },
+            null,
+            2,
+          ),
+        );
+      }
+    }
+    return origValidateToolInput(tool, args, toolName);
+  };
+
+  try {
   // 1. vault_list_constructs
   server.registerTool(
     "vault_list_constructs",
@@ -576,10 +870,13 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        const constructs = vault.listConstructs(args);
+        const rawConstructs = vault.listConstructs(args);
+        const constructs = isSummaryOnly
+          ? rawConstructs.map(({ absolutePath: _abs, ...rest }) => rest)
+          : rawConstructs;
         return okResult({
           ok: true,
-          vaultPath: vault.rootDir,
+          ...(isSummaryOnly ? { privacyTier } : { vaultPath: vault.rootDir }),
           count: constructs.length,
           constructs,
         });
@@ -625,6 +922,74 @@ export function registerAllTools(
         } else if (args.includeSequence) {
           seq = c.sequence;
         }
+
+        if (isSummaryOnly) {
+          const untrustedRefs: UntrustedTextRef[] = [];
+          if (c.description && c.description.trim().length > 0) {
+            untrustedRefs.push(
+              makeUntrustedTextRef(
+                "description",
+                `untrusted://construct/${c.id}/description`,
+                c.description,
+              ),
+            );
+          }
+          const sanitizedFeatures = c.features.map((feat, idx) => {
+            if (feat.notes && feat.notes.trim().length > 0) {
+              untrustedRefs.push(
+                makeUntrustedTextRef(
+                  `features[${idx}].notes`,
+                  `untrusted://construct/${c.id}/feature/${feat.id}/notes`,
+                  feat.notes,
+                ),
+              );
+              const { notes: _notes, ...rest } = feat;
+              return rest;
+            }
+            return feat;
+          });
+          const sanitizedPrimers = c.primers.map((primer, idx) => {
+            if (primer.notes && primer.notes.trim().length > 0) {
+              untrustedRefs.push(
+                makeUntrustedTextRef(
+                  `primers[${idx}].notes`,
+                  `untrusted://construct/${c.id}/primer/${primer.id}/notes`,
+                  primer.notes,
+                ),
+              );
+              const { notes: _notes, ...rest } = primer;
+              return rest;
+            }
+            return primer;
+          });
+          const { description: _desc, ...constructWithoutDesc } = c;
+          return okResult({
+            ok: true,
+            privacyTier,
+            relativePath: loaded.relativePath,
+            ...(loaded.sourceRecordCount && loaded.sourceRecordCount > 1
+              ? {
+                  sourceRecordIndex: loaded.sourceRecordIndex,
+                  sourceRecordCount: loaded.sourceRecordCount,
+                }
+              : {}),
+            construct: {
+              ...constructWithoutDesc,
+              features: sanitizedFeatures,
+              primers: sanitizedPrimers,
+              sequence: seq,
+              sequenceLength: c.sequence.length,
+              gcPercent:
+                c.moleculeType === "protein" ? undefined : Number(gcContent(c.sequence).toFixed(2)),
+            },
+            untrusted: {
+              trust: "untrusted" as const,
+              redacted: true,
+              refs: untrustedRefs,
+            },
+          });
+        }
+
         return okResult({
           ok: true,
           relativePath: loaded.relativePath,
@@ -733,7 +1098,7 @@ export function registerAllTools(
               : Number(gcContent(construct.sequence).toFixed(2)),
           annotatedFeatureCount,
           relativePath: saved.relativePath,
-          absolutePath: saved.absolutePath,
+          ...(isSummaryOnly ? {} : { absolutePath: saved.absolutePath }),
         });
       } catch (err) {
         return errResult(err);
@@ -953,7 +1318,7 @@ export function registerAllTools(
           format: normalized,
           isBinary,
           sizeBytes,
-          outputPath: writtenPath,
+          outputPath: writtenPath ? redactPath(writtenPath) : undefined,
           ...(shouldInclude
             ? isBinary
               ? { contentBase64: bytesToBase64(data as Uint8Array) }
@@ -1923,6 +2288,16 @@ export function registerAllTools(
         reference: z.string().describe("Reference construct name, ID, or path"),
         tracePaths: z.array(z.string()).min(1).describe("Paths to .ab1, .scf, or .ztr chromatogram files"),
         minCoveragePercent: z.number().min(0).max(100).optional(),
+        targetIntervals: z
+          .array(
+            z.object({
+              start: z.number().int().min(0),
+              end: z.number().int().min(1),
+              label: z.string().optional(),
+            }),
+          )
+          .optional()
+          .describe("Optional required target intervals [start, end) that must be covered for verification"),
         updateConstruct: z.boolean().optional().default(false),
       },
     },
@@ -1931,13 +2306,21 @@ export function registerAllTools(
         const loaded = vault.loadConstruct(args.reference);
         assertDnaConstruct(loaded.construct, "verify_sanger_ab1");
         const traces = args.tracePaths.map((p) => vault.loadTrace(p));
-        const report = verifySangerTraces(loaded.construct, traces, {
+        const verifyOpts: Parameters<typeof verifySangerTraces>[2] & {
+          targetIntervals?: Array<{ start: number; end: number; label?: string }>;
+        } = {
           minCoveragePercent: args.minCoveragePercent,
-        });
+          ...(args.targetIntervals ? { targetIntervals: args.targetIntervals } : {}),
+        };
+        const report = verifySangerTraces(loaded.construct, traces, verifyOpts);
 
         let savedPath: string | undefined;
         let warning: string | undefined;
         if (args.updateConstruct) {
+          const persistedVerificationStatus =
+            report.status === "insufficient_coverage"
+              ? ("insufficient_coverage" as unknown as typeof report.verificationStatus)
+              : report.verificationStatus;
           const updated: Construct = {
             ...loaded.construct,
             alignments: [...loaded.construct.alignments, ...report.alignments],
@@ -1946,7 +2329,7 @@ export function registerAllTools(
               updatedAt: new Date().toISOString(),
               inventory: {
                 ...loaded.construct.metadata.inventory,
-                sequenceVerified: report.passed ? "verified" : "mismatches",
+                sequenceVerified: persistedVerificationStatus,
               },
             },
           };
@@ -2317,8 +2700,8 @@ export function registerAllTools(
           ok: true,
           dryRun: args.dryRun,
           source: bundle.source,
-          vaultPath: vault.rootDir,
-          scannedPaths: scannedPaths.map((p) => path.resolve(p)),
+          ...(isSummaryOnly ? { privacyTier } : { vaultPath: vault.rootDir }),
+          scannedPaths: scannedPaths.map((p) => redactPath(path.resolve(p))),
           missingPaths,
           counts: merged.summary.counts,
           renamedItems: merged.summary.renamedItems,
@@ -2335,17 +2718,24 @@ export function registerAllTools(
   const loadVaultLims = (): { db: LimsDatabase; filePath: string } => {
     const filePath = path.join(vault.rootDir, ".pstash", "lims.json");
     if (fs.existsSync(filePath)) {
+      const rawBytes = fs.readFileSync(filePath);
       try {
-        return { db: LimsDatabase.fromJSON(fs.readFileSync(filePath, "utf8")), filePath };
-      } catch {
-        // Fallback to seeded database if corrupted
+        return { db: LimsDatabase.fromJSON(rawBytes.toString("utf8")), filePath };
+      } catch (err) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const quarantinePath = `${filePath}.corrupt.${stamp}`;
+        atomicWriteFileSync(quarantinePath, new Uint8Array(rawBytes), 0o600);
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `LIMS_CORRUPT: Failed to parse "${path.basename(filePath)}" (${reason}). Quarantined damaged file to "${path.basename(quarantinePath)}" (0600) and refused to reset to default LIMS database.`,
+        );
       }
     }
     return { db: createDefaultLimsDatabase(), filePath };
   };
   const saveVaultLims = (db: LimsDatabase, filePath: string): void => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, db.toJSON(), "utf8");
+    atomicWriteFileSync(filePath, db.toJSON(), 0o600);
   };
 
   // 28. clone_gateway
@@ -2567,7 +2957,9 @@ export function registerAllTools(
         const pdfBytes = exportConstructPdf(construct, { pageSize: args.pageSize });
         let savedPath: string | undefined;
         if (args.outputPath) {
-          savedPath = vault.writeOutputFile(args.outputPath, pdfBytes, vault.allowExternalPaths);
+          savedPath = redactPath(
+            vault.writeOutputFile(args.outputPath, pdfBytes, vault.allowExternalPaths),
+          );
         }
         return okResult({
           ok: true,
@@ -2802,11 +3194,20 @@ export function registerAllTools(
         end: z.number().int().min(0).optional(),
         viewMode: z.enum(["map", "split", "sequence"]).optional(),
         inspectorTab: z.string().optional(),
+        timeoutMs: z.number().int().min(100).max(5000).optional(),
       },
     },
     async (args) => {
-      sync.emitUiFocus(args);
-      return okResult({ ok: true, focused: args });
+      const { timeoutMs, ...focusPayload } = args;
+      const delivered = await sync.sendUiFocus(focusPayload, timeoutMs);
+      if (!delivered) {
+        return okResult({
+          ok: false,
+          connected: false,
+          error: "No live pStash Desktop canvas acknowledged the focus request.",
+        });
+      }
+      return okResult({ ok: true, connected: true, focused: focusPayload });
     },
   );
 
@@ -3137,6 +3538,7 @@ export function registerAllTools(
     },
     async (args) => {
       try {
+        assertOnlineAllowed("notion_sync");
         const token = args.token ?? process.env.NOTION_API_KEY;
         if (!token) {
           throw new Error("Notion token required (pass `token` or set NOTION_API_KEY).");
@@ -3209,6 +3611,7 @@ export function registerAllTools(
     },
     async (args) => {
       try {
+        assertOnlineAllowed("google_workspace_sync");
         const token = args.accessToken ?? process.env.GOOGLE_ACCESS_TOKEN;
         if (!token) {
           throw new Error(
@@ -3310,6 +3713,7 @@ export function registerAllTools(
     },
     async (args) => {
       try {
+        assertOnlineAllowed("db_fetch_public_sequence");
         const res =
           args.source === "addgene"
             ? await fetchAddgenePlasmid(args.accessionOrSymbol)
@@ -3781,6 +4185,7 @@ export function registerAllTools(
     },
     async (args) => {
       try {
+        assertOnlineAllowed("notion_sync_database");
         const token =
           args.token?.trim() ||
           process.env.NOTION_API_KEY?.trim() ||
@@ -3978,9 +4383,9 @@ export function registerAllTools(
 
         const writtenPaths: string[] = [];
         if (entries.length > 0) {
-          if (args.outputPath) writtenPaths.push(vault.writeOutputFile(args.outputPath, content, false));
-          if (args.fastaOutputPath && fastaContent) writtenPaths.push(vault.writeOutputFile(args.fastaOutputPath, fastaContent, false));
-          if (args.limitsOutputPath && limitsTsv) writtenPaths.push(vault.writeOutputFile(args.limitsOutputPath, limitsTsv, false));
+          if (args.outputPath) writtenPaths.push(redactPath(vault.writeOutputFile(args.outputPath, content, false)));
+          if (args.fastaOutputPath && fastaContent) writtenPaths.push(redactPath(vault.writeOutputFile(args.fastaOutputPath, fastaContent, false)));
+          if (args.limitsOutputPath && limitsTsv) writtenPaths.push(redactPath(vault.writeOutputFile(args.limitsOutputPath, limitsTsv, false)));
         } else if (args.outputPath || args.fastaOutputPath || args.limitsOutputPath) {
           warnings.push("Nothing to order after the reuse check; no vendor file was written.");
         }
@@ -4092,7 +4497,7 @@ export function registerAllTools(
         let publishedDir: string | undefined;
         if (args.outputDir) {
           const published = vault.writeOutputDirectory(args.outputDir, plan.files, false);
-          writtenPaths = published.writtenPaths;
+          writtenPaths = published.writtenPaths.map((p) => redactPath(p));
           publishedDir = published.runDir;
         }
         const savedConstructs: string[] = [];
@@ -4266,4 +4671,8 @@ export function registerAllTools(
       }
     },
   );
+  } finally {
+    (server as unknown as { registerTool: typeof server.registerTool }).registerTool =
+      origRegisterTool;
+  }
 }

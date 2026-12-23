@@ -23,6 +23,7 @@ import {
   Radio,
   Redo2,
   RefreshCw,
+  Send,
   Settings,
   Share2,
   ShieldCheck,
@@ -48,6 +49,7 @@ import {
   isTauriEnvironment,
 } from "../common";
 import { useStrictOffline } from "../../lib/offline";
+import { dispatchStudioHandoff } from "../../lib/osi-handoff";
 import { formatPlatformLabel, openReleaseDownload } from "../../lib/update-checker";
 import { OsiMobileTitleBar } from "./OsiMobileTitleBar";
 import {
@@ -202,6 +204,47 @@ export const TitleBar: React.FC = () => {
     }
     setRenamingId(null);
     setRenameDraft("");
+  };
+
+  const handleStudioHandoff = async (targetApp: "figsmith" | "sigcurve") => {
+    if (!activeConstruct) return;
+    setExportMenuOpen(false);
+    const { activeEnzymes, addToast } = useWorkbenchStore.getState();
+    const label = targetApp === "figsmith" ? "FigSmith" : "SigCurve";
+    try {
+      const res = await dispatchStudioHandoff(
+        targetApp,
+        activeConstruct,
+        targetApp === "figsmith"
+          ? { mapMode: displayedMapMode, enzymes: activeEnzymes }
+          : undefined,
+      );
+      if (res.status === "sent") {
+        addToast({
+          kind: "success",
+          title: `Sent ${activeConstruct.name} to ${label}`,
+          description: res.filename,
+        });
+      } else if (res.status === "saved") {
+        addToast({
+          kind: "success",
+          title: `Saved ${label} handoff (${res.filename})`,
+          description: res.path ?? res.note,
+        });
+      } else if (res.status === "error") {
+        addToast({
+          kind: "error",
+          title: `Handoff to ${label} failed`,
+          description: res.error,
+        });
+      }
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: `Handoff to ${label} failed`,
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
   };
 
   const tabMenuItems: ContextMenuItem[] = tabContextMenu
@@ -794,7 +837,7 @@ export const TitleBar: React.FC = () => {
               <div
                 role="menu"
                 aria-label="Export formats"
-                className={`absolute right-0 top-full mt-1.5 z-50 w-56 rounded-xl border p-1 shadow-2xl backdrop-blur-xl cg-modal-in ${
+                className={`absolute right-0 top-full mt-1.5 z-50 w-64 rounded-xl border p-1 shadow-2xl backdrop-blur-xl cg-modal-in ${
                   isDark
                     ? "bg-[#161A26]/98 border-white/15 text-slate-100"
                     : "bg-white border-slate-200 text-slate-900"
@@ -898,6 +941,48 @@ export const TitleBar: React.FC = () => {
                   <span className="flex items-center gap-1.5">
                     <Share2 className="w-3.5 h-3.5 text-indigo-400" />
                     <span>Copy Read-Only #embed Link</span>
+                  </span>
+                </button>
+                <div
+                  className={`my-1 border-t ${
+                    isDark ? "border-white/[0.08]" : "border-slate-200"
+                  }`}
+                />
+                <div
+                  className={`px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider ${
+                    isDark ? "text-slate-400" : "text-slate-500"
+                  }`}
+                >
+                  Open Science Infra Handoff
+                </div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleStudioHandoff("figsmith")}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                    isDark
+                      ? "text-slate-200 hover:bg-violet-500/20 hover:text-white"
+                      : "text-slate-700 hover:bg-violet-50 hover:text-violet-800"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                    <span>Send to FigSmith (Vector SVG)</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => void handleStudioHandoff("sigcurve")}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center justify-between gap-2 cursor-pointer ${
+                    isDark
+                      ? "text-slate-200 hover:bg-violet-500/20 hover:text-white"
+                      : "text-slate-700 hover:bg-violet-50 hover:text-violet-800"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Send className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Send to SigCurve (Structured Table)</span>
                   </span>
                 </button>
               </div>

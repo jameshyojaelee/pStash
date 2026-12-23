@@ -1,7 +1,15 @@
 import { defineConfig } from "vitest/config";
 import path from "node:path";
 
+const repoRoot = __dirname;
+const relCwd = path.relative(repoRoot, process.cwd()).split(path.sep).join("/");
+const subpackageMatch = /^(packages|apps)\/[^/]+/.exec(relCwd);
+const includePatterns = subpackageMatch
+  ? [`${subpackageMatch[0]}/src/**/*.test.{ts,tsx}`]
+  : ["packages/*/src/**/*.test.ts", "apps/*/src/**/*.test.{ts,tsx}"];
+
 export default defineConfig({
+  root: repoRoot,
   resolve: {
     alias: [
       { find: /^@pstash\/bio-data$/, replacement: path.resolve(__dirname, "packages/bio-data/src/index.ts") },
@@ -16,7 +24,7 @@ export default defineConfig({
     ],
   },
   test: {
-    include: ["packages/*/src/**/*.test.ts", "apps/*/src/**/*.test.{ts,tsx}"],
+    include: includePatterns,
     environment: "node",
     globals: false,
     passWithNoTests: false,

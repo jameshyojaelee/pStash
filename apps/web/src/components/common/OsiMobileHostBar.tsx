@@ -8,112 +8,17 @@ import {
 } from "lucide-react";
 import {
   type Construct,
-  exportCircularMapSvg,
-  exportLinearMapSvg,
   serializeConstruct,
 } from "@pstash/bio-core";
-import { bytesToBase64, saveExportFile } from "../../lib/file-export";
+import { saveExportFile } from "../../lib/file-export";
+import { dispatchStudioHandoff, sanitizeHandoffSlug } from "../../lib/osi-handoff";
 import { useWorkbenchStore } from "../../store/workbench-store";
-import { getOsiHost, osiPlatform } from "./platform";
+import { getOsiHost, isOsiMobileHost, osiPlatform } from "./platform";
 
 export interface OsiMobileHostBarProps {
   activeConstruct: Construct | null;
   theme: "dark" | "light";
   onPickMobileFiles: () => Promise<void> | void;
-}
-
-function sanitizeFileSlug(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "construct";
-}
-
-function escapeCsvCell(value: string | number | undefined | null): string {
-  const s = value === undefined || value === null ? "" : String(value);
-  if (/[",\r\n]/.test(s)) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
-}
-
-function computeGcPercent(seq: string): number {
-  if (!seq.length) return 0;
-  let gc = 0;
-  for (let i = 0; i < seq.length; i++) {
-    const ch = seq.charCodeAt(i);
-    if (ch === 71 || ch === 103 || ch === 67 || ch === 99) gc++;
-  }
-  return Number(((gc / seq.length) * 100).toFixed(2));
-}
-
-function buildConstructFeaturesCsv(construct: Construct): string {
-  const lines: string[] = [
-    "kind,name,type,start_bp,end_bp,length_bp,strand,gc_pct,tm_c",
-  ];
-  const seq = construct.sequence || "";
-
-  lines.push(
-    [
-      "construct",
-      construct.name,
-      construct.topology,
-      1,
-      seq.length,
-      seq.length,
-      1,
-      computeGcPercent(seq),
-      "",
-    ]
-      .map(escapeCsvCell)
-      .join(","),
-  );
-
-  for (const feat of construct.features ?? []) {
-    const segs = feat.segments ?? [];
-    const firstStart = segs[0]?.start ?? 0;
-    const lastEnd = segs[segs.length - 1]?.end ?? firstStart;
-    let subseq = "";
-    for (const seg of segs) {
-      const s0 = Math.max(0, Math.min(seq.length, seg.start));
-      const e0 = Math.max(0, Math.min(seq.length, seg.end));
-      subseq += e0 >= s0 ? seq.slice(s0, e0) : seq.slice(s0) + seq.slice(0, e0);
-    }
-    const lengthBp = subseq.length;
-    lines.push(
-      [
-        "feature",
-        feat.name,
-        feat.type,
-        firstStart + 1,
-        lastEnd,
-        lengthBp,
-        feat.strand ?? 1,
-        computeGcPercent(subseq),
-        "",
-      ]
-        .map(escapeCsvCell)
-        .join(","),
-    );
-  }
-
-  for (const primer of construct.primers ?? []) {
-    const pSeq = primer.sequence || "";
-    lines.push(
-      [
-        "primer",
-        primer.name,
-        "primer",
-        (primer.start ?? 0) + 1,
-        primer.end ?? pSeq.length,
-        pSeq.length,
-        primer.strand ?? 1,
-        computeGcPercent(pSeq),
-        primer.tm !== undefined ? Number(primer.tm.toFixed(1)) : "",
-      ]
-        .map(escapeCsvCell)
-        .join(","),
-    );
-  }
-
-  return lines.join("\n") + "\n";
 }
 
 /**
@@ -148,7 +53,7 @@ export const OsiMobileHostBar: React.FC<OsiMobileHostBarProps> = ({
     };
   }, [sendMenuOpen]);
 
-  if (!host) return null;
+  if (!host || !isOsiMobileHost()) return null;
 
   const isDark = theme === "dark";
   const addToast = useWorkbenchStore.getState().addToast;
@@ -189,7 +94,7 @@ export const OsiMobileHostBar: React.FC<OsiMobileHostBarProps> = ({
     setBusyAction("share");
     try {
       const payload = serializeConstruct(activeConstruct, "genbank");
-      const filename = `${sanitizeFileSlug(activeConstruct.name)}.gb`;
+      const filename = `${sanitizeHandoffSlug(activeConstruct.name)}.gb`;
       const res = await saveExportFile({
         filename,
         content: payload,
@@ -227,37 +132,27 @@ export const OsiMobileHostBar: React.FC<OsiMobileHostBarProps> = ({
     setBusyAction("figsmith");
     try {
       const state = useWorkbenchStore.getState();
-      const svg =
-        activeConstruct.topology === "circular" && state.mapMode === "circular"
-          ? exportCircularMapSvg(activeConstruct, {
-              theme: "light",
-              enzymes: state.activeEnzymes,
-              maxEnzymes: 12,
-              showScaleBar: true,
-            })
-          : exportLinearMapSvg(activeConstruct, {
-              theme: "light",
-              enzymes: state.activeEnzymes,
-              maxEnzymes: 12,
-              showScaleBar: true,
-            });
-      const bytesBase64 = bytesToBase64(new TextEncoder().encode(svg));
-      const filename = `${sanitizeFileSlug(activeConstruct.name)}.svg`;
-      const handoff = await osiPlatform.createHandoff({
-        fromStudio: "pstash",
-        toStudio: "figsmith",
-        mimeType: "image/svg+xml",
-        filename,
-        bytesBase64,
-        label: `${activeConstruct.name} Plasmid Map`,
+      const res = await dispatchStudioHandoff("figsmith", activeConstruct, {
+        mapMode: state.mapMode,
+        enzymes: state.activeEnzymes,
       });
-      await host.openStudio("figsmith", { handoffId: handoff.handoffId });
-      void osiPlatform.triggerHaptic("success");
-      addToast({
-        kind: "success",
-        title: "Sent plasmid map to FigSmith",
-        description: filename,
-      });
+      if (res.status === "sent" || res.status === "saved") {
+        void osiPlatform.triggerHaptic("success");
+        addToast({
+          kind: "success",
+          title:
+            res.status === "sent"
+              ? "Sent plasmid map to FigSmith"
+              : "Exported FigSmith vector handoff",
+          description: res.path ?? res.filename,
+        });
+      } else if (res.status === "error") {
+        addToast({
+          kind: "error",
+          title: "Handoff to FigSmith failed",
+          description: res.error,
+        });
+      }
     } catch (err) {
       addToast({
         kind: "error",
@@ -275,24 +170,24 @@ export const OsiMobileHostBar: React.FC<OsiMobileHostBarProps> = ({
     void osiPlatform.triggerHaptic("medium");
     setBusyAction("sigcurve");
     try {
-      const csv = buildConstructFeaturesCsv(activeConstruct);
-      const bytesBase64 = bytesToBase64(new TextEncoder().encode(csv));
-      const filename = `${sanitizeFileSlug(activeConstruct.name)}_features.csv`;
-      const handoff = await osiPlatform.createHandoff({
-        fromStudio: "pstash",
-        toStudio: "sigcurve",
-        mimeType: "text/csv",
-        filename,
-        bytesBase64,
-        label: `${activeConstruct.name} Features & Primers`,
-      });
-      await host.openStudio("sigcurve", { handoffId: handoff.handoffId });
-      void osiPlatform.triggerHaptic("success");
-      addToast({
-        kind: "success",
-        title: "Sent construct table to SigCurve",
-        description: filename,
-      });
+      const res = await dispatchStudioHandoff("sigcurve", activeConstruct);
+      if (res.status === "sent" || res.status === "saved") {
+        void osiPlatform.triggerHaptic("success");
+        addToast({
+          kind: "success",
+          title:
+            res.status === "sent"
+              ? "Sent construct table to SigCurve"
+              : "Exported SigCurve handoff",
+          description: res.path ?? res.filename,
+        });
+      } else if (res.status === "error") {
+        addToast({
+          kind: "error",
+          title: "Handoff to SigCurve failed",
+          description: res.error,
+        });
+      }
     } catch (err) {
       addToast({
         kind: "error",
@@ -452,7 +347,7 @@ export const OsiMobileHostBar: React.FC<OsiMobileHostBarProps> = ({
                     isDark ? "text-slate-400" : "text-slate-500"
                   }`}
                 >
-                  Features &amp; primers table (.csv)
+                  Features &amp; primers (.osi-handoff.json)
                 </span>
               </button>
             </div>

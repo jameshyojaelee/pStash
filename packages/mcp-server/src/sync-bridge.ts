@@ -197,13 +197,14 @@ export class SyncBridge {
    * Attempt to send a SyncEvent with a short bounded timeout.
    * Returns `true` if delivered, `false` if desktop app is unavailable. Never throws.
    */
-  async sendEvent(event: ExtendedSyncEvent): Promise<boolean> {
+  async sendEvent(event: ExtendedSyncEvent, timeoutMs?: number): Promise<boolean> {
     this.recordEvent(event);
     if (!this.enabled) return false;
-    return this.deliverEvent(event);
+    return this.deliverEvent(event, timeoutMs);
   }
 
-  private deliverEvent(event: ExtendedSyncEvent): Promise<boolean> {
+  private deliverEvent(event: ExtendedSyncEvent, timeoutMs?: number): Promise<boolean> {
+    const effectiveTimeout = timeoutMs ?? this.connectTimeoutMs;
     return new Promise<boolean>((resolve) => {
       let settled = false;
       let ws: WebSocket | null = null;
@@ -226,7 +227,7 @@ export class SyncBridge {
         resolve(ok);
       };
 
-      const timer = setTimeout(() => finish(false), this.connectTimeoutMs);
+      const timer = setTimeout(() => finish(false), effectiveTimeout);
       if (typeof timer.unref === "function") {
         timer.unref();
       }
@@ -238,7 +239,7 @@ export class SyncBridge {
           bridgeFilePath: this.bridgeFilePath,
         });
         ws = new WebSocket(conn.url, {
-          handshakeTimeout: this.connectTimeoutMs,
+          handshakeTimeout: effectiveTimeout,
           ...(conn.headers ? { headers: conn.headers } : {}),
         });
 
@@ -322,6 +323,27 @@ export class SyncBridge {
       source: this.source,
       payload,
     });
+  }
+
+  async sendUiFocus(
+    payload: {
+      constructId?: string;
+      start?: number;
+      end?: number;
+      viewMode?: "map" | "split" | "sequence";
+      inspectorTab?: string;
+    },
+    timeoutMs?: number,
+  ): Promise<boolean> {
+    return this.sendEvent(
+      {
+        type: "ui.focus",
+        timestamp: new Date().toISOString(),
+        source: this.source,
+        payload,
+      },
+      timeoutMs,
+    );
   }
 
   emitUiCallout(callout: CanvasCallout): void {

@@ -18,6 +18,7 @@ import {
   createPStashMcpServer,
 } from "./server";
 import { ALL_TOOL_NAMES } from "./tools/register-tools";
+import { atomicWriteFileSync } from "./vault-io";
 
 export const DEFAULT_HTTP_MCP_PORT = 47822;
 export const DEFAULT_HTTP_MCP_HOST = "127.0.0.1";
@@ -38,14 +39,16 @@ export interface PStashHttpMcpServerOptions extends PStashMcpServerOptions {
   token?: string;
   /**
    * Explicitly allow unauthenticated requests on loopback (`127.0.0.1` / `localhost` / `::1`).
-   * Defaults to `true` on loopback unless `requireAuth` or `token` is set. Ignored on non-loopback binds.
+   * Defaults to `false` (mandatory per-launch Bearer token auth even on loopback). Ignored on non-loopback binds.
    */
   allowNoAuth?: boolean;
   /** Force Bearer token authentication even on localhost (auto-generates a random token if `token` is omitted). */
   requireAuth?: boolean;
-  /** Explicit allowlist of additional browser `Origin` values (localhost/127.0.0.1 origins are allowed by default). */
+  /** Optional file path where runtime HTTP MCP token metadata is written with strict `0600` permissions. */
+  tokenFilePath?: string;
+  /** Explicit allowlist of additional browser `Origin` values (only packaged Tauri app origins are allowed by default). */
   allowedOrigins?: string[];
-  /** Explicit allowlist of additional `Host` hostnames (for reverse proxies/tunnels). */
+  /** Explicit allowlist of additional `Host` hostnames or `host:port` values (for reverse proxies/tunnels). */
   allowedHosts?: string[];
   /** Idle session expiry in milliseconds (default: 30 minutes). */
   sessionTtlMs?: number;
@@ -75,12 +78,17 @@ interface ActiveMcpSession {
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const PACKAGED_APP_ORIGINS = new Set([
+  "tauri://localhost",
+  "https://tauri.localhost",
+  "http://tauri.localhost",
+]);
 
 function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(host.trim().toLowerCase());
 }
 
-function extractHostname(rawHostHeader: string): string | null {
+function parseHostHeader(rawHostHeader: string): { hostname: string; port?: number } | null {
   const trimmed = rawHostHeader.trim().toLowerCase();
   if (!trimmed || trimmed.includes("/") || trimmed.includes("@") || /\s/.test(trimmed)) {
     return null;
@@ -88,54 +96,53 @@ function extractHostname(rawHostHeader: string): string | null {
   if (trimmed.startsWith("[")) {
     const endIdx = trimmed.indexOf("]");
     if (endIdx === -1) return null;
+    const hostname = trimmed.slice(0, endIdx + 1);
     const rest = trimmed.slice(endIdx + 1);
-    if (rest && !/^:\d+$/.test(rest)) return null;
-    return trimmed.slice(0, endIdx + 1);
+    if (!rest) return { hostname };
+    if (!/^:\d+$/.test(rest)) return null;
+    const port = Number.parseInt(rest.slice(1), 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { hostname, port };
   }
   const colonIdx = trimmed.indexOf(":");
   if (colonIdx !== -1) {
     const portPart = trimmed.slice(colonIdx + 1);
     if (!/^\d+$/.test(portPart)) return null;
-    return trimmed.slice(0, colonIdx);
+    const port = Number.parseInt(portPart, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { hostname: trimmed.slice(0, colonIdx), port };
   }
-  return trimmed;
-}
-
-function isLocalhostOrigin(origin: string): boolean {
-  const lower = origin.trim().toLowerCase();
-  if (lower === "tauri://localhost" || lower === "https://tauri.localhost" || lower === "http://tauri.localhost") {
-    return true;
-  }
-  try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return false;
-    }
-    return isLoopbackHost(parsed.hostname);
-  } catch {
-    return false;
-  }
+  return { hostname: trimmed };
 }
 
 function isAllowedOrigin(origin: string, allowedOrigins: ReadonlySet<string>): boolean {
-  if (isLocalhostOrigin(origin)) return true;
-  return allowedOrigins.has(origin.trim());
+  const trimmed = origin.trim();
+  if (PACKAGED_APP_ORIGINS.has(trimmed.toLowerCase())) return true;
+  return allowedOrigins.has(trimmed);
 }
 
 function isAllowedHostHeader(
   rawHostHeader: string | undefined,
   bindHost: string,
+  boundPort: number,
   allowedHosts: ReadonlySet<string>,
 ): boolean {
   if (!rawHostHeader) return false;
-  const hostname = extractHostname(rawHostHeader);
-  if (!hostname) return false;
-  if (LOOPBACK_HOSTS.has(hostname)) return true;
-  if (allowedHosts.has(hostname)) return true;
+  const normalizedRaw = rawHostHeader.trim().toLowerCase();
+  const parsed = parseHostHeader(normalizedRaw);
+  if (!parsed) return false;
+  if (allowedHosts.has(normalizedRaw) || allowedHosts.has(parsed.hostname)) return true;
+
+  const portMatches = boundPort <= 0 || (parsed.port ?? 80) === boundPort;
+  if (LOOPBACK_HOSTS.has(parsed.hostname)) {
+    return portMatches;
+  }
   const normalizedBind = bindHost.trim().toLowerCase();
   if (!isLoopbackHost(normalizedBind) && normalizedBind !== "0.0.0.0" && normalizedBind !== "::") {
     const bindWithBrackets = normalizedBind.includes(":") ? `[${normalizedBind}]` : normalizedBind;
-    if (hostname === normalizedBind || hostname === bindWithBrackets) return true;
+    if (parsed.hostname === normalizedBind || parsed.hostname === bindWithBrackets) {
+      return portMatches;
+    }
   }
   return false;
 }
@@ -632,7 +639,7 @@ export async function startPStashHttpMcpServer(
   let generatedToken: string | undefined;
 
   const mustRequireAuth =
-    !loopback || Boolean(options.requireAuth) || options.allowNoAuth === false;
+    !loopback || Boolean(options.requireAuth) || options.allowNoAuth !== true;
   if (mustRequireAuth && !effectiveToken) {
     generatedToken = `cg_${randomBytes(24).toString("base64url")}`;
     effectiveToken = generatedToken;
@@ -655,10 +662,11 @@ export async function startPStashHttpMcpServer(
   sweepInterval.unref?.();
 
   let resolvedUrl = `http://${host}:${requestedPort}`;
+  let activeBoundPort = requestedPort;
 
   const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    // 1. Validate Host header against DNS rebinding
-    if (!isAllowedHostHeader(req.headers.host, host, allowedHosts)) {
+    // 1. Validate Host header against DNS rebinding (exact host + bound port)
+    if (!isAllowedHostHeader(req.headers.host, host, activeBoundPort, allowedHosts)) {
       sendJson(res, 403, {
         error: "Forbidden",
         message: "Rejected invalid Host header (DNS rebinding protection).",
@@ -807,6 +815,7 @@ export async function startPStashHttpMcpServer(
               allowExternalPaths: options.allowExternalPaths,
               wsUrl: options.wsUrl,
               enableSync: options.enableSync,
+              privacyTier: options.privacyTier,
               name: options.name,
               version: options.version,
             });
@@ -842,6 +851,7 @@ export async function startPStashHttpMcpServer(
             allowExternalPaths: options.allowExternalPaths,
             wsUrl: options.wsUrl,
             enableSync: options.enableSync,
+            privacyTier: options.privacyTier,
             name: options.name,
             version: options.version,
           });
@@ -925,8 +935,29 @@ export async function startPStashHttpMcpServer(
 
   const addr = server.address() as AddressInfo | null;
   const boundPort = addr ? addr.port : requestedPort;
+  activeBoundPort = boundPort;
   const displayHost = host.includes(":") ? `[${host}]` : host;
   resolvedUrl = `http://${displayHost}:${boundPort}`;
+
+  if (options.tokenFilePath && effectiveToken) {
+    atomicWriteFileSync(
+      options.tokenFilePath,
+      `${JSON.stringify(
+        {
+          host,
+          port: boundPort,
+          url: resolvedUrl,
+          mcpEndpoint: `${resolvedUrl}/mcp`,
+          token: effectiveToken,
+          pid: process.pid,
+          createdAt: new Date().toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+      0o600,
+    );
+  }
 
   const close = async (): Promise<void> => {
     clearInterval(sweepInterval);

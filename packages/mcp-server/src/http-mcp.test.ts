@@ -30,17 +30,26 @@ async function callJsonTool<T = Record<string, unknown>>(
 
 describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
   let tmpDir: string;
+  let defaultServer: PStashHttpMcpServerInstance;
   let openServer: PStashHttpMcpServerInstance;
   let protectedServer: PStashHttpMcpServerInstance;
   const authToken = "cg_test_bearer_token_98765";
 
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-http-mcp-test-"));
+    defaultServer = await startPStashHttpMcpServer({
+      port: 0,
+      host: "127.0.0.1",
+      vaultDir: tmpDir,
+      enableSync: false,
+    });
     openServer = await startPStashHttpMcpServer({
       port: 0,
       host: "127.0.0.1",
       vaultDir: tmpDir,
       enableSync: false,
+      allowNoAuth: true,
+      allowedOrigins: ["http://localhost:5173", "http://127.0.0.1:5173"],
     });
     protectedServer = await startPStashHttpMcpServer({
       port: 0,
@@ -52,12 +61,61 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
   });
 
   afterAll(async () => {
+    await defaultServer.close();
     await openServer.close();
     await protectedServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("serves GET /health with transport metadata and strict localhost-only CORS headers", async () => {
+  it("enforces per-launch Bearer token auth by default on loopback and rejects arbitrary localhost Origins", async () => {
+    expect(defaultServer.tokenProtected).toBe(true);
+    expect(defaultServer.generatedToken).toMatch(/^cg_/);
+
+    // Unauthenticated request rejected with 401 by default
+    const unauth = await fetch(defaultServer.mcpEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // Valid generated Bearer token accepted (200)
+    const authed = await fetch(defaultServer.mcpEndpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${defaultServer.generatedToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "default-auth-test", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(authed.status).toBe(200);
+
+    // Arbitrary http://localhost:9999 browser Origin rejected with 403 by default
+    const untrustedLocalOrigin = await fetch(defaultServer.healthEndpoint, {
+      headers: { Origin: "http://localhost:9999" },
+    });
+    expect(untrustedLocalOrigin.status).toBe(403);
+    expect(untrustedLocalOrigin.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Packaged Tauri app Origin is allowed by default
+    const tauriOrigin = await fetch(defaultServer.healthEndpoint, {
+      headers: { Origin: "tauri://localhost" },
+    });
+    expect(tauriOrigin.status).toBe(200);
+    expect(tauriOrigin.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+  });
+
+  it("serves GET /health with transport metadata and strict allowlisted CORS headers", async () => {
     expect(openServer.port).toBeGreaterThan(0);
     const res = await fetch(openServer.healthEndpoint);
     expect(res.status).toBe(200);
@@ -65,7 +123,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
     expect(res.headers.get("access-control-allow-origin")).toBeNull();
     expect(res.headers.get("access-control-expose-headers")).toContain("Mcp-Session-Id");
 
-    // Localhost Origin is reflected cleanly with Vary: Origin
+    // Explicitly allowlisted Origin is reflected cleanly with Vary: Origin
     const localCorsRes = await fetch(openServer.healthEndpoint, {
       headers: { Origin: "http://localhost:5173" },
     });

@@ -3,6 +3,7 @@
  */
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { PStashPrivacyTier } from "./server";
 import type { SyncBridge } from "./sync-bridge";
 import type { VaultManager } from "./vault-io";
 
@@ -10,7 +11,11 @@ export function registerVaultResources(
   server: McpServer,
   vault: VaultManager,
   sync?: SyncBridge,
+  options?: { privacyTier?: PStashPrivacyTier },
 ): void {
+  const privacyTier: PStashPrivacyTier = options?.privacyTier ?? "summary_only";
+  const isSummaryOnly = privacyTier === "summary_only" || privacyTier === "strict_offline";
+
   server.registerResource(
     "vault-constructs",
     "pstash://vault/constructs",
@@ -21,7 +26,10 @@ export function registerVaultResources(
       mimeType: "application/json",
     },
     async (uri) => {
-      const constructs = vault.listConstructs();
+      const rawConstructs = vault.listConstructs();
+      const constructs = isSummaryOnly
+        ? rawConstructs.map(({ absolutePath: _abs, ...rest }) => rest)
+        : rawConstructs;
       return {
         contents: [
           {
@@ -29,7 +37,7 @@ export function registerVaultResources(
             mimeType: "application/json",
             text: JSON.stringify(
               {
-                vaultPath: vault.rootDir,
+                ...(isSummaryOnly ? { privacyTier } : { vaultPath: vault.rootDir }),
                 count: constructs.length,
                 constructs,
               },
@@ -59,7 +67,7 @@ export function registerVaultResources(
             mimeType: "application/json",
             text: JSON.stringify(
               {
-                vaultPath: vault.rootDir,
+                ...(isSummaryOnly ? { privacyTier } : { vaultPath: vault.rootDir }),
                 count: oligos.length,
                 oligos,
               },
@@ -92,7 +100,7 @@ export function registerVaultResources(
             mimeType: "application/json",
             text: JSON.stringify(
               {
-                vaultPath: vault.rootDir,
+                ...(isSummaryOnly ? { privacyTier } : { vaultPath: vault.rootDir }),
                 preferences,
                 customFeatureCount: customFeatures.length,
                 enzymeSets,

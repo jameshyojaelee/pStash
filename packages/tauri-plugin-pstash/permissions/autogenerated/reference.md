@@ -5,7 +5,6 @@ Default permissions for the pStash mobile studio plugin
 #### This default permission set includes the following:
 
 - `allow-api-proxy-request`
-- `allow-vault-set-root`
 - `allow-vault-list`
 - `allow-vault-read-dir`
 - `allow-vault-read-file`
@@ -282,32 +281,6 @@ Enables the vault_read_file command without any pre-configured scope.
 <td>
 
 Denies the vault_read_file command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`pstash:allow-vault-set-root`
-
-</td>
-<td>
-
-Enables the vault_set_root command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`pstash:deny-vault-set-root`
-
-</td>
-<td>
-
-Denies the vault_set_root command without any pre-configured scope.
 
 </td>
 </tr>

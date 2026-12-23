@@ -16,12 +16,24 @@ import { VaultManager } from "./vault-io";
 
 export const MCP_SERVER_VERSION = "0.2.1" as const;
 
+export type PStashPrivacyTier = "open_local_default" | "summary_only" | "strict_offline";
+
+export function resolvePrivacyTier(explicit?: PStashPrivacyTier): PStashPrivacyTier {
+  if (explicit) return explicit;
+  const envVal = process.env.PSTASH_PRIVACY_TIER?.trim().toLowerCase();
+  if (envVal === "open_local_default" || envVal === "summary_only" || envVal === "strict_offline") {
+    return envVal;
+  }
+  return "summary_only";
+}
+
 export interface PStashMcpServerOptions {
   vaultDir?: string;
   allowExternalPaths?: boolean;
   wsUrl?: string;
   enableSync?: boolean;
   syncConnectTimeoutMs?: number;
+  privacyTier?: PStashPrivacyTier;
   name?: string;
   version?: string;
 }
@@ -30,17 +42,19 @@ export interface PStashMcpServerInstance {
   server: McpServer;
   vault: VaultManager;
   sync: SyncBridge;
+  privacyTier: PStashPrivacyTier;
   toolNames: readonly string[];
   close: () => Promise<void>;
 }
 
 /**
- * Create a fully wired pStash `McpServer` instance with all 51 tools,
+ * Create a fully wired pStash `McpServer` instance with all 56 tools,
  * vault resources, and cloning/verification prompts registered.
  */
 export function createPStashMcpServer(
   options: PStashMcpServerOptions = {},
 ): PStashMcpServerInstance {
+  const privacyTier = resolvePrivacyTier(options.privacyTier);
   const vault = new VaultManager(options.vaultDir, {
     allowExternalPaths: options.allowExternalPaths,
   });
@@ -56,14 +70,15 @@ export function createPStashMcpServer(
     version: options.version ?? MCP_SERVER_VERSION,
   });
 
-  registerAllTools(server, vault, sync);
-  registerVaultResources(server, vault, sync);
+  registerAllTools(server, vault, sync, { privacyTier });
+  registerVaultResources(server, vault, sync, { privacyTier });
   registerVaultPrompts(server);
 
   return {
     server,
     vault,
     sync,
+    privacyTier,
     toolNames: ALL_TOOL_NAMES,
     close: async () => {
       await server.close();

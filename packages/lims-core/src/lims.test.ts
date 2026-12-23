@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reverseComplement, rotateOrigin } from "@pstash/bio-core";
+import { createBaseConstruct, reverseComplement, rotateOrigin } from "@pstash/bio-core";
 import { PET28A_EGFP_CONSTRUCT, PUC19_CONSTRUCT } from "@pstash/bio-core/fixtures";
 import {
   BUILTIN_PROTOCOL_TEMPLATES,
@@ -887,5 +887,48 @@ describe("v0.1.6 Adversarial Hardening Regressions (H4.1, H4.4, M4.6, L4.8)", ()
         apiLevel: '2.16"}; import os; #' as "2.16",
       })
     ).toThrow(/apiLevel/i);
+  });
+
+  it("P0-PS-3: defaults PLM resistance schema and unannotated construct registrations to 'unknown' (never 'Ampicillin')", () => {
+    const db = new LimsDatabase();
+    const plmSchema = db.getSchema("PLM");
+    const resistanceField = plmSchema?.fields.find((f) => f.key === "resistance");
+    expect(resistanceField?.options).toContain("unknown");
+    expect(resistanceField?.defaultValue).toBe("unknown");
+
+    // Unannotated construct with no resistance feature or inventory marker
+    const unannotated = createBaseConstruct({
+      name: "pUnknownVector",
+      sequence: "ATGCGTACGTAGCTAGCTAGCTGATCGTAGCTAGCTA",
+      topology: "circular",
+      moleculeType: "dsDNA",
+    });
+    const registeredUnannotated = db.registerConstruct(unannotated);
+    expect(registeredUnannotated.fields.resistance).toBe("unknown");
+    expect(registeredUnannotated.fields.resistance).not.toBe("Ampicillin");
+
+    // Construct with an unrecognized resistance marker also falls back to "unknown"
+    const customMarker = createBaseConstruct({
+      name: "pHygroVector",
+      sequence: "GCTAGCTAGCTAGCATGCGTACGTAGCTAGCTAGCTG",
+      topology: "circular",
+      moleculeType: "dsDNA",
+    });
+    customMarker.features.push({
+      id: "feat-hygro",
+      name: "HygromycinR",
+      type: "resistance",
+      segments: [{ start: 0, end: 15 }],
+      strand: 1,
+      color: "#D55E00",
+    });
+    const registeredCustom = db.registerConstruct(customMarker);
+    expect(registeredCustom.fields.resistance).toBe("unknown");
+
+    // Explicit resistance markers still resolve accurately
+    const registeredAmp = db.registerConstruct(PUC19_CONSTRUCT);
+    expect(registeredAmp.fields.resistance).toBe("Ampicillin");
+    const registeredKan = db.registerConstruct(PET28A_EGFP_CONSTRUCT);
+    expect(registeredKan.fields.resistance).toBe("Kanamycin");
   });
 });

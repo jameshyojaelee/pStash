@@ -201,6 +201,7 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
       vaultDir,
       allowExternalPaths: true,
       enableSync: false,
+      privacyTier: "open_local_default",
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await mcpInstance.server.connect(serverTransport);

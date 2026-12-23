@@ -58,6 +58,8 @@ pub struct HttpMcpStatus {
     pub vault_path: Option<String>,
     pub command: Option<String>,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +97,7 @@ struct RunningHttpMcp {
     host: String,
     vault_path: Option<String>,
     command: String,
+    auth_token: String,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -107,6 +110,18 @@ impl Default for HttpMcpManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn generate_http_mcp_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| format!("Failed generating HTTP MCP auth token: {}", e))?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    Ok(hex)
 }
 
 fn pick_free_loopback_port() -> Result<u16, String> {
@@ -173,6 +188,7 @@ impl HttpMcpManager {
         vault_path: Option<String>,
         command: Option<String>,
         last_error: Option<String>,
+        auth_token: Option<String>,
     ) -> HttpMcpStatus {
         let url = format!("http://{}:{}", host, port);
         HttpMcpStatus {
@@ -187,6 +203,7 @@ impl HttpMcpManager {
             vault_path,
             command,
             last_error,
+            auth_token,
         }
     }
 
@@ -202,6 +219,7 @@ impl HttpMcpManager {
                     None,
                     None,
                     Some("HTTP MCP state lock poisoned".to_string()),
+                    None,
                 );
             }
         };
@@ -219,6 +237,7 @@ impl HttpMcpManager {
                         proc_state.vault_path.clone(),
                         Some(proc_state.command.clone()),
                         err,
+                        Some(proc_state.auth_token.clone()),
                     );
                 }
                 Ok(Some(exit_status)) => {
@@ -241,7 +260,7 @@ impl HttpMcpManager {
                             }
                         });
                     *guard = None;
-                    return Self::build_status(false, port, &host, None, vault, None, err);
+                    return Self::build_status(false, port, &host, None, vault, None, err, None);
                 }
                 Err(_) => {
                     *guard = None;
@@ -253,6 +272,7 @@ impl HttpMcpManager {
             false,
             DEFAULT_HTTP_MCP_PORT,
             DEFAULT_HTTP_MCP_HOST,
+            None,
             None,
             None,
             None,
@@ -286,6 +306,7 @@ impl HttpMcpManager {
                             existing.vault_path.clone(),
                             Some(existing.command.clone()),
                             err,
+                            Some(existing.auth_token.clone()),
                         ));
                     }
                     let _ = existing.child.kill();
@@ -308,9 +329,11 @@ impl HttpMcpManager {
 
         let (program, args, display_cmd) =
             resolve_http_mcp_spawn(effective_port, normalized_vault.as_deref())?;
+        let auth_token = generate_http_mcp_token()?;
 
         let mut cmd = Command::new(&program);
         cmd.args(&args)
+            .env("PSTASH_MCP_TOKEN", &auth_token)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -406,6 +429,7 @@ impl HttpMcpManager {
             normalized_vault.clone(),
             Some(display_cmd.clone()),
             None,
+            Some(auth_token.clone()),
         );
 
         *guard = Some(RunningHttpMcp {
@@ -414,6 +438,7 @@ impl HttpMcpManager {
             host,
             vault_path: normalized_vault,
             command: display_cmd,
+            auth_token,
             last_error,
         });
 
@@ -431,7 +456,7 @@ impl HttpMcpManager {
                 let _ = running.child.wait();
             }
         }
-        Self::build_status(false, last_port, &last_host, None, None, None, None)
+        Self::build_status(false, last_port, &last_host, None, None, None, None, None)
     }
 }
 
@@ -778,6 +803,7 @@ fn resolve_http_mcp_spawn(
         let mut args = vec![
             mcp_dist.to_string_lossy().into_owned(),
             "--http".to_string(),
+            "--auth".to_string(),
             "--port".to_string(),
             port_str,
         ];
@@ -795,6 +821,7 @@ fn resolve_http_mcp_spawn(
             cli_dist.to_string_lossy().into_owned(),
             "mcp".to_string(),
             "--http".to_string(),
+            "--auth".to_string(),
             "--port".to_string(),
             port_str,
         ];
@@ -821,6 +848,7 @@ fn resolve_http_mcp_spawn(
         let mut args = vec![
             "mcp".to_string(),
             "--http".to_string(),
+            "--auth".to_string(),
             "--port".to_string(),
             port_str,
         ];
@@ -1034,19 +1062,72 @@ fn make_backup_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+#[cfg(unix)]
+fn enforce_private_file_mode(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        format!(
+            "Failed setting 0600 permissions on {}: {}",
+            path.display(),
+            e
+        )
+    })
+}
+
+fn create_private_file(path: &Path) -> Result<fs::File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("Failed creating private file {}: {}", path.display(), e))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("Failed creating file {}: {}", path.display(), e))
+    }
+}
+
 fn backup_if_exists(path: &Path) -> Result<Option<PathBuf>, String> {
     if !path.is_file() {
         return Ok(None);
     }
     let backup_path = make_backup_path(path);
-    fs::copy(path, &backup_path).map_err(|e| {
-        format!(
-            "Failed creating backup {} -> {}: {}",
-            path.display(),
-            backup_path.display(),
-            e
-        )
-    })?;
+    let copy_res: Result<(), String> = (|| {
+        let mut src = fs::File::open(path)
+            .map_err(|e| format!("Failed opening {} for backup: {}", path.display(), e))?;
+        let mut dst = create_private_file(&backup_path)?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| {
+            format!(
+                "Failed copying backup {} -> {}: {}",
+                path.display(),
+                backup_path.display(),
+                e
+            )
+        })?;
+        dst.sync_all().map_err(|e| {
+            format!(
+                "Failed syncing backup {}: {}",
+                backup_path.display(),
+                e
+            )
+        })?;
+        #[cfg(unix)]
+        enforce_private_file_mode(&backup_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&backup_path);
+        return Err(err);
+    }
     Ok(Some(backup_path))
 }
 
@@ -1075,14 +1156,15 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     ));
 
     let write_res: Result<(), String> = (|| {
-        let mut tmp_file = fs::File::create(&tmp_path)
-            .map_err(|e| format!("Failed creating temp file {}: {}", tmp_path.display(), e))?;
+        let mut tmp_file = create_private_file(&tmp_path)?;
         tmp_file
             .write_all(content.as_bytes())
             .map_err(|e| format!("Failed writing temp file {}: {}", tmp_path.display(), e))?;
         tmp_file
             .sync_all()
             .map_err(|e| format!("Failed syncing temp file {}: {}", tmp_path.display(), e))?;
+        #[cfg(unix)]
+        enforce_private_file_mode(&tmp_path)?;
         Ok(())
     })();
 
@@ -1091,7 +1173,10 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
         return Err(err);
     }
 
-    crate::fs_vault::atomic_replace_file(&tmp_path, path)
+    crate::fs_vault::atomic_replace_file(&tmp_path, path)?;
+    #[cfg(unix)]
+    enforce_private_file_mode(path)?;
+    Ok(())
 }
 
 fn install_json_mcp_at(
@@ -1414,11 +1499,13 @@ fn install_cli_shim_at(
     node_bin: &str,
     cli_entrypoint: Option<&Path>,
 ) -> Result<InstallCliResult, String> {
-    if let Some(entry) = cli_entrypoint {
-        let raw = entry.to_string_lossy();
-        if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
-            return Err("CLI entrypoint path contains invalid control characters".to_string());
-        }
+    let entry = cli_entrypoint.ok_or_else(|| {
+        "Bundled pStash CLI entrypoint not found. Reinstall pStash Desktop or run `npm run build:desktop-resources` before installing the CLI shim."
+            .to_string()
+    })?;
+    let raw = entry.to_string_lossy();
+    if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+        return Err("CLI entrypoint path contains invalid control characters".to_string());
     }
     let parent = bin_path
         .parent()
@@ -1427,27 +1514,20 @@ fn install_cli_shim_at(
         .map_err(|e| format!("Failed creating {}: {}", parent.display(), e))?;
 
     #[cfg(target_os = "windows")]
-    let script = if let Some(entry) = cli_entrypoint {
-        format!(
-            "@echo off\r\n\"{}\" \"{}\" %*\r\n",
-            node_bin,
-            entry.display()
-        )
-    } else {
-        "@echo off\r\nnpx --yes @pstash/cli %*\r\n".to_string()
-    };
+    let script = format!(
+        "@echo off\r\n\"{}\" \"{}\" %*\r\n",
+        node_bin,
+        entry.display()
+    );
 
     #[cfg(not(target_os = "windows"))]
-    let script = if let Some(entry) = cli_entrypoint {
+    let script = {
         let escaped_node = node_bin.replace('\'', "'\\''");
         let escaped_entry = entry.to_string_lossy().replace('\'', "'\\''");
         format!(
             "#!/usr/bin/env sh\n# pStash CLI shim managed by pStash Desktop (no sudo required)\nset -e\nNODE_BIN='{}'\nif [ ! -x \"$NODE_BIN\" ]; then\n  NODE_BIN=\"$(command -v node || true)\"\nfi\nif [ -z \"$NODE_BIN\" ]; then\n  echo \"pstash error: Node.js (>=20) not found on PATH.\" >&2\n  exit 1\nfi\nexec \"$NODE_BIN\" '{}' \"$@\"\n",
             escaped_node, escaped_entry
         )
-    } else {
-        "#!/usr/bin/env sh\n# pStash CLI shim managed by pStash Desktop (no sudo required)\nexec npx --yes @pstash/cli \"$@\"\n"
-            .to_string()
     };
 
     atomic_write(bin_path, &script)?;
@@ -2159,5 +2239,83 @@ command = "other"
         assert!(resolved_mcp.ends_with("mcp/index.mjs") || resolved_mcp.ends_with("dist/index.js"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_cli_shim_fails_closed_without_bundled_entrypoint() {
+        let tmp = temp_test_dir("cli_shim_fail_closed");
+        let bin_path = tmp.join(".local/bin/pstash");
+
+        let res = install_cli_shim_at(&bin_path, "/opt/homebrew/bin/node", None);
+        assert!(
+            res.is_err(),
+            "install_cli_shim_at must fail closed when bundled entrypoint is missing"
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("Bundled pStash CLI entrypoint not found"),
+            "unexpected error message: {}",
+            err
+        );
+        assert!(
+            !err.contains("npx"),
+            "error message must not reference unpinned npx fallback"
+        );
+        assert!(
+            !bin_path.exists(),
+            "failed shim install must not write any shim file"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_write_and_backup_enforce_0600_permissions() {
+        let tmp = temp_test_dir("private_perms");
+        let cfg = tmp.join("secret_config.json");
+
+        // Seed an initially world-readable file so we also verify tightening on overwrite + backup
+        fs::write(&cfg, "{\"apiKey\":\"initial\"}\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let backup = backup_if_exists(&cfg)
+            .expect("backup should succeed")
+            .expect("backup path expected");
+        atomic_write(&cfg, "{\"apiKey\":\"updated\"}\n").expect("atomic_write should succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_mode = fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+            let bak_mode = fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600, "atomic_write must enforce 0600 permissions");
+            assert_eq!(bak_mode, 0o600, "backup_if_exists must enforce 0600 permissions");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn http_mcp_spawn_enables_bearer_auth_and_generates_token() {
+        let (_program, args, display) =
+            resolve_http_mcp_spawn(DEFAULT_HTTP_MCP_PORT, None).expect("resolve http mcp spawn");
+        assert!(
+            args.iter().any(|a| a == "--auth"),
+            "HTTP MCP spawn must pass --auth"
+        );
+        assert!(
+            !display.contains("--token"),
+            "HTTP MCP command line must not embed bearer tokens in argv"
+        );
+
+        let token_a = generate_http_mcp_token().expect("generate token A");
+        let token_b = generate_http_mcp_token().expect("generate token B");
+        assert_eq!(token_a.len(), 64);
+        assert_ne!(token_a, token_b);
+        assert!(token_a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

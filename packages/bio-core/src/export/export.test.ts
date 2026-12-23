@@ -6,6 +6,7 @@ import {
 import { simulateAgaroseGel } from "../enzymes/gel";
 import type { PrimerOrderEntry } from "../types/cloning";
 import {
+  OKABE_ITO_PALETTE,
   assignWellCoordinates,
   exportCircularMapSvg,
   exportConstructPdf,
@@ -341,10 +342,12 @@ describe("v0.1.6 Hardening Regressions (M4.6, M4.7)", () => {
       ],
     };
     const circ = exportCircularMapSvg(hostile, {
+      palette: "feature",
       fontSans: 'Arial}</style><script>alert(1)</script>',
       fontMono: 'Mono}</style><img src=x onerror=alert(1)>',
     });
     const lin = exportLinearMapSvg(hostile, {
+      palette: "feature",
       fontSans: 'Arial}</style><script>alert(1)</script>',
       fontMono: 'Mono}</style><script>alert(2)</script>',
     });
@@ -485,5 +488,111 @@ describe("v0.1.6 Hardening Regressions (M4.6, M4.7)", () => {
     expect(seen).toEqual(warnings);
     expect(warnings[0]).toMatch(/long_250.*252 bp.*200 bp/);
     expect(warnings[1]).toMatch(/huge_320.*320 bp.*300 bp/);
+  });
+
+  it("P0-PS-7 & OSI v2: emits okabe-ito default palette, physical mm metadata, unique feature id/data-osi-ref, and FigSmith-safe SVG", () => {
+    expect(OKABE_ITO_PALETTE).toEqual([
+      "#E69F00",
+      "#56B4E9",
+      "#009E73",
+      "#F0E442",
+      "#0072B2",
+      "#D55E00",
+      "#CC79A7",
+      "#000000",
+    ]);
+
+    const circDefault = exportCircularMapSvg(PUC19_CONSTRUCT);
+    const linDefault = exportLinearMapSvg(PUC19_CONSTRUCT);
+
+    // Default OSI v2 root metadata attributes (96 dpi -> mm)
+    expect(circDefault).toContain('data-osi-palette="okabe-ito"');
+    expect(circDefault).toContain('data-osi-width-mm="222.25"');
+    expect(circDefault).toContain('data-osi-height-mm="190.5"');
+    expect(linDefault).toContain('data-osi-palette="okabe-ito"');
+    expect(linDefault).toContain('data-osi-width-mm="243.42"');
+
+    // Explicit widthMm / heightMm overrides
+    const circCustomMm = exportCircularMapSvg(PUC19_CONSTRUCT, {
+      widthMm: 89,
+      heightMm: 76.5,
+      palette: "feature",
+    });
+    expect(circCustomMm).toContain('data-osi-palette="feature"');
+    expect(circCustomMm).toContain('data-osi-width-mm="89"');
+    expect(circCustomMm).toContain('data-osi-height-mm="76.5"');
+
+    const linCustomMm = exportLinearMapSvg(PUC19_CONSTRUCT, {
+      widthMm: 180,
+      heightMm: 60,
+    });
+    expect(linCustomMm).toContain('data-osi-width-mm="180"');
+    expect(linCustomMm).toContain('data-osi-height-mm="60"');
+
+    // Every feature uses canonical Okabe-Ito colors by default and carries unique sanitized id + data-osi-ref + bp metadata
+    const okabeSet = new Set<string>(OKABE_ITO_PALETTE);
+    for (const [label, svg] of [
+      ["circular", circDefault],
+      ["linear", linDefault],
+    ] as const) {
+      // FigSmith SVG firewall compliance: no <switch>, <metadata>, <script>, <foreignObject>, or inline on* handlers
+      expect(svg, `${label} must not contain <switch>`).not.toMatch(/<switch\b/i);
+      expect(svg, `${label} must not contain <metadata>`).not.toMatch(/<metadata\b/i);
+      expect(svg, `${label} must not contain <script>`).not.toMatch(/<script\b/i);
+      expect(svg, `${label} must not contain <foreignObject>`).not.toMatch(/<foreignObject\b/i);
+      expect(svg, `${label} must not contain inline event handlers`).not.toMatch(/\son[a-z]+\s*=/i);
+
+      const featureIds = [...svg.matchAll(/id="(pstash-feat-[^"]+)"/g)].map((m) => m[1]);
+      expect(featureIds.length).toBeGreaterThanOrEqual(PUC19_CONSTRUCT.features.length);
+      expect(new Set(featureIds).size).toBe(featureIds.length);
+
+      for (const feat of PUC19_CONSTRUCT.features) {
+        expect(svg).toContain(`data-osi-ref="pstash:feature:${feat.id}"`);
+        expect(svg).toContain(`data-feature-name="${feat.name}"`);
+        expect(svg).toContain(`data-feature-type="${feat.type}"`);
+        expect(svg).toContain(`data-bp-start="${feat.segments[0].start}"`);
+        expect(svg).toContain(`data-bp-end="${feat.segments[feat.segments.length - 1].end}"`);
+      }
+
+      // Extract feature fills inside <g class="features">...</g> and verify every fill is in OKABE_ITO_PALETTE
+      const featuresBlock = svg.match(/  <g class="features">[\s\S]*?\n  <\/g>/)?.[0] ?? "";
+      const fills = [...featuresBlock.matchAll(/<(?:path|polygon)[^>]*\sfill="(#[0-9A-Fa-f]{6})"/g)].map(
+        (m) => m[1].toUpperCase(),
+      );
+      expect(fills.length).toBeGreaterThanOrEqual(PUC19_CONSTRUCT.features.length);
+      for (const fill of fills) {
+        expect(okabeSet.has(fill), `${label} feature fill ${fill} must be in OKABE_ITO_PALETTE`).toBe(true);
+      }
+    }
+
+    // Duplicate & origin-wrapping feature IDs stay unique in linear SVG
+    const dupConstruct = {
+      ...PUC19_CONSTRUCT,
+      features: [
+        {
+          id: "dup/feat 1",
+          name: "WrapGene",
+          type: "CDS" as const,
+          segments: [{ start: 2400, end: 200 }],
+          strand: 1 as const,
+          color: "#123456",
+        },
+        {
+          id: "dup/feat 1",
+          name: "DupGene",
+          type: "promoter" as const,
+          segments: [{ start: 500, end: 800 }],
+          strand: 1 as const,
+          color: "#654321",
+        },
+      ],
+    };
+    const dupLin = exportLinearMapSvg(dupConstruct, { showEnzymes: false });
+    const dupIds = [...dupLin.matchAll(/id="(pstash-feat-[^"]+)"/g)].map((m) => m[1]);
+    expect(dupIds).toEqual([
+      "pstash-feat-dup-feat-1",
+      "pstash-feat-dup-feat-1-2",
+      "pstash-feat-dup-feat-1-3",
+    ]);
   });
 });

@@ -125,7 +125,9 @@ describe("Batch 2 Alignment & Verification Stress Regressions", () => {
       expect(mixed.peaks.length).toBe(6);
       expect(mixed.indelOnsetPosition).toBeNull();
 
-      const report = verifySangerTraces(ref, [cleanTrace]);
+      const report = verifySangerTraces(ref, [cleanTrace], {
+        targetIntervals: [{ start: 13, end: 400, label: "trimmed core" }],
+      });
       expect(report.passed).toBe(true);
       expect(report.status).toBe("verified");
       expect(report.variants).toHaveLength(0);

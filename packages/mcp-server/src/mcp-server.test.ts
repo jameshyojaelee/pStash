@@ -200,6 +200,7 @@ describe("@pstash/mcp-server E2E", () => {
       wsUrl: `ws://127.0.0.1:${port}`,
       enableSync: true,
       syncConnectTimeoutMs: 5000,
+      privacyTier: "open_local_default",
     });
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
