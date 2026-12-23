@@ -1,6 +1,7 @@
 import { BIO_CORE_VERSION } from "@pstash/bio-core";
 import { isStrictOffline, requireOnline, workbenchFetch } from "./offline";
-import { detectPlatform, getTauriInvoke } from "../components/common";
+// Not from "../components/common": its index loads the workbench store, which needs this file first.
+import { detectPlatform, getTauriInvoke } from "../components/common/platform";
 
 export const APP_VERSION = BIO_CORE_VERSION;
 export const UPDATE_PREFS_STORAGE_KEY = "pstash.updates.v1";

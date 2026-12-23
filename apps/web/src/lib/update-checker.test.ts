@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   UPDATE_CHECK_INTERVAL_MS,
+  UPDATE_PREFS_STORAGE_KEY,
   isAllowedReleaseUrl,
   isNewerVersion,
   selectPlatformAsset,
@@ -109,5 +110,19 @@ describe("update-checker", () => {
         now,
       ),
     ).toBe(true);
+  });
+
+  it("lets the store read the saved preference when this file loads first", async () => {
+    const getItem = (key: string) => (key === UPDATE_PREFS_STORAGE_KEY ? '{"autoCheck":false}' : null);
+    const storage = { getItem, setItem: () => {}, removeItem: () => {} };
+    vi.stubGlobal("window", { localStorage: storage, sessionStorage: storage, addEventListener: () => {} });
+    vi.resetModules();
+    try {
+      await import("./update-checker");
+      const { useWorkbenchStore } = await import("../store/workbench-store");
+      expect(useWorkbenchStore.getState().updateAutoCheck).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
