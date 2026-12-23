@@ -1813,8 +1813,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   aiProviderConfig: (() => {
     try {
       const raw = typeof window !== "undefined" ? window.localStorage.getItem("pstash.ai.config.v1") : null;
-      const sessionKey = typeof window !== "undefined" ? window.sessionStorage.getItem("pstash.ai.key.v1") : null;
       const parsed = raw ? (JSON.parse(raw) as Partial<AiProviderConfig>) : {};
+      // The provider is shared between tabs and the session key is not, so check that they belong together.
+      const sessionKey =
+        typeof window !== "undefined" &&
+        parsed.mode &&
+        window.sessionStorage.getItem("pstash.ai.key-mode.v1") === parsed.mode
+          ? window.sessionStorage.getItem("pstash.ai.key.v1")
+          : null;
       return {
         ...DEFAULT_AI_PROVIDER_CONFIG,
         ...parsed,
@@ -3280,11 +3286,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setCollabModalOpen: (collabModalOpen) => set({ collabModalOpen }),
 
   setAiProviderConfig: (patch) => {
-    const next = { ...get().aiProviderConfig, ...patch };
+    const current = get().aiProviderConfig;
+    const next = { ...current, ...patch };
+    // A key belongs to one provider. Never carry it over to another one.
+    if (next.mode !== current.mode) {
+      next.apiKey = patch.apiKey ?? "";
+      next.persistApiKeyLocally = patch.persistApiKeyLocally ?? false;
+    }
     set({ aiProviderConfig: next });
     try {
       if (typeof window !== "undefined") {
         window.sessionStorage.setItem("pstash.ai.key.v1", next.apiKey);
+        window.sessionStorage.setItem("pstash.ai.key-mode.v1", next.mode);
         window.localStorage.setItem(
           "pstash.ai.config.v1",
           JSON.stringify({
