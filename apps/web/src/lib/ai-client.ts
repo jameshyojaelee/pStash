@@ -166,8 +166,37 @@ export interface AiModelOption {
 export interface AiModelSafetyNotice {
   level: "warning";
   title: string;
+  shortMessage: string;
   message: string;
   suggestedModels: Array<{ id: string; label: string }>;
+}
+
+export type ModelNameValidationResult =
+  | { ok: true; model: string }
+  | { ok: false; error: string };
+
+const MODEL_NAME_START_RE = /^[A-Za-z0-9]/;
+const MODEL_NAME_ALLOWED_RE = /^[A-Za-z0-9][A-Za-z0-9._:/\-[\]]*$/;
+
+/**
+ * Validate an external LLM model identifier.
+ * Enforces 1..=128 chars, leading ASCII alphanumeric (blocks `--flag` injection),
+ * and an explicit character allowlist including `[` and `]` for `[1m]` context tags
+ * (e.g. `claude-mythos-5-2[1m]`, `claude-opus-5-5[1m]`) while blocking shell
+ * metacharacters, whitespace, and path traversal.
+ */
+export function validateModelName(raw: string): ModelNameValidationResult {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) {
+    return { ok: false, error: "Model name must be 1–128 characters." };
+  }
+  if (!MODEL_NAME_START_RE.test(trimmed)) {
+    return { ok: false, error: "Model name must start with an ASCII letter or digit." };
+  }
+  if (trimmed.includes("..") || !MODEL_NAME_ALLOWED_RE.test(trimmed)) {
+    return { ok: false, error: "Model name contains disallowed characters." };
+  }
+  return { ok: true, model: trimmed };
 }
 
 export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
@@ -182,105 +211,152 @@ export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
     {
       id: "claude-sonnet-5-5",
       label: "Claude Sonnet 5.5",
-      group: "Claude 5.5 / 5 (Bio-Friendly)",
-      note: "Balanced · avoids 5.6 [bio] false-positives",
+      group: "Claude 5.5 (Recommended · Bio-Friendly)",
+      note: "Pinned 5.5 · fast & reliable for molecular biology",
       recommended: true,
     },
     {
       id: "claude-opus-5-5",
       label: "Claude Opus 5.5",
-      group: "Claude 5.5 / 5 (Bio-Friendly)",
-      note: "Deep reasoning · avoids 5.6 [bio] false-positives",
+      group: "Claude 5.5 (Recommended · Bio-Friendly)",
+      note: "Pinned 5.5 · deep synthesis without 5.6 [bio] warnings",
+    },
+    {
+      id: "claude-haiku-5-5",
+      label: "Claude Haiku 5.5",
+      group: "Claude 5.5 (Recommended · Bio-Friendly)",
+      note: "Pinned 5.5 · fast & low-cost",
+    },
+    {
+      id: "claude-fable-5-2",
+      label: "Claude Fable 5.2",
+      group: "Claude 5.2 (Bio-Friendly)",
+      note: "Pinned 5.2 · creative & scientific synthesis",
+    },
+    {
+      id: "claude-mythos-5-2[1m]",
+      label: "Claude Mythos 5.2 (1M)",
+      group: "Claude 5.2 (Bio-Friendly)",
+      note: "Pinned 5.2 with 1M context window",
     },
     {
       id: "claude-sonnet-5",
       label: "Claude Sonnet 5",
-      group: "Claude 5.5 / 5 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "5 series · science-friendly",
     },
     {
       id: "claude-opus-5",
       label: "Claude Opus 5",
-      group: "Claude 5.5 / 5 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "5 series · deep reasoning",
     },
     {
       id: "claude-sonnet-4-5",
       label: "Claude Sonnet 4.5",
-      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "Stable · bio-friendly",
-      recommended: true,
     },
     {
       id: "claude-opus-4-5",
       label: "Claude Opus 4.5",
-      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "Deep reasoning · bio-friendly",
     },
     {
       id: "claude-haiku-4-5",
       label: "Claude Haiku 4.5",
-      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "Fast & low-cost",
     },
     {
       id: "claude-sonnet-4-20250514",
       label: "Claude Sonnet 4 (2025-05-14)",
-      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "Pinned 4.0 snapshot",
     },
     {
       id: "claude-opus-4-20250514",
       label: "Claude Opus 4 (2025-05-14)",
-      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      group: "Claude 5 / 4.5 / 4 (Bio-Friendly)",
       note: "Pinned 4.0 snapshot",
-    },
-    {
-      id: "claude-sonnet-5-6",
-      label: "Claude Sonnet 5.6 (Strict [bio] filter)",
-      group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
-      note: "Frequently flags routine molecular biology prompts",
-      bioFilterWarning: true,
     },
     {
       id: "claude-opus-5-6",
       label: "Claude Opus 5.6 (Strict [bio] filter)",
       group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
-      note: "Frequently flags routine molecular biology prompts",
+      note: "Pinned 5.6 flagship · may trigger stricter bio/chem warnings",
       bioFilterWarning: true,
     },
     {
-      id: "claude-sonnet-4-6",
-      label: "Claude Sonnet 4.6 (Strict [bio] filter)",
+      id: "claude-sonnet-5-6",
+      label: "Claude Sonnet 5.6 (Strict [bio] filter)",
       group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
-      note: "Frequently flags routine molecular biology prompts",
+      note: "Pinned 5.6 · may trigger stricter bio/chem warnings",
       bioFilterWarning: true,
     },
     {
       id: "claude-opus-4-6",
       label: "Claude Opus 4.6 (Strict [bio] filter)",
       group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
-      note: "Frequently flags routine molecular biology prompts",
+      note: "Legacy pinned 4.6 flagship · strict [bio] filter",
+      bioFilterWarning: true,
+    },
+    {
+      id: "claude-sonnet-4-6",
+      label: "Claude Sonnet 4.6 (Strict [bio] filter)",
+      group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
+      note: "Legacy pinned 4.6 · strict [bio] filter",
       bioFilterWarning: true,
     },
   ],
   openai: [
-    { id: "gpt-5", label: "GPT-5", group: "GPT-5 Series", recommended: true },
-    { id: "gpt-5-mini", label: "GPT-5 mini", group: "GPT-5 Series", note: "Fast & economical" },
-    { id: "gpt-4.1", label: "GPT-4.1", group: "GPT-4 / Reasoning" },
-    { id: "gpt-4.1-mini", label: "GPT-4.1 mini", group: "GPT-4 / Reasoning" },
-    { id: "gpt-4o", label: "GPT-4o", group: "GPT-4 / Reasoning" },
-    { id: "o3", label: "o3", group: "GPT-4 / Reasoning", note: "Deep reasoning" },
-    { id: "o4-mini", label: "o4-mini", group: "GPT-4 / Reasoning", note: "Fast reasoning" },
+    {
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      group: "GPT-6 Series",
+      note: "Flagship · highest-craft scientific reasoning",
+      recommended: true,
+    },
+    { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", group: "GPT-6 Series", note: "Balanced Astra reasoning" },
+    { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", group: "GPT-6 Series", note: "Fast Sol 6.2 reasoning" },
+    { id: "gpt-6.1-terra", label: "GPT-6.1 Terra", group: "GPT-6 Series", note: "Fast high-throughput model" },
+    { id: "gpt-6.1-sol", label: "GPT-6.1 Sol", group: "GPT-6 Series", note: "Balanced Sol 6.1 model" },
+    { id: "gpt-6-astra", label: "GPT-6 Astra", group: "GPT-6 Series", note: "GPT-6 series flagship" },
+    { id: "gpt-6-sol", label: "GPT-6 Sol", group: "GPT-6 Series", note: "GPT-6 series balanced" },
+    { id: "gpt-6-luna", label: "GPT-6 Luna", group: "GPT-6 Series", note: "GPT-6 lightweight model" },
+    { id: "gpt-5.4", label: "GPT-5.4", group: "GPT-5 / Codex Series", note: "General-purpose GPT-5.4 model" },
+    { id: "gpt-5.4-mini", label: "GPT-5.4 Mini", group: "GPT-5 / Codex Series", note: "Lightweight GPT-5.4 model" },
+    { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", group: "GPT-5 / Codex Series", note: "Pinned GPT-5.3 Codex model" },
+    { id: "gpt-5", label: "GPT-5", group: "GPT-5 / Codex Series" },
+    { id: "gpt-5-mini", label: "GPT-5 mini", group: "GPT-5 / Codex Series", note: "Fast & economical" },
+    { id: "gpt-4.1", label: "GPT-4.1", group: "GPT-4 / Reasoning (BYOK)" },
+    { id: "gpt-4.1-mini", label: "GPT-4.1 mini", group: "GPT-4 / Reasoning (BYOK)" },
+    { id: "gpt-4o", label: "GPT-4o", group: "GPT-4 / Reasoning (BYOK)" },
+    { id: "o3", label: "o3", group: "GPT-4 / Reasoning (BYOK)", note: "Deep reasoning" },
+    { id: "o4-mini", label: "o4-mini", group: "GPT-4 / Reasoning (BYOK)", note: "Fast reasoning" },
   ],
   gemini: [
-    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", group: "Gemini 2.5", recommended: true },
-    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", group: "Gemini 2.5", note: "Fast & balanced" },
-    { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", group: "Gemini 2.5", note: "Ultra-fast" },
+    {
+      id: "gemini-4-neon",
+      label: "Gemini 4 Neon",
+      group: "Gemini 4 Series",
+      note: "High-speed Gemini 4 reasoning",
+      recommended: true,
+    },
+    { id: "gemini-4-carbon", label: "Gemini 4 Carbon", group: "Gemini 4 Series", note: "Deep Gemini 4 reasoning" },
+    { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", group: "Gemini 3 Series", note: "Fast Gemini 3.8 model" },
+    { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview", group: "Gemini 3 Series", note: "Gemini 3.1 Pro preview" },
+    { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", group: "Gemini 3 Series", note: "Lightweight low-latency model" },
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", group: "Gemini 2.5 Series", note: "Strongest 2.5 reasoning" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", group: "Gemini 2.5 Series", note: "Fast & balanced" },
+    { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", group: "Gemini 2.5 Series", note: "Ultra-fast" },
   ],
   ollama: [
     { id: "llama3.1:8b", label: "Llama 3.1 8B", group: "Local Models", recommended: true },
     { id: "qwen2.5:14b", label: "Qwen 2.5 14B", group: "Local Models" },
+    { id: "qwen2.5:7b", label: "Qwen 2.5 7B", group: "Local Models", note: "Lightweight local model" },
+    { id: "llama3.3", label: "Llama 3.3", group: "Local Models", note: "Meta Llama 3.3 local" },
     { id: "qwen2.5-coder:14b", label: "Qwen 2.5 Coder 14B", group: "Local Models" },
     { id: "deepseek-r1:14b", label: "DeepSeek-R1 14B", group: "Local Models" },
     { id: "gemma3:12b", label: "Gemma 3 12B", group: "Local Models" },
@@ -288,9 +364,12 @@ export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
 };
 
 const STRICT_CLAUDE_BIO_FILTER_RE = /(?:opus|sonnet)[-_.\s]?(?:4[.-]6|5[.-]6)(?:$|[^0-9])/i;
+const ROLLING_CLAUDE_ALIAS_RE = /^(?:opus|sonnet)$/i;
 
 export function isStrictBioFilterModel(mode: AiProviderMode, model: string): boolean {
-  return mode === "anthropic" && STRICT_CLAUDE_BIO_FILTER_RE.test(model.trim());
+  if (mode !== "anthropic") return false;
+  const trimmed = model.trim();
+  return STRICT_CLAUDE_BIO_FILTER_RE.test(trimmed) || ROLLING_CLAUDE_ALIAS_RE.test(trimmed);
 }
 
 export function getModelSafetyNotice(
@@ -298,17 +377,30 @@ export function getModelSafetyNotice(
   model: string,
 ): AiModelSafetyNotice | null {
   if (!isStrictBioFilterModel(mode, model)) return null;
+  const isRolling = ROLLING_CLAUDE_ALIAS_RE.test(model.trim());
+  const suggestedModels = [
+    { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "claude-fable-5-2", label: "Fable 5.2" },
+    { id: "claude-sonnet-4-5", label: "Sonnet 4.5" },
+  ];
+  if (isRolling) {
+    return {
+      level: "warning",
+      title: "Rolling Claude alias may resolve to 5.6 ([bio] safeguard warning)",
+      shortMessage: "Rolling alias resolves to 5.6 — pin 5.5 for science work:",
+      message:
+        "Rolling aliases (`opus`/`sonnet`) resolve to Claude 5.6, which frequently flags benign plasmid cloning, primer, and CRISPR queries. Pin to Claude 5.5 or 5.2 for smoother molecular biology work.",
+      suggestedModels,
+    };
+  }
   return {
     level: "warning",
     title: "Strict [bio] safeguard warning on Claude 5.6 / 4.6",
+    shortMessage: "Strict [bio] filter on 5.6/4.6 — switch for science work:",
     message:
-      "Claude Opus/Sonnet 5.6 and 4.6 frequently flag benign plasmid cloning, primer, and CRISPR queries. Switch to Claude 5.5, 5, or 4.5 series for smoother molecular biology work.",
-    suggestedModels: [
-      { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
-      { id: "claude-opus-5-5", label: "Opus 5.5" },
-      { id: "claude-sonnet-5", label: "Sonnet 5" },
-      { id: "claude-sonnet-4-5", label: "Sonnet 4.5" },
-    ],
+      "Claude Opus/Sonnet 5.6 and 4.6 frequently flag benign plasmid cloning, primer, and CRISPR queries. Switch to pinned Claude 5.5 or 5.2 series for smoother molecular biology work.",
+    suggestedModels,
   };
 }
 
@@ -320,17 +412,17 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderMode, { label: string; defau
   },
   anthropic: {
     label: "Anthropic Claude (BYOK)",
-    defaultModel: "claude-sonnet-4-5",
+    defaultModel: "claude-sonnet-5-5",
     placeholder: "sk-ant-...",
   },
   openai: {
     label: "OpenAI (BYOK)",
-    defaultModel: "gpt-4.1",
+    defaultModel: "gpt-6.3-astra",
     placeholder: "sk-...",
   },
   gemini: {
     label: "Google Gemini (BYOK)",
-    defaultModel: "gemini-2.5-flash",
+    defaultModel: "gemini-4-neon",
     placeholder: "AIza...",
   },
   ollama: {
@@ -584,7 +676,7 @@ export function formatLlmError(provider: string, res: HttpTransportResponse): st
     provider === "Anthropic API" &&
     /(?:safeguard|\[bio\]|content safety|usage policy|aup)/i.test(trimmed)
   ) {
-    return `${base} — Tip: Claude 5.6/4.6 models often false-flag routine biology queries. Switch to Claude 5.5, 5, or 4.5 series in the Model picker.`;
+    return `${base} — Tip: Claude 5.6/4.6 models often false-flag routine biology queries. Switch to Claude 5.5, 5.2, or 4.5 series in the Model picker.`;
   }
   return base;
 }
@@ -724,6 +816,12 @@ async function callExternalLlm(
   userPrompt: string,
 ): Promise<string> {
   const transport = createIntegrationTransport();
+  const rawModel = config.model.trim() || AI_PROVIDER_DEFAULTS[config.mode].defaultModel;
+  const validated = validateModelName(rawModel);
+  if (!validated.ok) {
+    throw new Error(`Invalid model ID "${rawModel}": ${validated.error}`);
+  }
+  const activeModel = validated.model;
 
   if (config.mode === "anthropic") {
     if (!config.apiKey.trim()) throw new Error("Add your Anthropic API key in Settings → AI & Integrations.");
@@ -736,7 +834,7 @@ async function callExternalLlm(
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: config.model || AI_PROVIDER_DEFAULTS.anthropic.defaultModel,
+        model: activeModel,
         max_tokens: 1400,
         system: systemPrompt,
         messages: [{ role: "user", content: userPrompt }],
@@ -757,7 +855,7 @@ async function callExternalLlm(
         Authorization: `Bearer ${config.apiKey.trim()}`,
       },
       body: JSON.stringify({
-        model: config.model || "gpt-4o",
+        model: activeModel,
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
@@ -773,7 +871,7 @@ async function callExternalLlm(
 
   if (config.mode === "gemini") {
     if (!config.apiKey.trim()) throw new Error("Add your Gemini API key in Settings → AI & Integrations.");
-    const model = encodeURIComponent(config.model || "gemini-2.5-flash");
+    const model = encodeURIComponent(activeModel);
     const res = await transportWithRetry(transport, {
       url: `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
       method: "POST",
@@ -800,7 +898,7 @@ async function callExternalLlm(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: config.model || "llama3.1:8b",
+      model: activeModel,
       stream: false,
       messages: [
         { role: "system", content: systemPrompt },

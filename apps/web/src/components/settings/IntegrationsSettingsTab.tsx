@@ -30,6 +30,7 @@ import {
   listProviderModels,
   loadGoogleOAuthSession,
   saveGoogleOAuthSession,
+  validateModelName,
 } from "../../lib/ai-client";
 import { rasterizeConstructMapPng } from "../../lib/snapshot-png";
 import { useStrictOffline } from "../../lib/offline";
@@ -355,6 +356,9 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
   const isCurrentModelPreset = availableModelOptions.some((o) => o.id === aiProviderConfig.model);
   const showCustomModelInput =
     aiProviderConfig.mode !== "local_deterministic" && (customModelMode || !isCurrentModelPreset);
+  const customModelValidation = showCustomModelInput
+    ? validateModelName(aiProviderConfig.model)
+    : null;
   const modelSafetyNotice = getModelSafetyNotice(aiProviderConfig.mode, aiProviderConfig.model);
 
   const handleFetchProviderModels = async () => {
@@ -494,18 +498,27 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
         </div>
 
         {showCustomModelInput && (
-          <div>
+          <div className="space-y-1">
             <label className={`block text-[11px] mb-1 ${mutedText}`}>
-              Custom Model ID (any exact provider model string)
+              Custom Model ID (supports pinned tags such as <code className="font-mono">[1m]</code>)
             </label>
             <input
               type="text"
               aria-label="Custom model ID"
               value={aiProviderConfig.model}
               onChange={(e) => setAiProviderConfig({ model: e.target.value })}
-              placeholder={AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].defaultModel}
+              placeholder={
+                aiProviderConfig.mode === "anthropic"
+                  ? "e.g. claude-sonnet-5-5 or claude-opus-5-5[1m]"
+                  : AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].defaultModel
+              }
               className={`${inputClass} font-mono`}
             />
+            {customModelValidation && !customModelValidation.ok && (
+              <p role="alert" className="text-[11px] text-rose-400">
+                {customModelValidation.error}
+              </p>
+            )}
           </div>
         )}
 

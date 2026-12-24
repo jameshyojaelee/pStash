@@ -51,6 +51,7 @@ import {
   getModelSafetyNotice,
   loadGoogleOAuthSession,
   runCopilotTurn,
+  validateModelName,
 } from "../../lib/ai-client";
 import { useStrictOffline } from "../../lib/offline";
 import { useWorkbenchStore } from "../../store/workbench-store";
@@ -100,6 +101,7 @@ export const AiCopilotSidebar: React.FC = () => {
   const [tab, setTab] = useState<AiTab>("copilot");
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
 
   // Composer state
   const [composerPrompt, setComposerPrompt] = useState("");
@@ -703,63 +705,84 @@ export const AiCopilotSidebar: React.FC = () => {
       {tab === "copilot" && (
         <div className="flex-1 min-h-0 flex flex-col">
           {/* Quick inline Model Picker & Bio-Filter Notice */}
-          {aiProviderConfig.mode !== "local_deterministic" && (
-            <div
-              className={`px-3 py-2 border-b space-y-1.5 ${
-                isDark ? "border-slate-800 bg-[#0B0E15]/80" : "border-slate-200 bg-slate-50/80"
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-semibold uppercase tracking-wider opacity-60 shrink-0">
-                  Model
-                </span>
-                <select
-                  aria-label="Active AI model"
-                  value={
-                    (AI_PROVIDER_MODELS[aiProviderConfig.mode] ?? []).some(
-                      (m) => m.id === aiProviderConfig.model,
-                    )
-                      ? aiProviderConfig.model
-                      : "__custom_current__"
-                  }
-                  onChange={(e) => {
-                    if (e.target.value !== "__custom_current__") {
-                      setAiProviderConfig({ model: e.target.value });
-                    }
-                  }}
-                  className={`flex-1 min-w-0 px-2 py-1 rounded border text-[11px] font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500 ${
-                    isDark
-                      ? "bg-slate-900 border-slate-700 text-slate-100"
-                      : "bg-white border-slate-300 text-slate-900"
-                  }`}
-                >
-                  {!(AI_PROVIDER_MODELS[aiProviderConfig.mode] ?? []).some(
-                    (m) => m.id === aiProviderConfig.model,
-                  ) && (
-                    <option value="__custom_current__">{aiProviderConfig.model}</option>
-                  )}
-                  {Array.from(
-                    (AI_PROVIDER_MODELS[aiProviderConfig.mode] ?? []).reduce((map, opt) => {
-                      const g = opt.group ?? "Models";
-                      map.set(g, [...(map.get(g) ?? []), opt]);
-                      return map;
-                    }, new Map<string, typeof AI_PROVIDER_MODELS.anthropic>()),
-                  ).map(([groupLabel, options]) => (
-                    <optgroup key={groupLabel} label={groupLabel}>
-                      {options.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </div>
-              {(() => {
-                const notice = getModelSafetyNotice(aiProviderConfig.mode, aiProviderConfig.model);
-                if (!notice) return null;
-                return (
+          {aiProviderConfig.mode !== "local_deterministic" && (() => {
+            const presets = AI_PROVIDER_MODELS[aiProviderConfig.mode] ?? [];
+            const isPreset = presets.some((m) => m.id === aiProviderConfig.model);
+            const showCustomInput = customModelMode || !isPreset;
+            const validation = showCustomInput ? validateModelName(aiProviderConfig.model) : null;
+            const notice = getModelSafetyNotice(aiProviderConfig.mode, aiProviderConfig.model);
+            return (
+              <div
+                className={`px-3 py-2 border-b space-y-1.5 ${
+                  isDark ? "border-slate-800 bg-[#0B0E15]/80" : "border-slate-200 bg-slate-50/80"
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider opacity-60 shrink-0">
+                    Model
+                  </span>
+                  <select
+                    aria-label="Active AI model"
+                    value={showCustomInput ? "__custom__" : aiProviderConfig.model}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "__custom__") {
+                        setCustomModelMode(true);
+                      } else {
+                        setCustomModelMode(false);
+                        setAiProviderConfig({ model: val });
+                      }
+                    }}
+                    className={`flex-1 min-w-0 px-2 py-1 rounded border text-[11px] font-medium focus:outline-none focus:ring-1 focus:ring-indigo-500 ${
+                      isDark
+                        ? "bg-slate-900 border-slate-700 text-slate-100"
+                        : "bg-white border-slate-300 text-slate-900"
+                    }`}
+                  >
+                    {Array.from(
+                      presets.reduce((map, opt) => {
+                        const g = opt.group ?? "Models";
+                        map.set(g, [...(map.get(g) ?? []), opt]);
+                        return map;
+                      }, new Map<string, typeof AI_PROVIDER_MODELS.anthropic>()),
+                    ).map(([groupLabel, options]) => (
+                      <optgroup key={groupLabel} label={groupLabel}>
+                        {options.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    <option value="__custom__">Custom model ID…</option>
+                  </select>
+                </div>
+                {showCustomInput && (
+                  <div className="space-y-1">
+                    <input
+                      type="text"
+                      aria-label="Custom AI model ID"
+                      value={aiProviderConfig.model}
+                      onChange={(e) => setAiProviderConfig({ model: e.target.value })}
+                      placeholder={
+                        aiProviderConfig.mode === "anthropic"
+                          ? "e.g. claude-sonnet-5-5 or claude-opus-5-5[1m]"
+                          : AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].defaultModel
+                      }
+                      className={`w-full px-2 py-1 rounded border text-[11px] font-mono focus:outline-none focus:ring-1 focus:ring-indigo-500 ${
+                        isDark
+                          ? "bg-slate-900 border-slate-700 text-slate-100 placeholder:text-slate-500"
+                          : "bg-white border-slate-300 text-slate-900 placeholder:text-slate-400"
+                      }`}
+                    />
+                    {validation && !validation.ok && (
+                      <div className="text-[10px] text-rose-400">{validation.error}</div>
+                    )}
+                  </div>
+                )}
+                {notice && (
                   <div
+                    role="status"
                     className={`rounded border px-2 py-1.5 text-[10px] space-y-1 ${
                       isDark
                         ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
@@ -768,14 +791,17 @@ export const AiCopilotSidebar: React.FC = () => {
                   >
                     <div className="flex items-center gap-1.5 font-semibold">
                       <AlertTriangle className="w-3 h-3 shrink-0 text-amber-400" />
-                      <span>Strict [bio] filter — switch for science work:</span>
+                      <span>{notice.shortMessage}</span>
                     </div>
                     <div className="flex flex-wrap gap-1">
                       {notice.suggestedModels.map((s) => (
                         <button
                           key={s.id}
                           type="button"
-                          onClick={() => setAiProviderConfig({ model: s.id })}
+                          onClick={() => {
+                            setCustomModelMode(false);
+                            setAiProviderConfig({ model: s.id });
+                          }}
                           className={`px-1.5 py-0.5 rounded border text-[10px] font-medium cursor-pointer ${
                             isDark
                               ? "border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/30 text-amber-100"
@@ -787,10 +813,10 @@ export const AiCopilotSidebar: React.FC = () => {
                       ))}
                     </div>
                   </div>
-                );
-              })()}
-            </div>
-          )}
+                )}
+              </div>
+            );
+          })()}
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
             {aiChatMessages.length === 0 ? (
               <div className="space-y-3 py-2">
