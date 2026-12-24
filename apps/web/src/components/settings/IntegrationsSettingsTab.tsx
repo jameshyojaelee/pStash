@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeftRight,
   BookOpen,
   CheckCircle2,
@@ -20,9 +21,13 @@ import {
 } from "@pstash/bio-core";
 import {
   AI_PROVIDER_DEFAULTS,
+  AI_PROVIDER_MODELS,
+  type AiModelOption,
   type AiProviderMode,
   createGoogleWorkspaceClient,
   createIntegrationTransport,
+  getModelSafetyNotice,
+  listProviderModels,
   loadGoogleOAuthSession,
   saveGoogleOAuthSession,
 } from "../../lib/ai-client";
@@ -53,6 +58,11 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
 
   const [testingNotion, setTestingNotion] = useState(false);
   const [notionTargets, setNotionTargets] = useState<NotionTargetSummary[]>([]);
+  const [fetchedModelsByMode, setFetchedModelsByMode] = useState<
+    Partial<Record<AiProviderMode, AiModelOption[]>>
+  >({});
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
   const [uploadMapPngOnSync, setUploadMapPngOnSync] = useState(true);
   const [syncDirection, setSyncDirection] = useState<NotionSyncDirection>("both");
   const [notionSyncBusy, setNotionSyncBusy] = useState<"preview" | "sync" | null>(null);
@@ -317,6 +327,66 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
     }
   };
 
+  const availableModelOptions = useMemo(() => {
+    const presets = AI_PROVIDER_MODELS[aiProviderConfig.mode] ?? [];
+    const fetched = fetchedModelsByMode[aiProviderConfig.mode] ?? [];
+    const seen = new Set<string>();
+    const combined: AiModelOption[] = [];
+    for (const item of [...fetched, ...presets]) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        combined.push(item);
+      }
+    }
+    return combined;
+  }, [aiProviderConfig.mode, fetchedModelsByMode]);
+
+  const groupedModelOptions = useMemo(() => {
+    const groups = new Map<string, AiModelOption[]>();
+    for (const opt of availableModelOptions) {
+      const g = opt.group ?? "Models";
+      const list = groups.get(g) ?? [];
+      list.push(opt);
+      groups.set(g, list);
+    }
+    return [...groups.entries()];
+  }, [availableModelOptions]);
+
+  const isCurrentModelPreset = availableModelOptions.some((o) => o.id === aiProviderConfig.model);
+  const showCustomModelInput =
+    aiProviderConfig.mode !== "local_deterministic" && (customModelMode || !isCurrentModelPreset);
+  const modelSafetyNotice = getModelSafetyNotice(aiProviderConfig.mode, aiProviderConfig.model);
+
+  const handleFetchProviderModels = async () => {
+    if (fetchingModels || aiProviderConfig.mode === "local_deterministic") return;
+    setFetchingModels(true);
+    try {
+      const models = await listProviderModels(aiProviderConfig);
+      if (models.length === 0) {
+        addToast({
+          kind: "info",
+          title: "No additional models returned",
+          description: "Using built-in presets; you can also enter any custom model ID.",
+        });
+      } else {
+        setFetchedModelsByMode((prev) => ({ ...prev, [aiProviderConfig.mode]: models }));
+        addToast({
+          kind: "success",
+          title: `Loaded ${models.length} model(s)`,
+          description: `Available for ${AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].label}`,
+        });
+      }
+    } catch (err) {
+      addToast({
+        kind: "error",
+        title: "Failed fetching provider models",
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* 1. In-App Bio-AI Provider */}
@@ -338,6 +408,7 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
               value={aiProviderConfig.mode}
               onChange={(e) => {
                 const mode = e.target.value as AiProviderMode;
+                setCustomModelMode(false);
                 setAiProviderConfig({
                   mode,
                   model: AI_PROVIDER_DEFAULTS[mode].defaultModel,
@@ -354,16 +425,128 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
           </div>
 
           <div>
-            <label className={`block text-[11px] mb-1 ${mutedText}`}>Model</label>
-            <input
-              type="text"
-              value={aiProviderConfig.model}
-              onChange={(e) => setAiProviderConfig({ model: e.target.value })}
-              disabled={aiProviderConfig.mode === "local_deterministic"}
-              className={inputClass}
-            />
+            <div className="flex items-center justify-between mb-1">
+              <label className={`block text-[11px] ${mutedText}`}>Model</label>
+              {aiProviderConfig.mode !== "local_deterministic" && (
+                <button
+                  type="button"
+                  onClick={() => void handleFetchProviderModels()}
+                  disabled={
+                    fetchingModels ||
+                    (offline && aiProviderConfig.mode !== "ollama") ||
+                    (aiProviderConfig.mode !== "ollama" && !aiProviderConfig.apiKey.trim())
+                  }
+                  title={
+                    aiProviderConfig.mode === "ollama"
+                      ? "Query installed models from local Ollama"
+                      : "Fetch exact available model IDs from your API account"
+                  }
+                  className={`inline-flex items-center gap-1 text-[10px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    isDark
+                      ? "text-indigo-400 hover:text-indigo-300"
+                      : "text-indigo-600 hover:text-indigo-700"
+                  }`}
+                >
+                  {fetchingModels ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  Fetch Models
+                </button>
+              )}
+            </div>
+            {aiProviderConfig.mode === "local_deterministic" ? (
+              <input
+                type="text"
+                value={aiProviderConfig.model}
+                disabled
+                className={inputClass}
+              />
+            ) : (
+              <select
+                aria-label="Model preset"
+                value={showCustomModelInput ? "__custom__" : aiProviderConfig.model}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === "__custom__") {
+                    setCustomModelMode(true);
+                  } else {
+                    setCustomModelMode(false);
+                    setAiProviderConfig({ model: val });
+                  }
+                }}
+                className={inputClass}
+              >
+                {groupedModelOptions.map(([groupLabel, options]) => (
+                  <optgroup key={groupLabel} label={groupLabel}>
+                    {options.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+                <option value="__custom__">Custom model ID…</option>
+              </select>
+            )}
           </div>
         </div>
+
+        {showCustomModelInput && (
+          <div>
+            <label className={`block text-[11px] mb-1 ${mutedText}`}>
+              Custom Model ID (any exact provider model string)
+            </label>
+            <input
+              type="text"
+              aria-label="Custom model ID"
+              value={aiProviderConfig.model}
+              onChange={(e) => setAiProviderConfig({ model: e.target.value })}
+              placeholder={AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].defaultModel}
+              className={`${inputClass} font-mono`}
+            />
+          </div>
+        )}
+
+        {modelSafetyNotice && (
+          <div
+            role="status"
+            className={`rounded-lg border p-2.5 text-[11px] space-y-2 ${
+              isDark
+                ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">{modelSafetyNotice.title}</div>
+                <p className="opacity-90 leading-relaxed">{modelSafetyNotice.message}</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 pl-5">
+              <span className="text-[10px] opacity-80">Quick switch:</span>
+              {modelSafetyNotice.suggestedModels.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    setCustomModelMode(false);
+                    setAiProviderConfig({ model: s.id });
+                  }}
+                  className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
+                    isDark
+                      ? "border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/30 text-amber-100"
+                      : "border-amber-400 bg-white hover:bg-amber-100 text-amber-900"
+                  }`}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {aiProviderConfig.mode === "ollama" && (
           <div>

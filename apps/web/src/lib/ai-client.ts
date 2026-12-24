@@ -154,6 +154,164 @@ export const DEFAULT_AI_PROVIDER_CONFIG: AiProviderConfig = {
   persistApiKeyLocally: false,
 };
 
+export interface AiModelOption {
+  id: string;
+  label: string;
+  group?: string;
+  note?: string;
+  recommended?: boolean;
+  bioFilterWarning?: boolean;
+}
+
+export interface AiModelSafetyNotice {
+  level: "warning";
+  title: string;
+  message: string;
+  suggestedModels: Array<{ id: string; label: string }>;
+}
+
+export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
+  local_deterministic: [
+    {
+      id: "pStash Bio-Engine",
+      label: "pStash Bio-Engine (Offline Deterministic)",
+      recommended: true,
+    },
+  ],
+  anthropic: [
+    {
+      id: "claude-sonnet-5-5",
+      label: "Claude Sonnet 5.5",
+      group: "Claude 5.5 / 5 (Bio-Friendly)",
+      note: "Balanced · avoids 5.6 [bio] false-positives",
+      recommended: true,
+    },
+    {
+      id: "claude-opus-5-5",
+      label: "Claude Opus 5.5",
+      group: "Claude 5.5 / 5 (Bio-Friendly)",
+      note: "Deep reasoning · avoids 5.6 [bio] false-positives",
+    },
+    {
+      id: "claude-sonnet-5",
+      label: "Claude Sonnet 5",
+      group: "Claude 5.5 / 5 (Bio-Friendly)",
+      note: "5 series · science-friendly",
+    },
+    {
+      id: "claude-opus-5",
+      label: "Claude Opus 5",
+      group: "Claude 5.5 / 5 (Bio-Friendly)",
+      note: "5 series · deep reasoning",
+    },
+    {
+      id: "claude-sonnet-4-5",
+      label: "Claude Sonnet 4.5",
+      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      note: "Stable · bio-friendly",
+      recommended: true,
+    },
+    {
+      id: "claude-opus-4-5",
+      label: "Claude Opus 4.5",
+      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      note: "Deep reasoning · bio-friendly",
+    },
+    {
+      id: "claude-haiku-4-5",
+      label: "Claude Haiku 4.5",
+      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      note: "Fast & low-cost",
+    },
+    {
+      id: "claude-sonnet-4-20250514",
+      label: "Claude Sonnet 4 (2025-05-14)",
+      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      note: "Pinned 4.0 snapshot",
+    },
+    {
+      id: "claude-opus-4-20250514",
+      label: "Claude Opus 4 (2025-05-14)",
+      group: "Claude 4.5 / 4 (Bio-Friendly)",
+      note: "Pinned 4.0 snapshot",
+    },
+    {
+      id: "claude-sonnet-5-6",
+      label: "Claude Sonnet 5.6 (Strict [bio] filter)",
+      group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
+      note: "Frequently flags routine molecular biology prompts",
+      bioFilterWarning: true,
+    },
+    {
+      id: "claude-opus-5-6",
+      label: "Claude Opus 5.6 (Strict [bio] filter)",
+      group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
+      note: "Frequently flags routine molecular biology prompts",
+      bioFilterWarning: true,
+    },
+    {
+      id: "claude-sonnet-4-6",
+      label: "Claude Sonnet 4.6 (Strict [bio] filter)",
+      group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
+      note: "Frequently flags routine molecular biology prompts",
+      bioFilterWarning: true,
+    },
+    {
+      id: "claude-opus-4-6",
+      label: "Claude Opus 4.6 (Strict [bio] filter)",
+      group: "Claude 5.6 / 4.6 (Strict [bio] Safeguards)",
+      note: "Frequently flags routine molecular biology prompts",
+      bioFilterWarning: true,
+    },
+  ],
+  openai: [
+    { id: "gpt-5", label: "GPT-5", group: "GPT-5 Series", recommended: true },
+    { id: "gpt-5-mini", label: "GPT-5 mini", group: "GPT-5 Series", note: "Fast & economical" },
+    { id: "gpt-4.1", label: "GPT-4.1", group: "GPT-4 / Reasoning" },
+    { id: "gpt-4.1-mini", label: "GPT-4.1 mini", group: "GPT-4 / Reasoning" },
+    { id: "gpt-4o", label: "GPT-4o", group: "GPT-4 / Reasoning" },
+    { id: "o3", label: "o3", group: "GPT-4 / Reasoning", note: "Deep reasoning" },
+    { id: "o4-mini", label: "o4-mini", group: "GPT-4 / Reasoning", note: "Fast reasoning" },
+  ],
+  gemini: [
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", group: "Gemini 2.5", recommended: true },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", group: "Gemini 2.5", note: "Fast & balanced" },
+    { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", group: "Gemini 2.5", note: "Ultra-fast" },
+  ],
+  ollama: [
+    { id: "llama3.1:8b", label: "Llama 3.1 8B", group: "Local Models", recommended: true },
+    { id: "qwen2.5:14b", label: "Qwen 2.5 14B", group: "Local Models" },
+    { id: "qwen2.5-coder:14b", label: "Qwen 2.5 Coder 14B", group: "Local Models" },
+    { id: "deepseek-r1:14b", label: "DeepSeek-R1 14B", group: "Local Models" },
+    { id: "gemma3:12b", label: "Gemma 3 12B", group: "Local Models" },
+  ],
+};
+
+const STRICT_CLAUDE_BIO_FILTER_RE = /(?:opus|sonnet)[-_.\s]?(?:4[.-]6|5[.-]6)(?:$|[^0-9])/i;
+
+export function isStrictBioFilterModel(mode: AiProviderMode, model: string): boolean {
+  return mode === "anthropic" && STRICT_CLAUDE_BIO_FILTER_RE.test(model.trim());
+}
+
+export function getModelSafetyNotice(
+  mode: AiProviderMode,
+  model: string,
+): AiModelSafetyNotice | null {
+  if (!isStrictBioFilterModel(mode, model)) return null;
+  return {
+    level: "warning",
+    title: "Strict [bio] safeguard warning on Claude 5.6 / 4.6",
+    message:
+      "Claude Opus/Sonnet 5.6 and 4.6 frequently flag benign plasmid cloning, primer, and CRISPR queries. Switch to Claude 5.5, 5, or 4.5 series for smoother molecular biology work.",
+    suggestedModels: [
+      { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+      { id: "claude-opus-5-5", label: "Opus 5.5" },
+      { id: "claude-sonnet-5", label: "Sonnet 5" },
+      { id: "claude-sonnet-4-5", label: "Sonnet 4.5" },
+    ],
+  };
+}
+
 export const AI_PROVIDER_DEFAULTS: Record<AiProviderMode, { label: string; defaultModel: string; placeholder: string }> = {
   local_deterministic: {
     label: "Local Bio-Engine (Instant · Offline)",
@@ -162,12 +320,12 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderMode, { label: string; defau
   },
   anthropic: {
     label: "Anthropic Claude (BYOK)",
-    defaultModel: "claude-sonnet-4-20250514",
+    defaultModel: "claude-sonnet-4-5",
     placeholder: "sk-ant-...",
   },
   openai: {
     label: "OpenAI (BYOK)",
-    defaultModel: "gpt-4o",
+    defaultModel: "gpt-4.1",
     placeholder: "sk-...",
   },
   gemini: {
@@ -181,6 +339,127 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderMode, { label: string; defau
     placeholder: "Optional (http://127.0.0.1:11434)",
   },
 };
+
+/**
+ * Fetch the live list of models available for the active provider account (or local Ollama),
+ * annotating strict [bio] filter models and preserving curated presets as fallbacks.
+ */
+export async function listProviderModels(
+  config: AiProviderConfig,
+  transport: HttpTransport = createIntegrationTransport(),
+): Promise<AiModelOption[]> {
+  if (config.mode === "local_deterministic") {
+    return AI_PROVIDER_MODELS.local_deterministic;
+  }
+
+  if (config.mode === "anthropic") {
+    if (!config.apiKey.trim()) {
+      throw new Error("Add your Anthropic API key first to fetch live account models.");
+    }
+    const res = await transportWithRetry(transport, {
+      url: "https://api.anthropic.com/v1/models?limit=100",
+      method: "GET",
+      headers: {
+        "x-api-key": config.apiKey.trim(),
+        "anthropic-version": "2023-06-01",
+      },
+    });
+    if (!res.ok) throw new Error(formatLlmError("Anthropic API", res));
+    const data = parseLlmJson<{
+      data?: Array<{ id?: string; display_name?: string }>;
+    }>("Anthropic API", res);
+    return (data.data ?? [])
+      .filter((m): m is { id: string; display_name?: string } => typeof m.id === "string" && m.id.trim().length > 0)
+      .map((m) => {
+        const bioWarn = isStrictBioFilterModel("anthropic", m.id);
+        return {
+          id: m.id.trim(),
+          label: `${m.display_name?.trim() || m.id.trim()}${bioWarn ? " (Strict [bio] filter)" : ""}`,
+          group: "Fetched from Anthropic Account",
+          bioFilterWarning: bioWarn,
+        };
+      });
+  }
+
+  if (config.mode === "openai") {
+    if (!config.apiKey.trim()) {
+      throw new Error("Add your OpenAI API key first to fetch live account models.");
+    }
+    const res = await transportWithRetry(transport, {
+      url: "https://api.openai.com/v1/models",
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.apiKey.trim()}`,
+      },
+    });
+    if (!res.ok) throw new Error(formatLlmError("OpenAI API", res));
+    const data = parseLlmJson<{ data?: Array<{ id?: string }> }>("OpenAI API", res);
+    return (data.data ?? [])
+      .map((m) => m.id?.trim() ?? "")
+      .filter((id) => /^(?:gpt-|o[1345]|chatgpt-)/i.test(id))
+      .sort((a, b) => a.localeCompare(b))
+      .map((id) => ({
+        id,
+        label: id,
+        group: "Fetched from OpenAI Account",
+      }));
+  }
+
+  if (config.mode === "gemini") {
+    if (!config.apiKey.trim()) {
+      throw new Error("Add your Gemini API key first to fetch live account models.");
+    }
+    const res = await transportWithRetry(transport, {
+      url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+      method: "GET",
+      headers: {
+        "x-goog-api-key": config.apiKey.trim(),
+      },
+    });
+    if (!res.ok) throw new Error(formatLlmError("Gemini API", res));
+    const data = parseLlmJson<{
+      models?: Array<{
+        name?: string;
+        displayName?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    }>("Gemini API", res);
+    return (data.models ?? [])
+      .filter(
+        (m) =>
+          typeof m.name === "string" &&
+          (!m.supportedGenerationMethods ||
+            m.supportedGenerationMethods.includes("generateContent")),
+      )
+      .map((m) => {
+        const id = (m.name ?? "").replace(/^models\//, "").trim();
+        return {
+          id,
+          label: m.displayName?.trim() ? `${m.displayName.trim()} (${id})` : id,
+          group: "Fetched from Gemini Account",
+        };
+      })
+      .filter((m) => m.id.length > 0);
+  }
+
+  // Ollama local models
+  const base = (config.endpoint || "http://127.0.0.1:11434").replace(/\/+$/, "");
+  const res = await transportWithRetry(transport, {
+    url: `${base}/api/tags`,
+    method: "GET",
+    headers: {},
+  });
+  if (!res.ok) throw new Error(formatLlmError("Ollama", res));
+  const data = parseLlmJson<{ models?: Array<{ name?: string }> }>("Ollama", res);
+  return (data.models ?? [])
+    .map((m) => m.name?.trim() ?? "")
+    .filter(Boolean)
+    .map((id) => ({
+      id,
+      label: id,
+      group: "Installed in Local Ollama",
+    }));
+}
 
 /**
  * Create a CORS-free HttpTransport using Tauri's allowlisted Rust `api_proxy_request`
@@ -291,7 +570,7 @@ function parseRetryAfterMs(headers?: Record<string, string>): number | undefined
   return undefined;
 }
 
-function formatLlmError(provider: string, res: HttpTransportResponse): string {
+export function formatLlmError(provider: string, res: HttpTransportResponse): string {
   const trimmed = (res.text ?? "").trim();
   if (!trimmed) {
     return `${provider} HTTP ${res.status}: empty response body`;
@@ -300,7 +579,14 @@ function formatLlmError(provider: string, res: HttpTransportResponse): string {
     const clean = trimmed.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
     return `${provider} HTTP ${res.status}: non-JSON HTML error (${clean})`;
   }
-  return `${provider} ${res.status}: ${trimmed.slice(0, 240)}`;
+  const base = `${provider} ${res.status}: ${trimmed.slice(0, 240)}`;
+  if (
+    provider === "Anthropic API" &&
+    /(?:safeguard|\[bio\]|content safety|usage policy|aup)/i.test(trimmed)
+  ) {
+    return `${base} — Tip: Claude 5.6/4.6 models often false-flag routine biology queries. Switch to Claude 5.5, 5, or 4.5 series in the Model picker.`;
+  }
+  return base;
 }
 
 function parseLlmJson<T>(provider: string, res: HttpTransportResponse): T {
@@ -450,7 +736,7 @@ async function callExternalLlm(
         "anthropic-version": "2023-06-01",
       },
       body: JSON.stringify({
-        model: config.model || "claude-sonnet-4-20250514",
+        model: config.model || AI_PROVIDER_DEFAULTS.anthropic.defaultModel,
         max_tokens: 1400,
         system: systemPrompt,
         messages: [{ role: "user", content: userPrompt }],
