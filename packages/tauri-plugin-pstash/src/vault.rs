@@ -870,9 +870,12 @@ mod tests {
         assert!(vault_delete_file_scoped(&scope, "traces".to_string()).is_err());
 
         // Forbidden roots and symlink atomic_replace refusal
-        assert!(scope.set_root(PathBuf::from("/")).is_err());
         assert!(scope.set_root(std::env::temp_dir()).is_err());
-        assert!(scope.set_root(PathBuf::from("/etc")).is_err());
+        #[cfg(unix)]
+        {
+            assert!(scope.set_root(PathBuf::from("/")).is_err());
+            assert!(scope.set_root(PathBuf::from("/etc")).is_err());
+        }
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             assert!(scope.set_root(home.clone()).is_err());
             assert!(scope.set_root(home.join(".ssh")).is_err());
