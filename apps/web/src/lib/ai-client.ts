@@ -32,14 +32,31 @@ import {
 } from "@pstash/bio-core";
 import { requireOnline, workbenchFetch } from "./offline";
 // Not from "../components/common": its index loads the workbench store, which needs this file first.
-import { getTauriInvoke } from "../components/common/platform";
+import { getTauriInvoke, getTauriListen } from "../components/common/platform";
 
 export type AiProviderMode =
   | "local_deterministic"
+  | "claude_cli"
   | "anthropic"
   | "openai"
   | "gemini"
   | "ollama";
+
+export interface AiStreamEvent {
+  requestId: string;
+  kind: "status" | "tool_start" | "delta" | "done" | "error";
+  phase?: string | null;
+  tool?: string | null;
+  text?: string | null;
+}
+
+export async function listenAiStream(
+  handler: (event: AiStreamEvent) => void,
+): Promise<() => void> {
+  const listen = getTauriListen();
+  if (!listen) return () => {};
+  return listen<AiStreamEvent>("pstash://ai-stream", (evt) => handler(evt.payload));
+}
 
 export interface AiProviderConfig {
   mode: AiProviderMode;
@@ -200,15 +217,7 @@ export function validateModelName(raw: string): ModelNameValidationResult {
   return { ok: true, model: trimmed };
 }
 
-export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
-  local_deterministic: [
-    {
-      id: "pStash Bio-Engine",
-      label: "pStash Bio-Engine (Offline Deterministic)",
-      recommended: true,
-    },
-  ],
-  anthropic: [
+const CLAUDE_MODEL_PRESETS: AiModelOption[] = [
     {
       id: "claude-sonnet-5-5",
       label: "Claude Sonnet 5.5",
@@ -310,7 +319,18 @@ export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
       note: "Legacy pinned 4.6 · strict [bio] filter",
       bioFilterWarning: true,
     },
+];
+
+export const AI_PROVIDER_MODELS: Record<AiProviderMode, AiModelOption[]> = {
+  local_deterministic: [
+    {
+      id: "pStash Bio-Engine",
+      label: "pStash Bio-Engine (Offline Deterministic)",
+      recommended: true,
+    },
   ],
+  claude_cli: CLAUDE_MODEL_PRESETS,
+  anthropic: CLAUDE_MODEL_PRESETS,
   openai: [
     {
       id: "gpt-6.3-astra",
@@ -368,7 +388,7 @@ const STRICT_CLAUDE_BIO_FILTER_RE = /(?:opus|sonnet)[-_.\s]?(?:4[.-]6|5[.-]6)(?:
 const ROLLING_CLAUDE_ALIAS_RE = /^(?:opus|sonnet)$/i;
 
 export function isStrictBioFilterModel(mode: AiProviderMode, model: string): boolean {
-  if (mode !== "anthropic") return false;
+  if (mode !== "anthropic" && mode !== "claude_cli") return false;
   const trimmed = model.trim();
   return STRICT_CLAUDE_BIO_FILTER_RE.test(trimmed) || ROLLING_CLAUDE_ALIAS_RE.test(trimmed);
 }
@@ -411,6 +431,11 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderMode, { label: string; defau
     defaultModel: "pStash Bio-Engine",
     placeholder: "No API key needed",
   },
+  claude_cli: {
+    label: "Claude Code CLI (Subscription · Live Stream)",
+    defaultModel: "claude-sonnet-5-5",
+    placeholder: "Uses local `claude` sign-in ($0 API key)",
+  },
   anthropic: {
     label: "Anthropic Claude (BYOK)",
     defaultModel: "claude-sonnet-5-5",
@@ -443,6 +468,9 @@ export async function listProviderModels(
 ): Promise<AiModelOption[]> {
   if (config.mode === "local_deterministic") {
     return AI_PROVIDER_MODELS.local_deterministic;
+  }
+  if (config.mode === "claude_cli") {
+    return AI_PROVIDER_MODELS.claude_cli;
   }
 
   if (config.mode === "anthropic") {
@@ -801,6 +829,7 @@ export interface CopilotTurnInput {
   selection: { start: number; end: number; wrapsOrigin?: boolean } | null;
   oligos: Primer[];
   verificationReport?: VerificationReport | null;
+  requestId?: string;
 }
 
 export interface CopilotTurnOutput {
@@ -817,14 +846,45 @@ async function callExternalLlm(
   config: AiProviderConfig,
   systemPrompt: string,
   userPrompt: string,
+  requestId?: string,
 ): Promise<string> {
-  const transport = createIntegrationTransport();
   const rawModel = config.model.trim() || AI_PROVIDER_DEFAULTS[config.mode].defaultModel;
   const validated = validateModelName(rawModel);
   if (!validated.ok) {
     throw new Error(`Invalid model ID "${rawModel}": ${validated.error}`);
   }
   const activeModel = validated.model;
+
+  if (config.mode === "claude_cli") {
+    requireOnline();
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      throw new Error(
+        "Claude Code CLI streaming requires the native pStash Desktop app. Switch to Anthropic API (BYOK) or Local Bio-Engine in browser mode.",
+      );
+    }
+    const fullPrompt = `${systemPrompt}\n\n${userPrompt}`;
+    const res = await invoke<{
+      ok: boolean;
+      stdout: string;
+      stderr: string;
+      exitCode?: number | null;
+    }>("run_claude_cli_prompt", {
+      prompt: fullPrompt,
+      model: activeModel,
+      ...(requestId ? { requestId } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(
+        res.stderr?.trim() ||
+          res.stdout?.trim() ||
+          `Claude Code CLI exited with code ${res.exitCode ?? "unknown"}.`,
+      );
+    }
+    return res.stdout.trim();
+  }
+
+  const transport = createIntegrationTransport();
 
   if (config.mode === "anthropic") {
     if (!config.apiKey.trim()) throw new Error("Add your Anthropic API key in Settings → AI & Integrations.");
@@ -1035,6 +1095,7 @@ export async function runCopilotTurn(input: CopilotTurnInput): Promise<CopilotTu
       config,
       systemPrompt,
       `Workbench Context:\n${contextBlock}\n\nScientist Request:\n${prompt}`,
+      input.requestId,
     );
     return {
       content: reply || "No response returned by model.",

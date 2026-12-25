@@ -16,10 +16,11 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::State;
 
 const MAX_PROXY_REDIRECTS: usize = 5;
@@ -945,4 +946,573 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn claude_cli_stream_json_emits_live_events_and_redacts_secrets() {
+        let ndjson = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\"}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"checking reading frame\"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"mcp__pstash__diagnose_construct\"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"CDS is in-frame. \"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Key sk-ant-secretvalue123456\"}}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"CDS is in-frame. Key sk-ant-secretvalue123456\"}\n"
+        );
+        let events = Arc::new(std::sync::Mutex::new(Vec::<AiStreamEvent>::new()));
+        let sink = Arc::clone(&events);
+        let assembled = read_claude_cli_stdout_streaming(
+            std::io::Cursor::new(ndjson.as_bytes()),
+            MAX_CLAUDE_CLI_OUTPUT_BYTES,
+            "ps-req-1".to_string(),
+            Some(Arc::new(move |ev| {
+                sink.lock().unwrap().push(ev);
+            })),
+        );
+        assert!(assembled.contains("CDS is in-frame."));
+        assert!(!assembled.contains("sk-ant-secretvalue123456"));
+        assert!(!assembled.contains("stream_event"));
+
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().all(|e| e.request_id == "ps-req-1"));
+        assert!(captured
+            .iter()
+            .any(|e| e.kind == "status" && e.phase.as_deref() == Some("Reasoning…")));
+        assert!(captured
+            .iter()
+            .any(|e| e.kind == "tool_start" && e.tool.as_deref() == Some("diagnose_construct")));
+        assert!(captured
+            .iter()
+            .any(|e| e.kind == "delta" && e.text.as_deref() == Some("CDS is in-frame. ")));
+        assert!(captured
+            .iter()
+            .all(|e| !e.text.as_deref().unwrap_or("").contains("sk-ant-secretvalue123456")));
+
+        // Model validator accepts pinned tags and rejects flag injection
+        assert_eq!(
+            validate_claude_cli_model(Some("claude-mythos-5-2[1m]")).unwrap(),
+            Some("claude-mythos-5-2[1m]".to_string())
+        );
+        assert!(validate_claude_cli_model(Some("--dangerously-skip-permissions")).is_err());
+        assert!(validate_claude_cli_model(Some("claude; rm -rf /")).is_err());
+    }
+}
+
+const MAX_CLAUDE_CLI_PROMPT_BYTES: usize = 1024 * 1024;
+const MAX_CLAUDE_CLI_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const CLAUDE_CLI_TIMEOUT_SECS: u64 = 180;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiStreamEvent {
+    pub request_id: String,
+    /// `"status"` | `"tool_start"` | `"delta"` | `"done"` | `"error"`
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeCliPromptResult {
+    pub ok: bool,
+    pub model: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+}
+
+fn validate_claude_cli_model(model: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() > 128 {
+        return Err("Model identifier exceeds 128 characters.".to_string());
+    }
+    let first = raw.bytes().next().unwrap_or(0);
+    if !first.is_ascii_alphanumeric() {
+        return Err("Model identifier must start with an ASCII letter or digit.".to_string());
+    }
+    if raw.contains("..")
+        || !raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-' | b'[' | b']')
+        })
+    {
+        return Err("Model identifier contains disallowed characters.".to_string());
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn resolve_claude_cli_binary() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".local/bin"));
+            dirs.push(home.join(".claude/local"));
+            dirs.push(home.join(".npm-global/bin"));
+            dirs.push(home.join(".volta/bin"));
+            dirs.push(home.join(".bun/bin"));
+        }
+    }
+    #[cfg(windows)]
+    let names = ["claude.exe", "claude.cmd", "claude.bat", "claude"];
+    #[cfg(not(windows))]
+    let names = ["claude"];
+
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if fs::metadata(&candidate)
+                        .map(|m| (m.permissions().mode() & 0o111) != 0)
+                        .unwrap_or(false)
+                    {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(not(unix))]
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+enum ClaudeStreamLine {
+    TextDelta(String),
+    ThinkingDelta,
+    ToolUseStart(String),
+    AssistantSnapshot(String),
+    Result(String),
+    Control,
+    PlainText,
+}
+
+fn parse_claude_stream_line(raw_line: &str) -> ClaudeStreamLine {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('{') {
+        return ClaudeStreamLine::PlainText;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return ClaudeStreamLine::PlainText;
+    };
+    let Some(frame_type) = val.get("type").and_then(|v| v.as_str()) else {
+        return ClaudeStreamLine::PlainText;
+    };
+    match frame_type {
+        "stream_event" => {
+            let Some(event) = val.get("event") else {
+                return ClaudeStreamLine::Control;
+            };
+            match event.get("type").and_then(|v| v.as_str()) {
+                Some("content_block_delta") => {
+                    let Some(delta) = event.get("delta") else {
+                        return ClaudeStreamLine::Control;
+                    };
+                    match delta.get("type").and_then(|v| v.as_str()) {
+                        Some("text_delta") => delta
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| ClaudeStreamLine::TextDelta(s.to_string()))
+                            .unwrap_or(ClaudeStreamLine::Control),
+                        Some("thinking_delta") => ClaudeStreamLine::ThinkingDelta,
+                        _ => ClaudeStreamLine::Control,
+                    }
+                }
+                Some("content_block_start") => {
+                    let Some(cb) = event.get("content_block") else {
+                        return ClaudeStreamLine::Control;
+                    };
+                    if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        if let Some(name) = cb.get("name").and_then(|v| v.as_str()) {
+                            if !name.is_empty() {
+                                return ClaudeStreamLine::ToolUseStart(name.to_string());
+                            }
+                        }
+                    }
+                    ClaudeStreamLine::Control
+                }
+                _ => ClaudeStreamLine::Control,
+            }
+        }
+        "assistant" => {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                let mut combined = String::new();
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                            combined.push_str(text);
+                        }
+                    }
+                }
+                if !combined.is_empty() {
+                    return ClaudeStreamLine::AssistantSnapshot(combined);
+                }
+            }
+            ClaudeStreamLine::Control
+        }
+        "result" => ClaudeStreamLine::Result(
+            val.get("result")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        "system" | "user" | "rate_limit_event" => ClaudeStreamLine::Control,
+        _ => ClaudeStreamLine::PlainText,
+    }
+}
+
+fn push_bounded_str(out: &mut String, piece: &str, max_bytes: usize) {
+    if piece.is_empty() {
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if piece.len() <= remaining {
+        out.push_str(piece);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !piece.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&piece[..end]);
+    }
+}
+
+fn read_claude_cli_stdout_streaming<R: Read>(
+    reader: R,
+    max_bytes: usize,
+    request_id: String,
+    on_event: Option<Arc<dyn Fn(AiStreamEvent) + Send + Sync>>,
+) -> String {
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw_line = String::new();
+    let mut streamed = String::new();
+    let mut plain = String::new();
+    let mut saw_claude_frame = false;
+    let mut saw_text_delta = false;
+    let mut needs_turn_break = false;
+    let mut in_thinking = false;
+    let mut last_assistant: Option<String> = None;
+    let mut final_result: Option<String> = None;
+
+    let emit = |ev: AiStreamEvent| {
+        if let Some(cb) = &on_event {
+            cb(ev);
+        }
+    };
+
+    loop {
+        raw_line.clear();
+        match buf_reader.read_line(&mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => match parse_claude_stream_line(&raw_line) {
+                ClaudeStreamLine::TextDelta(delta) => {
+                    saw_claude_frame = true;
+                    saw_text_delta = true;
+                    in_thinking = false;
+                    let safe = crate::oauth::redact_secrets(&delta);
+                    let mut emit_chunk = String::new();
+                    if needs_turn_break && !streamed.is_empty() && !streamed.ends_with('\n') {
+                        push_bounded_str(&mut streamed, "\n\n", max_bytes);
+                        emit_chunk.push_str("\n\n");
+                    }
+                    needs_turn_break = false;
+                    push_bounded_str(&mut streamed, &safe, max_bytes);
+                    emit_chunk.push_str(&safe);
+                    if !emit_chunk.is_empty() {
+                        emit(AiStreamEvent {
+                            request_id: request_id.clone(),
+                            kind: "delta".to_string(),
+                            phase: Some("Responding…".to_string()),
+                            tool: None,
+                            text: Some(emit_chunk),
+                        });
+                    }
+                }
+                ClaudeStreamLine::ThinkingDelta => {
+                    saw_claude_frame = true;
+                    if !in_thinking {
+                        in_thinking = true;
+                        emit(AiStreamEvent {
+                            request_id: request_id.clone(),
+                            kind: "status".to_string(),
+                            phase: Some("Reasoning…".to_string()),
+                            tool: None,
+                            text: None,
+                        });
+                    }
+                }
+                ClaudeStreamLine::ToolUseStart(name) => {
+                    saw_claude_frame = true;
+                    in_thinking = false;
+                    needs_turn_break = true;
+                    let clean_name = name
+                        .strip_prefix("mcp__pstash__")
+                        .unwrap_or(&name)
+                        .to_string();
+                    emit(AiStreamEvent {
+                        request_id: request_id.clone(),
+                        kind: "tool_start".to_string(),
+                        phase: Some(format!("Running {clean_name}…")),
+                        tool: Some(clean_name),
+                        text: None,
+                    });
+                }
+                ClaudeStreamLine::AssistantSnapshot(text) => {
+                    saw_claude_frame = true;
+                    last_assistant = Some(crate::oauth::redact_secrets(&text));
+                }
+                ClaudeStreamLine::Result(text) => {
+                    saw_claude_frame = true;
+                    if !text.is_empty() {
+                        final_result = Some(crate::oauth::redact_secrets(&text));
+                    }
+                }
+                ClaudeStreamLine::Control => {
+                    saw_claude_frame = true;
+                }
+                ClaudeStreamLine::PlainText => {
+                    let safe = crate::oauth::redact_secrets(&raw_line);
+                    push_bounded_str(&mut plain, &safe, max_bytes);
+                    if !saw_claude_frame && !safe.is_empty() {
+                        emit(AiStreamEvent {
+                            request_id: request_id.clone(),
+                            kind: "delta".to_string(),
+                            phase: Some("Responding…".to_string()),
+                            tool: None,
+                            text: Some(safe),
+                        });
+                    }
+                }
+            },
+            Err(_) => break,
+        }
+    }
+
+    let out = if saw_claude_frame {
+        if !saw_text_delta {
+            if let Some(ref res) = final_result {
+                if !res.is_empty() {
+                    emit(AiStreamEvent {
+                        request_id: request_id.clone(),
+                        kind: "delta".to_string(),
+                        phase: Some("Responding…".to_string()),
+                        tool: None,
+                        text: Some(res.clone()),
+                    });
+                }
+            } else if let Some(ref snap) = last_assistant {
+                if !snap.is_empty() {
+                    emit(AiStreamEvent {
+                        request_id: request_id.clone(),
+                        kind: "delta".to_string(),
+                        phase: Some("Responding…".to_string()),
+                        tool: None,
+                        text: Some(snap.clone()),
+                    });
+                }
+            }
+        }
+        if !streamed.trim().is_empty() {
+            streamed
+        } else if let Some(res) = final_result.filter(|s| !s.trim().is_empty()) {
+            res
+        } else {
+            last_assistant.unwrap_or_default()
+        }
+    } else {
+        plain
+    };
+    crate::oauth::redact_secrets(&out)
+}
+
+fn read_bounded_stderr<R: Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    crate::oauth::redact_secrets(&String::from_utf8_lossy(&buf))
+}
+
+/// Stream a prompt through the user's locally signed-in Claude Code CLI (`--output-format
+/// stream-json --verbose --include-partial-messages`) while honoring Strict Offline Mode.
+#[tauri::command]
+pub async fn run_claude_cli_prompt(
+    window: tauri::WebviewWindow,
+    offline_state: State<'_, crate::StrictOfflineState>,
+    prompt: String,
+    model: Option<String>,
+    request_id: Option<String>,
+) -> Result<ClaudeCliPromptResult, String> {
+    use tauri::Emitter as _;
+    if window.label() != "main" {
+        return Err("run_claude_cli_prompt is restricted to the main window.".to_string());
+    }
+    offline_state.require_online("Claude Code CLI")?;
+    if prompt.trim().is_empty() {
+        return Err("Prompt must not be empty.".to_string());
+    }
+    if prompt.len() > MAX_CLAUDE_CLI_PROMPT_BYTES || prompt.contains('\0') {
+        return Err("Prompt exceeds 1 MiB limit or contains NUL bytes.".to_string());
+    }
+    let validated_model = validate_claude_cli_model(model.as_deref())?;
+    let bin_path = resolve_claude_cli_binary().ok_or_else(|| {
+        "Claude Code CLI (`claude`) was not found in PATH. Install it or switch provider in Settings → AI & Integrations.".to_string()
+    })?;
+
+    let mut args = vec![
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
+        "--tools".to_string(),
+        String::new(),
+        "--permission-mode".to_string(),
+        "plan".to_string(),
+    ];
+    if let Some(ref m) = validated_model {
+        args.push("--model".to_string());
+        args.push(m.clone());
+    }
+
+    let req_id_owned = request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pstash-cli-stream")
+        .to_string();
+    let stream_window = window.clone();
+    let on_event: Arc<dyn Fn(AiStreamEvent) + Send + Sync> = Arc::new(move |ev| {
+        let _ = stream_window.emit("pstash://ai-stream", ev);
+    });
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(&bin_path)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to launch claude CLI: {e}"))?;
+
+        on_event(AiStreamEvent {
+            request_id: req_id_owned.clone(),
+            kind: "status".to_string(),
+            phase: Some("Thinking…".to_string()),
+            tool: None,
+            text: None,
+        });
+
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stream_req_id = req_id_owned.clone();
+        let stream_cb = Arc::clone(&on_event);
+        let stdout_thread = std::thread::spawn(move || match stdout_pipe {
+            Some(r) => read_claude_cli_stdout_streaming(
+                r,
+                MAX_CLAUDE_CLI_OUTPUT_BYTES,
+                stream_req_id,
+                Some(stream_cb),
+            ),
+            None => String::new(),
+        });
+        let stderr_thread = std::thread::spawn(move || match stderr_pipe {
+            Some(r) => read_bounded_stderr(r, MAX_CLAUDE_CLI_OUTPUT_BYTES),
+            None => String::new(),
+        });
+        let stdin_thread = std::thread::spawn(move || {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(prompt.as_bytes());
+                let _ = stdin.flush();
+            }
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if start.elapsed() >= Duration::from_secs(CLAUDE_CLI_TIMEOUT_SECS) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        on_event(AiStreamEvent {
+                            request_id: req_id_owned.clone(),
+                            kind: "done".to_string(),
+                            phase: None,
+                            tool: None,
+                            text: None,
+                        });
+                        return Err(format!(
+                            "Claude CLI timed out after {CLAUDE_CLI_TIMEOUT_SECS}s."
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    on_event(AiStreamEvent {
+                        request_id: req_id_owned.clone(),
+                        kind: "done".to_string(),
+                        phase: None,
+                        tool: None,
+                        text: None,
+                    });
+                    return Err(format!("Failed waiting for claude CLI: {e}"));
+                }
+            }
+        };
+
+        let _ = stdin_thread.join();
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        on_event(AiStreamEvent {
+            request_id: req_id_owned,
+            kind: "done".to_string(),
+            phase: None,
+            tool: None,
+            text: None,
+        });
+        Ok(ClaudeCliPromptResult {
+            ok: status.success(),
+            model: validated_model,
+            stdout,
+            stderr,
+            exit_code: status.code(),
+        })
+    })
+    .await
+    .map_err(|e| format!("Claude CLI worker failed: {e}"))?
 }

@@ -226,6 +226,7 @@ export type TauriListenFn = <T = unknown>(
 
 const networkCommands = new Set([
   "api_proxy_request",
+  "run_claude_cli_prompt",
   "check_for_updates",
   "open_release_url",
   "oauth_pkce_login",

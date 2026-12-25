@@ -431,7 +431,7 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className={`block text-[11px] ${mutedText}`}>Model</label>
-              {aiProviderConfig.mode !== "local_deterministic" && (
+              {aiProviderConfig.mode !== "local_deterministic" && aiProviderConfig.mode !== "claude_cli" && (
                 <button
                   type="button"
                   onClick={() => void handleFetchProviderModels()}
@@ -573,7 +573,21 @@ export const IntegrationsSettingsTab: React.FC<{ isDark: boolean }> = ({ isDark 
           </div>
         )}
 
-        {aiProviderConfig.mode !== "local_deterministic" && aiProviderConfig.mode !== "ollama" && (
+        {aiProviderConfig.mode === "claude_cli" && (
+          <div
+            className={`rounded-lg border px-2.5 py-2 text-[11px] ${
+              isDark
+                ? "border-indigo-500/30 bg-indigo-500/10 text-indigo-200"
+                : "border-indigo-200 bg-indigo-50 text-indigo-900"
+            }`}
+          >
+            Uses your locally signed-in <code className="font-mono">claude</code> CLI subscription ($0 API fees) with real-time token &amp; reasoning streaming in pStash Desktop.
+          </div>
+        )}
+
+        {aiProviderConfig.mode !== "local_deterministic" &&
+          aiProviderConfig.mode !== "ollama" &&
+          aiProviderConfig.mode !== "claude_cli" && (
           <div className="space-y-2">
             <div>
               <label className={`block text-[11px] mb-1 ${mutedText}`}>

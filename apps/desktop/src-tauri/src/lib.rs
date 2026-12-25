@@ -504,6 +504,7 @@ pub fn run() {
             crispr_offtarget::crispr_search_offtargets,
             crispr_offtarget::crispr_pick_genome_file,
             integrations::api_proxy_request,
+            integrations::run_claude_cli_prompt,
             integrations::detect_google_drive_folders,
             integrations::write_local_drive_files,
             oauth::oauth_pkce_login,

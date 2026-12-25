@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -49,9 +49,11 @@ import {
   createGoogleWorkspaceClient,
   createIntegrationTransport,
   getModelSafetyNotice,
+  listenAiStream,
   loadGoogleOAuthSession,
   runCopilotTurn,
   validateModelName,
+  type AiStreamEvent,
 } from "../../lib/ai-client";
 import { useStrictOffline } from "../../lib/offline";
 import { useWorkbenchStore } from "../../store/workbench-store";
@@ -101,7 +103,55 @@ export const AiCopilotSidebar: React.FC = () => {
   const [tab, setTab] = useState<AiTab>("copilot");
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [chatPhase, setChatPhase] = useState("Thinking…");
+  const [streamingText, setStreamingText] = useState("");
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [customModelMode, setCustomModelMode] = useState(false);
+  const activeReqIdRef = useRef<string | null>(null);
+  const streamEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenAiStream((ev: AiStreamEvent) => {
+      if (disposed || !activeReqIdRef.current || ev.requestId !== activeReqIdRef.current) return;
+      if (ev.kind === "status" && ev.phase) {
+        setChatPhase(ev.phase);
+      } else if (ev.kind === "tool_start") {
+        setChatPhase(ev.tool ? `Running ${ev.tool}…` : (ev.phase ?? "Running tool…"));
+      } else if (ev.kind === "delta" && ev.text) {
+        setChatPhase("Responding…");
+        setStreamingText((prev) => prev + ev.text);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!chatBusy) {
+      setElapsedMs(0);
+      return;
+    }
+    const started = performance.now();
+    setElapsedMs(0);
+    const id = window.setInterval(() => {
+      setElapsedMs(Math.max(0, performance.now() - started));
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [chatBusy]);
+
+  useEffect(() => {
+    if (chatBusy) {
+      streamEndRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [chatBusy, streamingText]);
 
   // Composer state
   const [composerPrompt, setComposerPrompt] = useState("");
@@ -157,6 +207,10 @@ export const AiCopilotSidebar: React.FC = () => {
       content: q,
       timestamp: new Date().toISOString(),
     });
+    const requestId = `ps-chat-${Date.now().toString(36)}`;
+    activeReqIdRef.current = requestId;
+    setStreamingText("");
+    setChatPhase("Thinking…");
     setChatBusy(true);
     try {
       const turn = await runCopilotTurn({
@@ -167,6 +221,7 @@ export const AiCopilotSidebar: React.FC = () => {
         selection,
         oligos,
         verificationReport: activeConstruct ? verificationReports[activeConstruct.id] ?? null : null,
+        requestId,
       });
       if (turn.proposal) {
         proposeBioEdit(turn.proposal, true);
@@ -192,6 +247,8 @@ export const AiCopilotSidebar: React.FC = () => {
         providerLabel: "System",
       });
     } finally {
+      activeReqIdRef.current = null;
+      setStreamingText("");
       setChatBusy(false);
     }
   };
@@ -613,18 +670,28 @@ export const AiCopilotSidebar: React.FC = () => {
         <div className="flex items-center gap-2 min-w-0">
           <Sparkles className="w-4 h-4 text-indigo-400 shrink-0" />
           <span className="font-semibold text-xs truncate">pStash Bio-AI</span>
-          <span
-            className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-              wsBridgeStatus === "connected"
-                ? "bg-emerald-500/15 text-emerald-400"
-                : isDark
-                  ? "bg-slate-800 text-slate-400"
-                  : "bg-slate-200 text-slate-600"
-            }`}
-            title="Live MCP / Canvas Bridge status"
-          >
-            {wsBridgeStatus === "connected" ? "MCP Live" : "Local"}
-          </span>
+          {chatBusy ? (
+            <span
+              className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-indigo-500/15 text-indigo-400 border border-indigo-500/35 shrink-0"
+              data-testid="pstash-ai-working-pill"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />
+              Working · {(elapsedMs / 1000).toFixed(1)}s
+            </span>
+          ) : (
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                wsBridgeStatus === "connected"
+                  ? "bg-emerald-500/15 text-emerald-400"
+                  : isDark
+                    ? "bg-slate-800 text-slate-400"
+                    : "bg-slate-200 text-slate-600"
+              }`}
+              title="Live MCP / Canvas Bridge status"
+            >
+              {wsBridgeStatus === "connected" ? "MCP Live" : "Local"}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1">
           <button
@@ -765,7 +832,7 @@ export const AiCopilotSidebar: React.FC = () => {
                       value={aiProviderConfig.model}
                       onChange={(e) => setAiProviderConfig({ model: e.target.value })}
                       placeholder={
-                        aiProviderConfig.mode === "anthropic"
+                        aiProviderConfig.mode === "anthropic" || aiProviderConfig.mode === "claude_cli"
                           ? "e.g. claude-sonnet-5-5 or claude-opus-5-5[1m]"
                           : AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].defaultModel
                       }
@@ -915,6 +982,45 @@ export const AiCopilotSidebar: React.FC = () => {
                   )}
                 </div>
               ))
+            )}
+            {chatBusy && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="pstash-ai-thinking-card"
+                className={`p-2.5 rounded-lg border mr-2 space-y-2 ${
+                  isDark
+                    ? "border-indigo-500/45 bg-indigo-500/10 text-slate-100"
+                    : "border-indigo-300 bg-indigo-50/70 text-slate-900"
+                }`}
+              >
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1 shrink-0" aria-hidden="true">
+                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-bounce [animation-delay:0ms]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-bounce [animation-delay:150ms]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-bounce [animation-delay:300ms]" />
+                  </span>
+                  <span className="flex-1 min-w-0 truncate">
+                    <strong className="text-indigo-400">
+                      {AI_PROVIDER_DEFAULTS[aiProviderConfig.mode].label.split(" (")[0]}
+                    </strong>{" "}
+                    · {chatPhase}
+                  </span>
+                  <span className="font-mono text-[10.5px] opacity-70 shrink-0">
+                    {(elapsedMs / 1000).toFixed(1)}s
+                  </span>
+                </div>
+                {streamingText && (
+                  <div className="whitespace-pre-wrap leading-relaxed text-xs border-t border-indigo-500/20 pt-2">
+                    {streamingText}
+                    <span
+                      className="inline-block w-1.5 h-3 ml-0.5 align-text-bottom bg-indigo-400 animate-pulse"
+                      aria-hidden="true"
+                    />
+                  </div>
+                )}
+                <div ref={streamEndRef} />
+              </div>
             )}
           </div>
 

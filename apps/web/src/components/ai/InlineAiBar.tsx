@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Copy, Loader2, Sparkles, X } from "lucide-react";
 import { executeSelectionIntent, type SelectionIntentResult } from "@pstash/bio-core";
-import { runCopilotTurn } from "../../lib/ai-client";
+import { listenAiStream, runCopilotTurn, type AiStreamEvent } from "../../lib/ai-client";
 import { useWorkbenchStore } from "../../store/workbench-store";
 
 const QUICK_CHIPS = [
@@ -33,8 +33,46 @@ export const InlineAiBar: React.FC = () => {
 
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
+  const [busyPhase, setBusyPhase] = useState("Thinking…");
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [result, setResult] = useState<SelectionIntentResult | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const activeReqIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listenAiStream((ev: AiStreamEvent) => {
+      if (disposed || !activeReqIdRef.current || ev.requestId !== activeReqIdRef.current) return;
+      if (ev.kind === "status" && ev.phase) setBusyPhase(ev.phase);
+      else if (ev.kind === "tool_start") {
+        setBusyPhase(ev.tool ? `Running ${ev.tool}…` : (ev.phase ?? "Running tool…"));
+      } else if (ev.kind === "delta") {
+        setBusyPhase("Responding…");
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!busy) {
+      setElapsedMs(0);
+      return;
+    }
+    const started = performance.now();
+    setElapsedMs(0);
+    const id = window.setInterval(() => {
+      setElapsedMs(Math.max(0, performance.now() - started));
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [busy]);
 
   const activeConstruct = useMemo(
     () => constructs.find((c) => c.id === activeConstructId) ?? null,
@@ -58,7 +96,10 @@ export const InlineAiBar: React.FC = () => {
   const handleSubmit = async (rawPrompt?: string) => {
     const q = (rawPrompt ?? prompt).trim();
     if (!q || busy) return;
+    const requestId = `ps-inline-${Date.now().toString(36)}`;
+    activeReqIdRef.current = requestId;
     setPrompt(q);
+    setBusyPhase("Thinking…");
     setBusy(true);
     setResult(null);
     try {
@@ -91,6 +132,7 @@ export const InlineAiBar: React.FC = () => {
           selection,
           oligos,
           verificationReport: verificationReports[activeConstruct.id] ?? null,
+          requestId,
         });
         appendAiChatMessage({
           id: `msg-a-${Date.now()}`,
@@ -115,6 +157,7 @@ export const InlineAiBar: React.FC = () => {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      activeReqIdRef.current = null;
       setBusy(false);
     }
   };
@@ -201,6 +244,28 @@ export const InlineAiBar: React.FC = () => {
             </button>
           ))}
         </div>
+
+        {busy && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`mx-2.5 mb-2.5 px-2.5 py-1.5 rounded-md border flex items-center gap-2 text-[11px] ${
+              isDark
+                ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-100"
+                : "border-indigo-300 bg-indigo-50 text-indigo-900"
+            }`}
+          >
+            <span className="inline-flex items-center gap-1 shrink-0" aria-hidden="true">
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-bounce [animation-delay:0ms]" />
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-bounce [animation-delay:150ms]" />
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-bounce [animation-delay:300ms]" />
+            </span>
+            <span className="flex-1 truncate">{busyPhase}</span>
+            <span className="font-mono text-[10.5px] opacity-75 shrink-0">
+              {(elapsedMs / 1000).toFixed(1)}s
+            </span>
+          </div>
+        )}
 
         {result && (
           <div
