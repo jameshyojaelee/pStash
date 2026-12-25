@@ -25,7 +25,7 @@ const manifestDest = path.join(distIosDir, "studio.manifest.json");
 const pkgPath = path.join(webDir, "package.json");
 
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-const version = typeof pkg.version === "string" ? pkg.version : "0.2.3";
+const version = typeof pkg.version === "string" ? pkg.version : "0.2.4";
 
 if (!fs.existsSync(iconSrc)) {
   throw new Error(`Missing pStash studio icon at ${iconSrc}`);

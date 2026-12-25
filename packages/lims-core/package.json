@@ -1,6 +1,6 @@
 {
   "name": "@pstash/lims-core",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -22,7 +22,7 @@
     }
   },
   "dependencies": {
-    "@pstash/bio-core": "0.2.3"
+    "@pstash/bio-core": "0.2.4"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

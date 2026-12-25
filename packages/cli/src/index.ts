@@ -28,7 +28,7 @@ import { registerPrimersCommand } from "./commands/primers";
 import { registerVerifyCommand } from "./commands/verify";
 import { registerWorkspaceCommands } from "./commands/workspace";
 
-export const CLI_VERSION = "0.2.3" as const;
+export const CLI_VERSION = "0.2.4" as const;
 
 export {
   ansi,
