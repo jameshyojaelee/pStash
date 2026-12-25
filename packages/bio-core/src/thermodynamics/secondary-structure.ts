@@ -14,22 +14,74 @@ import {
   KELVIN_OFFSET,
   NN_PARAMS_SANTALUCIA_1998,
 } from "./nn-params";
-import { normalizeOligoSequence } from "./tm";
+import { normalizeOligoSequence, validateThermoParams } from "./tm";
+
+export const MAX_SECONDARY_STRUCTURE_OLIGO_LENGTH = 1000;
 
 export interface SecondaryStructureBundle {
   hairpin: SecondaryStructureResult;
   selfDimer: SecondaryStructureResult;
 }
 
-const WC_PAIR: Readonly<Record<string, string>> = {
+type ConcreteBase = "A" | "C" | "G" | "T";
+const CONCRETE_BASES: readonly ConcreteBase[] = ["A", "C", "G", "T"];
+
+const WC_PAIR: Readonly<Record<ConcreteBase, ConcreteBase>> = {
   A: "T",
   T: "A",
   C: "G",
   G: "C",
 };
 
+const IUPAC_EXPANSION: Readonly<Record<string, readonly ConcreteBase[]>> = {
+  A: ["A"],
+  C: ["C"],
+  G: ["G"],
+  T: ["T"],
+  R: ["A", "G"],
+  Y: ["C", "T"],
+  S: ["C", "G"],
+  W: ["A", "T"],
+  K: ["G", "T"],
+  M: ["A", "C"],
+  B: ["C", "G", "T"],
+  D: ["A", "G", "T"],
+  H: ["A", "C", "T"],
+  V: ["A", "C", "G"],
+  N: ["A", "C", "G", "T"],
+};
+
+const BASE_IDX: Readonly<Record<ConcreteBase, number>> = {
+  A: 0,
+  C: 1,
+  G: 2,
+  T: 3,
+};
+
+/**
+ * Return all concrete bases `x in expand(topBase)` whose Watson-Crick complement
+ * `WC_PAIR[x]` is contained in `expand(oppBase)`. Empty array means `topBase` and
+ * `oppBase` cannot form a canonical Watson-Crick base pair under any IUPAC realization.
+ */
+function allowedPairedTopBases(topBase: string, oppBase: string): readonly ConcreteBase[] {
+  const topExp = IUPAC_EXPANSION[topBase];
+  const oppExp = IUPAC_EXPANSION[oppBase];
+  if (!topExp || !oppExp) return [];
+  if (topExp.length === 1 && oppExp.length === 1) {
+    return WC_PAIR[topExp[0]] === oppExp[0] ? topExp : [];
+  }
+  const allowed: ConcreteBase[] = [];
+  for (let i = 0; i < topExp.length; i++) {
+    const b = topExp[i];
+    if (oppExp.includes(WC_PAIR[b])) {
+      allowed.push(b);
+    }
+  }
+  return allowed;
+}
+
 function isWcPair(a: string, b: string): boolean {
-  return WC_PAIR[a] === b;
+  return allowedPairedTopBases(a, b).length > 0;
 }
 
 /**
@@ -74,30 +126,131 @@ function hairpinLoopEnergy(
 
 /**
  * Compute internal nearest-neighbor ΔH° and salt-adjusted ΔS° for a contiguous helical run
- * WITHOUT terminal initiation or terminal A·T penalties (used when bridging across internal mismatches).
+ * WITHOUT terminal initiation or terminal A·T penalties, evaluating the worst-case
+ * (minimum ΔG at `tempK`) concrete realization when either strand contains IUPAC ambiguity codes.
  */
-function evaluateHelixStackThermo(
-  stemSeq: string,
+function evaluateHelixStackThermoIupac(
+  topSeq: string,
+  oppSeq: string,
   naMolar: number,
-): { dH: number; dS: number } {
-  const n = stemSeq.length;
-  if (n < 2) return { dH: 0, dS: 0 };
+  tempK: number,
+  bimolecularEnds: boolean,
+  hairpinEnds: boolean,
+): {
+  dH: number;
+  dS: number;
+  leftConcreteBase: ConcreteBase;
+  rightConcreteBase: ConcreteBase;
+} {
+  const n = topSeq.length;
+  if (n < 2) {
+    const first = allowedPairedTopBases(topSeq[0] ?? "A", oppSeq[0] ?? "T")[0] ?? "A";
+    return { dH: 0, dS: 0, leftConcreteBase: first, rightConcreteBase: first };
+  }
 
-  let dH = 0;
-  let dS = 0;
+  const saltStepDS = 0.368 * Math.log(naMolar);
+  // 4-state trellis over concrete base at position k: { valid, dH, dS, dG, firstBase }
+  let prevValid = [false, false, false, false];
+  let prevDH = [0, 0, 0, 0];
+  let prevDS = [0, 0, 0, 0];
+  let prevDG = [0, 0, 0, 0];
+  let prevFirst: ConcreteBase[] = ["A", "C", "G", "T"];
 
-  for (let i = 0; i < n - 1; i++) {
-    const pair = stemSeq[i] + stemSeq[i + 1];
-    const p = NN_PARAMS_SANTALUCIA_1998[pair];
-    if (p) {
-      dH += p.dH;
-      dS += p.dS;
+  const firstAllowed = allowedPairedTopBases(topSeq[0], oppSeq[0]);
+  for (const b0 of firstAllowed) {
+    const idx0 = BASE_IDX[b0];
+    let dH0 = 0;
+    let dS0 = 0;
+    if (bimolecularEnds) {
+      const init = addBimolecularEndInitiation(b0);
+      dH0 += init.dH;
+      dS0 += init.dS;
+    } else if (hairpinEnds && (b0 === "A" || b0 === "T")) {
+      dH0 += INITIATION_SANTALUCIA_1998.terminalATPenalty.dH;
+      dS0 += INITIATION_SANTALUCIA_1998.terminalATPenalty.dS;
+    }
+    prevValid[idx0] = true;
+    prevDH[idx0] = dH0;
+    prevDS[idx0] = dS0;
+    prevDG[idx0] = dH0 - (tempK * dS0) / 1000;
+    prevFirst[idx0] = b0;
+  }
+
+  for (let k = 1; k < n; k++) {
+    const nextValid = [false, false, false, false];
+    const nextDH = [0, 0, 0, 0];
+    const nextDS = [0, 0, 0, 0];
+    const nextDG = [
+      Number.POSITIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+    ];
+    const nextFirst: ConcreteBase[] = ["A", "C", "G", "T"];
+    const allowedCur = allowedPairedTopBases(topSeq[k], oppSeq[k]);
+
+    for (const bCur of allowedCur) {
+      const curIdx = BASE_IDX[bCur];
+      for (let pIdx = 0; pIdx < 4; pIdx++) {
+        if (!prevValid[pIdx]) continue;
+        const bPrev = CONCRETE_BASES[pIdx];
+        const nn = NN_PARAMS_SANTALUCIA_1998[bPrev + bCur];
+        if (!nn) continue;
+        const candDH = prevDH[pIdx] + nn.dH;
+        const candDS = prevDS[pIdx] + nn.dS + saltStepDS;
+        const candDG = candDH - (tempK * candDS) / 1000;
+        if (!nextValid[curIdx] || candDG < nextDG[curIdx]) {
+          nextValid[curIdx] = true;
+          nextDH[curIdx] = candDH;
+          nextDS[curIdx] = candDS;
+          nextDG[curIdx] = candDG;
+          nextFirst[curIdx] = prevFirst[pIdx];
+        }
+      }
+    }
+
+    prevValid = nextValid;
+    prevDH = nextDH;
+    prevDS = nextDS;
+    prevDG = nextDG;
+    prevFirst = nextFirst;
+  }
+
+  let bestDH = 0;
+  let bestDS = 0;
+  let bestDG = Number.POSITIVE_INFINITY;
+  let bestLeft: ConcreteBase = "A";
+  let bestRight: ConcreteBase = "A";
+
+  for (let cIdx = 0; cIdx < 4; cIdx++) {
+    if (!prevValid[cIdx]) continue;
+    const endBase = CONCRETE_BASES[cIdx];
+    let dH = prevDH[cIdx];
+    let dS = prevDS[cIdx];
+    if (bimolecularEnds) {
+      const init = addBimolecularEndInitiation(endBase);
+      dH += init.dH;
+      dS += init.dS;
+    } else if (hairpinEnds && (endBase === "A" || endBase === "T")) {
+      dH += INITIATION_SANTALUCIA_1998.terminalATPenalty.dH;
+      dS += INITIATION_SANTALUCIA_1998.terminalATPenalty.dS;
+    }
+    const dG = dH - (tempK * dS) / 1000;
+    if (dG < bestDG) {
+      bestDG = dG;
+      bestDH = dH;
+      bestDS = dS;
+      bestLeft = prevFirst[cIdx];
+      bestRight = endBase;
     }
   }
 
-  // SantaLucia (1998) Eq. 7 salt entropy correction: ΔS(Na+) = ΔS(1M) + 0.368 * (N - 1) * ln([Na+])
-  dS += 0.368 * (n - 1) * Math.log(naMolar);
-  return { dH, dS };
+  return {
+    dH: bestDH,
+    dS: bestDS,
+    leftConcreteBase: bestLeft,
+    rightConcreteBase: bestRight,
+  };
 }
 
 function addBimolecularEndInitiation(
@@ -113,40 +266,6 @@ function addBimolecularEndInitiation(
     dH: INITIATION_SANTALUCIA_1998.terminalAT.dH,
     dS: INITIATION_SANTALUCIA_1998.terminalAT.dS,
   };
-}
-
-/**
- * Compute thermodynamic stability of a contiguous Watson-Crick duplex stem
- * given its 5'->3' top strand sequence (`stemSeq`).
- */
-function evaluateStemThermo(
-  stemSeq: string,
-  naMolar: number,
-  bimolecular: boolean,
-): { dH: number; dS: number } {
-  const n = stemSeq.length;
-  if (n < 2) return { dH: 0, dS: 0 };
-
-  let { dH, dS } = evaluateHelixStackThermo(stemSeq, naMolar);
-
-  if (bimolecular) {
-    // Full SantaLucia (1998) per-end bimolecular initiation
-    for (const endBase of [stemSeq[0], stemSeq[n - 1]]) {
-      const init = addBimolecularEndInitiation(endBase);
-      dH += init.dH;
-      dS += init.dS;
-    }
-  } else {
-    // Intramolecular hairpin: initiation replaced by loop closure; keep terminal A·T penalties
-    for (const endBase of [stemSeq[0], stemSeq[n - 1]]) {
-      if (endBase === "A" || endBase === "T") {
-        dH += INITIATION_SANTALUCIA_1998.terminalATPenalty.dH;
-        dS += INITIATION_SANTALUCIA_1998.terminalATPenalty.dS;
-      }
-    }
-  }
-
-  return { dH, dS };
 }
 
 function emptyStructure(
@@ -204,8 +323,14 @@ export function analyzeHairpin(
   sequence: string,
   params?: ThermoParams,
 ): SecondaryStructureResult {
+  validateThermoParams(params);
   const seq = normalizeOligoSequence(sequence);
   const n = seq.length;
+  if (n > MAX_SECONDARY_STRUCTURE_OLIGO_LENGTH) {
+    throw new RangeError(
+      `Oligonucleotide length (${n} nt) exceeds maximum secondary-structure folding limit (${MAX_SECONDARY_STRUCTURE_OLIGO_LENGTH} nt)`,
+    );
+  }
   const minStem = 3;
   const minLoop = 3;
 
@@ -216,6 +341,8 @@ export function analyzeHairpin(
   const tempC = params?.temperatureC ?? 37;
   const tempK = tempC + KELVIN_OFFSET;
   const naMolar = effectiveNaMolar(params);
+  const saltStepDS = 0.368 * Math.log(naMolar);
+  const termAT = INITIATION_SANTALUCIA_1998.terminalATPenalty;
 
   let bestDeltaG = Number.POSITIVE_INFINITY;
   let bestTm = 0;
@@ -233,7 +360,7 @@ export function analyzeHairpin(
       }
 
       // Compute maximum contiguous complementary stem length from (i, j) inward
-      let maxPossible = Math.floor((j - i + 1 - minLoop) / 2);
+      const maxPossible = Math.floor((j - i + 1 - minLoop) / 2);
       let maxContig = 0;
       while (
         maxContig < maxPossible &&
@@ -244,31 +371,101 @@ export function analyzeHairpin(
 
       if (maxContig < minStem) continue;
 
-      // Evaluate sub-stems of length L in [minStem .. maxContig] (in case opening a terminal AT
-      // or slightly larger loop yields a more favorable ΔG)
-      for (let L = minStem; L <= maxContig; L++) {
+      // Incremental O(1)-per-step 4-state IUPAC trellis across L = 1 .. maxContig (O(n^3) total)
+      let prevValid = [false, false, false, false];
+      let prevDH = [0, 0, 0, 0];
+      let prevDS = [0, 0, 0, 0];
+      let prevDG = [0, 0, 0, 0];
+
+      const allowed0 = allowedPairedTopBases(seq[i], seq[j]);
+      for (const b0 of allowed0) {
+        const idx0 = BASE_IDX[b0];
+        const isAT = b0 === "A" || b0 === "T";
+        const dH0 = isAT ? termAT.dH : 0;
+        const dS0 = isAT ? termAT.dS : 0;
+        prevValid[idx0] = true;
+        prevDH[idx0] = dH0;
+        prevDS[idx0] = dS0;
+        prevDG[idx0] = dH0 - (tempK * dS0) / 1000;
+      }
+
+      for (let L = 2; L <= maxContig; L++) {
+        const k = L - 1;
+        const allowedCur = allowedPairedTopBases(seq[i + k], seq[j - k]);
+        const nextValid = [false, false, false, false];
+        const nextDH = [0, 0, 0, 0];
+        const nextDS = [0, 0, 0, 0];
+        const nextDG = [
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+        ];
+
+        for (const bCur of allowedCur) {
+          const curIdx = BASE_IDX[bCur];
+          for (let pIdx = 0; pIdx < 4; pIdx++) {
+            if (!prevValid[pIdx]) continue;
+            const nn = NN_PARAMS_SANTALUCIA_1998[CONCRETE_BASES[pIdx] + bCur];
+            if (!nn) continue;
+            const candDH = prevDH[pIdx] + nn.dH;
+            const candDS = prevDS[pIdx] + nn.dS + saltStepDS;
+            const candDG = candDH - (tempK * candDS) / 1000;
+            if (!nextValid[curIdx] || candDG < nextDG[curIdx]) {
+              nextValid[curIdx] = true;
+              nextDH[curIdx] = candDH;
+              nextDS[curIdx] = candDS;
+              nextDG[curIdx] = candDG;
+            }
+          }
+        }
+
+        prevValid = nextValid;
+        prevDH = nextDH;
+        prevDS = nextDS;
+        prevDG = nextDG;
+
+        if (L < minStem) continue;
         const stem5End = i + L;
         const stem3Start = j - L + 1;
         const loopLen = stem3Start - stem5End;
         if (loopLen < minLoop) continue;
 
-        const stemSeq = seq.slice(i, stem5End);
-        const { dH, dS } = evaluateStemThermo(stemSeq, naMolar, false);
         const loop = hairpinLoopEnergy(loopLen, tempK);
-        const totalDS = dS + loop.dS;
-        const deltaG = dH - (tempK * totalDS) / 1000;
+        let bestStepDG = Number.POSITIVE_INFINITY;
+        let bestStepDH = 0;
+        let bestStepTotalDS = 0;
+
+        for (let cIdx = 0; cIdx < 4; cIdx++) {
+          if (!prevValid[cIdx]) continue;
+          const endBase = CONCRETE_BASES[cIdx];
+          const isAT = endBase === "A" || endBase === "T";
+          const dH = prevDH[cIdx] + (isAT ? termAT.dH : 0);
+          const totalDS = prevDS[cIdx] + (isAT ? termAT.dS : 0) + loop.dS;
+          const dG = dH - (tempK * totalDS) / 1000;
+          if (dG < bestStepDG) {
+            bestStepDG = dG;
+            bestStepDH = dH;
+            bestStepTotalDS = totalDS;
+          }
+        }
+
+        if (!Number.isFinite(bestStepDG)) continue;
 
         // Unimolecular hairpin Tm (°C)
-        const tmC = totalDS < 0 ? (dH * 1000) / totalDS - KELVIN_OFFSET : 0;
+        const tmC =
+          bestStepTotalDS < 0
+            ? (bestStepDH * 1000) / bestStepTotalDS - KELVIN_OFFSET
+            : 0;
         const involves3Prime = j >= n - 2;
 
         // Prefer lower ΔG; break near-ties by 3' involvement or longer stem
         if (
-          deltaG < bestDeltaG - 0.05 ||
-          (Math.abs(deltaG - bestDeltaG) <= 0.05 &&
+          bestStepDG < bestDeltaG - 0.05 ||
+          (Math.abs(bestStepDG - bestDeltaG) <= 0.05 &&
             (involves3Prime && !bestInvolves3Prime))
         ) {
-          bestDeltaG = deltaG;
+          bestDeltaG = bestStepDG;
           bestTm = tmC;
           bestStemLen = L;
           bestStem5Start = i;
@@ -367,10 +564,19 @@ function scanDimer(
   kind: "self_dimer" | "hetero_dimer",
   params?: ThermoParams,
 ): SecondaryStructureResult {
+  validateThermoParams(params);
   const seqA = normalizeOligoSequence(seqAInput);
   const seqB = normalizeOligoSequence(seqBInput);
   const lenA = seqA.length;
   const lenB = seqB.length;
+  if (
+    lenA > MAX_SECONDARY_STRUCTURE_OLIGO_LENGTH ||
+    lenB > MAX_SECONDARY_STRUCTURE_OLIGO_LENGTH
+  ) {
+    throw new RangeError(
+      `Oligonucleotide length (${Math.max(lenA, lenB)} nt) exceeds maximum secondary-structure folding limit (${MAX_SECONDARY_STRUCTURE_OLIGO_LENGTH} nt)`,
+    );
+  }
   if (lenA < 3 || lenB < 3) {
     return emptyStructure(kind);
   }
@@ -426,8 +632,16 @@ function scanDimer(
     for (let r = 0; r < runs.length; r++) {
       const run = runs[r];
       if (run.len >= 3) {
-        const sub = seqA.slice(run.aStart, run.aEnd);
-        const { dH, dS } = evaluateStemThermo(sub, naMolar, true);
+        const subA = seqA.slice(run.aStart, run.aEnd);
+        const subOpp = seqBRev.slice(run.aStart - shift, run.aEnd - shift);
+        const { dH, dS } = evaluateHelixStackThermoIupac(
+          subA,
+          subOpp,
+          naMolar,
+          tempK,
+          true,
+          false,
+        );
         blocks.push({
           aStart: run.aStart,
           aEnd: run.aEnd,
@@ -440,27 +654,33 @@ function scanDimer(
       // Bridge across one or more consecutive 1-bp internal mismatches when flanking stems are >= 2 bp,
       // applying bimolecular initiation ONLY at the outer duplex termini (never at internal mismatch boundaries).
       if (run.len >= 2 && r + 1 < runs.length) {
-        let stackDH = evaluateHelixStackThermo(
+        const firstStack = evaluateHelixStackThermoIupac(
           seqA.slice(run.aStart, run.aEnd),
+          seqBRev.slice(run.aStart - shift, run.aEnd - shift),
           naMolar,
-        ).dH;
-        let stackDS = evaluateHelixStackThermo(
-          seqA.slice(run.aStart, run.aEnd),
-          naMolar,
-        ).dS;
+          tempK,
+          false,
+          false,
+        );
+        let stackDH = firstStack.dH;
+        let stackDS = firstStack.dS;
         let maxContigLen = run.len;
         let mismatchCount = 0;
         let cur = run;
-        const leftOuterInit = addBimolecularEndInitiation(seqA[run.aStart]);
+        const leftOuterInit = addBimolecularEndInitiation(firstStack.leftConcreteBase);
 
         for (let nxtIdx = r + 1; nxtIdx < runs.length; nxtIdx++) {
           const next = runs[nxtIdx];
           const gap = next.aStart - cur.aEnd;
           if (gap !== 1 || next.len < 2) break;
 
-          const nextStack = evaluateHelixStackThermo(
+          const nextStack = evaluateHelixStackThermoIupac(
             seqA.slice(next.aStart, next.aEnd),
+            seqBRev.slice(next.aStart - shift, next.aEnd - shift),
             naMolar,
+            tempK,
+            false,
+            false,
           );
           stackDH += nextStack.dH;
           stackDS += nextStack.dS;
@@ -468,7 +688,7 @@ function scanDimer(
           mismatchCount++;
           cur = next;
 
-          const rightOuterInit = addBimolecularEndInitiation(seqA[next.aEnd - 1]);
+          const rightOuterInit = addBimolecularEndInitiation(nextStack.rightConcreteBase);
           // Internal 1x1 mismatch destabilization penalty (~+1.6 kcal/mol at 37°C per mismatch)
           blocks.push({
             aStart: run.aStart,

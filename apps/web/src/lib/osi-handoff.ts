@@ -1,12 +1,11 @@
 /**
- * Open Science Infra (OSI) v2 cross-studio handoff builders & dispatcher.
+ * Open Science Infra (OSI) v2 cross-studio handoff builders, RFC 8785 JCS canonicalizer,
+ * osi-core-identical XML-AST SVG firewall, and studio dispatcher.
  *
- * Produces structured `osi-handoff-v2` payloads for:
- * - SigCurve (`payloadContract: "osi.table/1"`, compat `sigcurve-handoff-v1`)
- * - FigSmith (`payloadContract: "osi.panel.svg/1"`, publication vector SVG)
- *
- * Works seamlessly inside OSI Desktop/Mobile Hub (`window.__OSI_HOST__`) and
- * standalone Desktop/Web builds (saving `.osi-handoff.json` / `.svg` via `saveExportFile`).
+ * Produces strict, schema-validated `osi-handoff-v2` envelopes (`OpenScienceInfra/schemas/handoff.v2.schema.json`)
+ * and `.strict()` SigCurve `SuiteHandoffPayloadSchema`-compatible wire payloads:
+ * - SigCurve (`payloadContract: "osi.table/1"`, `protocol: "osi-handoff-v2"`)
+ * - FigSmith (`payloadContract: "osi.panel.svg/1"`, canonical `osi-core::sanitize_svg` vector SVG)
  */
 
 import {
@@ -32,10 +31,85 @@ export const OKABE_ITO_PALETTE = [
   "#000000",
 ] as const;
 
-export interface OsiStyleContract {
+export const OSI_HANDOFF_V2_SCHEMA = "osi-handoff-v2" as const;
+
+export const OSI_HANDOFF_V2_PAYLOAD_CONTRACTS = [
+  "osi.panel.svg/1",
+  "osi.panel.svg-raster/1",
+  "osi.panel.png/1",
+  "osi.table/1",
+  "osi.plate/1",
+  "osi.roi/1",
+  "osi.design/1",
+] as const;
+
+export type OsiHandoffV2PayloadContract =
+  (typeof OSI_HANDOFF_V2_PAYLOAD_CONTRACTS)[number];
+
+export class OsiHandoffError extends Error {
+  readonly code:
+    | "HANDOFF_INVALID_ENVELOPE"
+    | "HANDOFF_INVALID_DIGEST"
+    | "HANDOFF_PAYLOAD_MISMATCH"
+    | "HANDOFF_UNSAFE_PATH"
+    | "HANDOFF_SVG_FIREWALL";
+
+  constructor(
+    code:
+      | "HANDOFF_INVALID_ENVELOPE"
+      | "HANDOFF_INVALID_DIGEST"
+      | "HANDOFF_PAYLOAD_MISMATCH"
+      | "HANDOFF_UNSAFE_PATH"
+      | "HANDOFF_SVG_FIREWALL",
+    message: string,
+  ) {
+    super(message);
+    this.name = "OsiHandoffError";
+    this.code = code;
+  }
+}
+
+/** Closed `osi-core` styleContract (matches `OpenScienceInfra/schemas/handoff.v2.schema.json`). */
+export interface OsiCoreStyleContract {
+  paletteId: string;
+  fontFloorPt: number;
+  journalPreset?: string;
+}
+
+/** Extended inspection style contract returned on pStash summary objects. */
+export interface OsiStyleContract extends OsiCoreStyleContract {
   paletteId: "okabe-ito";
   paletteColors: readonly string[];
   fontFloorPt: number;
+}
+
+/** Closed `osi-core` provenance block (matches `OpenScienceInfra/schemas/handoff.v2.schema.json`). */
+export interface OsiHandoffV2EnvelopeProvenance {
+  sourceSha256: string;
+  rawInputSha256s: string[];
+  reproScriptSha256?: string;
+  runId?: string;
+  designRef?: string;
+}
+
+/** Closed `osi-core` `envelope.json` schema (`additionalProperties: false`). */
+export interface OsiHandoffV2Envelope {
+  schemaVersion: "osi-handoff-v2";
+  handoffId: string;
+  fromApp: string;
+  toApp: string;
+  payloadContract: OsiHandoffV2PayloadContract;
+  mimeType: string;
+  label: string;
+  artifactId: string;
+  fileName: string;
+  sizeBytes: number;
+  rawSha256: string;
+  cleanSha256?: string;
+  styleContract?: OsiCoreStyleContract;
+  provenance: OsiHandoffV2EnvelopeProvenance;
+  createdAtIso: string;
+  consumedAtIso?: string;
 }
 
 export interface OsiProvenance {
@@ -54,24 +128,65 @@ export interface OsiDesignSample {
 
 export interface OsiDesignV1 {
   schemaVersion: "design.v1";
-  experimentalUnit: "construct_feature";
-  unitVsCondition: "nested";
-  source: "inferred_from_filename";
+  experimentalUnit: string;
+  unitVsCondition: "nested" | "crossed";
+  source: "user_confirmed" | "inferred_from_filename";
   samples: OsiDesignSample[];
 }
 
 export interface SigCurveTableColumn {
+  id: string;
   name: string;
   unit: string;
   values: (number | null)[];
 }
 
 export interface SigCurveHandoffTable {
+  id: string;
   title: string;
+  yTitle: string;
   yUnits: "bp";
+  kind: "column";
   rowTitles: string[];
   rowTypes: string[];
   columns: SigCurveTableColumn[];
+}
+
+/** Exact `.strict()` wire payload accepted by `SigCurve`'s `SuiteHandoffPayloadSchema`. */
+export interface SigCurveSuiteWirePayload {
+  protocol: "osi-handoff-v2";
+  sourceApp: "pstash";
+  sourceVersion: string;
+  handoffId: string;
+  sentAt: string;
+  studyTitle: string;
+  payloadContract: "osi.table/1";
+  tables: Array<{
+    id: string;
+    title: string;
+    yTitle: string;
+    yUnits?: string;
+    kind: "column";
+    rowTitles: string[];
+    columns: Array<{
+      id: string;
+      name: string;
+      values: Array<number | null>;
+    }>;
+  }>;
+  sampleMetadata: Array<{
+    sampleId: string;
+    unitId: string;
+    condition: string;
+    role: "test";
+  }>;
+  design?: OsiDesignV1;
+  provenance: {
+    sourceSha256: string;
+    rawInputSha256s: string[];
+    appVersion: string;
+  };
+  styleContract: OsiCoreStyleContract;
 }
 
 export interface SigCurveHandoffPayload {
@@ -82,11 +197,24 @@ export interface SigCurveHandoffPayload {
   payloadContract: "osi.table/1";
   mimeType: "application/json";
   appVersion: string;
+  handoffId: string;
+  artifactId: string;
   table: SigCurveHandoffTable;
   design: OsiDesignV1;
+  /** True iff every condition in `design` has `n_bio >= 2` distinct biological units (safe for inferential tests in SigCurve). */
+  designEligible: boolean;
   provenance: OsiProvenance;
+  /** Exact SHA-256 of `wireCanonicalJson` (the exact bytes transmitted in `bytesBase64` / `.osi-handoff.json`). */
   rawSha256: string;
   styleContract: OsiStyleContract;
+  /** Exact `.strict()` `SuiteHandoffPayloadSchema`-compliant wire payload transmitted to SigCurve. */
+  wirePayload: SigCurveSuiteWirePayload;
+  /** RFC 8785 JCS canonical JSON string of `wirePayload` (exact payload bytes). */
+  wireCanonicalJson: string;
+  /** Closed-schema `osi-core` `envelope.json` manifest matching `wireCanonicalJson`. */
+  envelope: OsiHandoffV2Envelope;
+  /** RFC 8785 JCS canonical JSON string of `envelope`. */
+  envelopeCanonicalJson: string;
 }
 
 export interface FigSmithHandoffOptions {
@@ -103,14 +231,23 @@ export interface FigSmithSvgHandoffPayload {
   payloadContract: "osi.panel.svg/1";
   mimeType: "image/svg+xml";
   appVersion: string;
+  handoffId: string;
+  artifactId: string;
   label: string;
   widthMm: number;
   heightMm: number;
+  /** Canonical `osi-core::sanitize_svg`-verified SVG XML string transmitted in `bytesBase64`. */
   svg: string;
+  /** SHA-256 of the exact transmitted SVG bytes (`payload.svg`). */
   rawSha256: string;
+  /** SHA-256 of the canonical `osi-core::sanitize_svg` output (matches `osi-core::accept_handoff`). */
   cleanSha256: string;
   styleContract: OsiStyleContract;
   provenance: OsiProvenance;
+  /** Closed-schema `osi-core` `envelope.json` manifest. */
+  envelope: OsiHandoffV2Envelope;
+  /** RFC 8785 JCS canonical JSON string of `envelope`. */
+  envelopeCanonicalJson: string;
 }
 
 export interface StudioHandoffResult {
@@ -126,8 +263,136 @@ export interface StudioHandoffResult {
   error?: string;
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
+const UUID_ANY_LOWER_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const UUID_V7_LOWER_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
+const APP_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const FILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+
+function hasLoneSurrogate(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministic RFC 8785 JSON Canonicalization Scheme (JCS) serializer.
+ * Sorts object keys by UTF-16 code units, normalizes `-0` to `0`, and rejects
+ * `NaN`, `Infinity`, and lone UTF-16 surrogates.
+ */
+export function rfc8785CanonicalJson(value: unknown): string {
+  if (value === null) return "null";
+  const t = typeof value;
+  if (t === "boolean") return value ? "true" : "false";
+  if (t === "number") {
+    const num = value as number;
+    if (!Number.isFinite(num)) {
+      throw new OsiHandoffError(
+        "HANDOFF_INVALID_ENVELOPE",
+        `RFC 8785 canonical JSON forbids non-finite number: ${String(num)}`,
+      );
+    }
+    return Object.is(num, -0) ? "0" : JSON.stringify(num);
+  }
+  if (t === "string") {
+    const str = value as string;
+    if (hasLoneSurrogate(str)) {
+      throw new OsiHandoffError(
+        "HANDOFF_INVALID_ENVELOPE",
+        "RFC 8785 canonical JSON forbids lone UTF-16 surrogate code units",
+      );
+    }
+    return JSON.stringify(str);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => rfc8785CanonicalJson(item)).join(",")}]`;
+  }
+  if (t === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const entries = keys.map((k) => {
+      if (hasLoneSurrogate(k)) {
+        throw new OsiHandoffError(
+          "HANDOFF_INVALID_ENVELOPE",
+          "RFC 8785 canonical JSON forbids lone UTF-16 surrogate object keys",
+        );
+      }
+      return `${JSON.stringify(k)}:${rfc8785CanonicalJson(obj[k])}`;
+    });
+    return `{${entries.join(",")}}`;
+  }
+  throw new OsiHandoffError(
+    "HANDOFF_INVALID_ENVELOPE",
+    `RFC 8785 canonical JSON cannot serialize value of type "${t}"`,
+  );
+}
+
+/** Exact match for `osi-core/src/handoff.rs` `has_absolute` path-leak check. */
+export function hasOsiAbsolutePathToken(value: unknown): boolean {
+  if (typeof value === "string") {
+    if (value.includes("\\")) return true;
+    const tokens = value.trim().length === 0 ? [] : value.trim().split(/\s+/);
+    for (const w of tokens) {
+      if (
+        w.startsWith("/") ||
+        w.startsWith("~/") ||
+        w.slice(1, 3) === ":/" ||
+        /^file:/i.test(w)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => hasOsiAbsolutePathToken(item));
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some((v) =>
+      hasOsiAbsolutePathToken(v),
+    );
+  }
+  return false;
+}
+
+function sanitizeEnvelopeLabel(raw: string): string {
+  const cleaned = raw
+    .normalize("NFC")
+    .replace(CONTROL_CHAR_RE, " ")
+    .replace(/\\/g, "-")
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0)
+    .map((tok) => {
+      if (tok === "/") return "-";
+      if (tok.startsWith("~/")) return tok.slice(2) || "vault";
+      if (tok.startsWith("/")) return tok.replace(/^\/+/, "") || "construct";
+      if (tok.slice(1, 3) === ":/") return tok.slice(3) || "construct";
+      if (/^file:/i.test(tok)) return tok.replace(/^file:\/*/i, "") || "construct";
+      return tok;
+    })
+    .join(" ")
+    .trim();
+  return (cleaned || "pStash Construct").slice(0, 512);
+}
+
 export function sanitizeHandoffSlug(name: string): string {
-  return name.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "construct";
+  const cleaned = name
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/^[._-]+|[._-]+$/g, "");
+  return (cleaned || "construct").slice(0, 120);
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -136,6 +401,51 @@ function bytesToHex(bytes: Uint8Array): string {
     out += bytes[i].toString(16).padStart(2, "0");
   }
   return out;
+}
+
+function randomBytes16(seed?: string): Uint8Array {
+  if (seed !== undefined) {
+    const hex = sha256HexFallback(seed);
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+      out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  const out = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(out);
+    return out;
+  }
+  const fallback = sha256HexFallback(`pstash-uuid:${Date.now()}:${Math.random()}`);
+  for (let i = 0; i < 16; i++) {
+    out[i] = Number.parseInt(fallback.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function formatUuidBytes(bytes: Uint8Array): string {
+  const hex = bytesToHex(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export function generateOsiUuidV4(seed?: string): string {
+  const bytes = randomBytes16(seed !== undefined ? `osi-uuid-v4:${seed}` : undefined);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return formatUuidBytes(bytes);
+}
+
+export function generateOsiUuidV7(nowMs = Date.now(), seed?: string): string {
+  const bytes = randomBytes16(seed !== undefined ? `osi-uuid-v7:${nowMs}:${seed}` : undefined);
+  let rest = Math.max(0, Math.floor(nowMs));
+  for (let i = 5; i >= 0; i--) {
+    bytes[i] = rest % 256;
+    rest = Math.floor(rest / 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return formatUuidBytes(bytes);
 }
 
 // FIPS 180-4 SHA-256 constants
@@ -262,18 +572,1180 @@ export async function sha256Hex(input: string | Uint8Array): Promise<string> {
   return sha256HexFallback(bytes);
 }
 
+// ============================================================================
+// Pure-TS XML AST Parser + osi-core::sanitize_svg Byte-Identical SVG Firewall
+// ============================================================================
+
+interface SvgXmlNode {
+  tag: string;
+  localName: string;
+  attrs: Record<string, string>;
+  children: SvgXmlNode[];
+  items: Array<{ kind: "text"; text: string } | { kind: "el"; node: SvgXmlNode }>;
+  text: string;
+}
+
+function unescapeSvgXmlEntities(s: string): string {
+  return s.replace(
+    /&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|apos));/g,
+    (match, dec: string | undefined, hex: string | undefined, named: string | undefined) => {
+      if (dec !== undefined) {
+        const cp = Number.parseInt(dec, 10);
+        if (cp >= 0 && cp <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch {
+            return match;
+          }
+        }
+        return match;
+      }
+      if (hex !== undefined) {
+        const cp = Number.parseInt(hex, 16);
+        if (cp >= 0 && cp <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch {
+            return match;
+          }
+        }
+        return match;
+      }
+      switch (named) {
+        case "amp":
+          return "&";
+        case "lt":
+          return "<";
+        case "gt":
+          return ">";
+        case "quot":
+          return '"';
+        case "apos":
+          return "'";
+        default:
+          return match;
+      }
+    },
+  );
+}
+
+function getSvgLocalName(tag: string): string {
+  const idx = tag.indexOf(":");
+  return idx >= 0 ? tag.slice(idx + 1) : tag;
+}
+
+function parseSvgXmlAst(xml: string): SvgXmlNode {
+  const len = xml.length;
+  let pos = 0;
+
+  const skipWs = () => {
+    while (pos < len && /\s/.test(xml[pos])) pos++;
+  };
+
+  const skipCommentsAndDecl = () => {
+    while (pos < len) {
+      skipWs();
+      if (xml.startsWith("<?", pos)) {
+        const end = xml.indexOf("?>", pos + 2);
+        if (end < 0) throw new Error("Unterminated XML processing instruction");
+        pos = end + 2;
+      } else if (xml.startsWith("<!--", pos)) {
+        const end = xml.indexOf("-->", pos + 4);
+        if (end < 0) throw new Error("Unterminated XML comment");
+        pos = end + 3;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readName = (): string => {
+    const start = pos;
+    while (pos < len && !/[\s/>=<]/.test(xml[pos])) pos++;
+    return xml.slice(start, pos);
+  };
+
+  const parseOpeningTag = (): { node: SvgXmlNode; selfClosing: boolean } => {
+    if (xml[pos] !== "<") throw new Error(`Expected '<' at offset ${pos}`);
+    pos++;
+    const tag = readName();
+    if (!tag) throw new Error(`Empty XML tag name at offset ${pos}`);
+    const attrs: Record<string, string> = Object.create(null) as Record<string, string>;
+    let selfClosing = false;
+    let closed = false;
+
+    while (pos < len) {
+      skipWs();
+      if (xml.startsWith("/>", pos)) {
+        pos += 2;
+        selfClosing = true;
+        closed = true;
+        break;
+      }
+      if (xml[pos] === ">") {
+        pos++;
+        closed = true;
+        break;
+      }
+      const attrName = readName();
+      if (!attrName) {
+        throw new Error(`Unexpected character "${xml[pos]}" inside <${tag}>`);
+      }
+      skipWs();
+      let attrVal = "";
+      if (xml[pos] === "=") {
+        pos++;
+        skipWs();
+        const quote = xml[pos];
+        if (quote === '"' || quote === "'") {
+          pos++;
+          const start = pos;
+          const end = xml.indexOf(quote, start);
+          if (end < 0) throw new Error(`Unterminated attribute value for ${attrName}`);
+          attrVal = unescapeSvgXmlEntities(xml.slice(start, end));
+          pos = end + 1;
+        } else {
+          const start = pos;
+          while (pos < len && !/[\s/>]/.test(xml[pos])) pos++;
+          attrVal = unescapeSvgXmlEntities(xml.slice(start, pos));
+        }
+      }
+      attrs[attrName] = attrVal;
+    }
+    if (!closed) throw new Error(`Unterminated opening tag <${tag}>`);
+    return {
+      node: {
+        tag,
+        localName: getSvgLocalName(tag),
+        attrs,
+        children: [],
+        items: [],
+        text: "",
+      },
+      selfClosing,
+    };
+  };
+
+  skipCommentsAndDecl();
+  if (pos >= len || xml[pos] !== "<") {
+    throw new Error(`Expected '<' at offset ${pos}`);
+  }
+  const first = parseOpeningTag();
+  if (first.selfClosing) return first.node;
+
+  const stack: Array<{ node: SvgXmlNode; textParts: string[] }> = [
+    { node: first.node, textParts: [] },
+  ];
+
+  while (stack.length > 0) {
+    if (pos >= len) {
+      throw new Error(`Unclosed XML tag <${stack[stack.length - 1].node.tag}>`);
+    }
+    const top = stack[stack.length - 1];
+    if (xml.startsWith("</", pos)) {
+      pos += 2;
+      skipWs();
+      const closeTag = readName();
+      skipWs();
+      if (pos >= len || xml[pos] !== ">") {
+        throw new Error(`Malformed closing tag </${closeTag}>`);
+      }
+      pos++;
+      if (closeTag !== top.node.tag) {
+        throw new Error(`Mismatched closing tag </${closeTag}> for <${top.node.tag}>`);
+      }
+      top.node.text = top.textParts.join("").trim();
+      stack.pop();
+      if (stack.length === 0) {
+        skipCommentsAndDecl();
+        return top.node;
+      }
+      const parent = stack[stack.length - 1];
+      parent.node.children.push(top.node);
+      parent.node.items.push({ kind: "el", node: top.node });
+    } else if (xml.startsWith("<!--", pos)) {
+      const end = xml.indexOf("-->", pos + 4);
+      if (end < 0) throw new Error("Unterminated XML comment");
+      pos = end + 3;
+    } else if (xml.startsWith("<![CDATA[", pos)) {
+      const end = xml.indexOf("]]>", pos + 9);
+      if (end < 0) throw new Error("Unterminated CDATA");
+      const rawText = xml.slice(pos + 9, end);
+      top.textParts.push(rawText);
+      if (rawText.length > 0) top.node.items.push({ kind: "text", text: rawText });
+      pos = end + 3;
+    } else if (xml.startsWith("<?", pos)) {
+      throw new Error("Forbidden embedded XML processing instruction");
+    } else if (xml[pos] === "<") {
+      const child = parseOpeningTag();
+      if (child.selfClosing) {
+        top.node.children.push(child.node);
+        top.node.items.push({ kind: "el", node: child.node });
+      } else {
+        if (stack.length >= 256) throw new Error("XML nesting depth exceeds 256");
+        stack.push({ node: child.node, textParts: [] });
+      }
+    } else {
+      const nextLt = xml.indexOf("<", pos);
+      const raw = nextLt >= 0 ? xml.slice(pos, nextLt) : xml.slice(pos);
+      const decoded = unescapeSvgXmlEntities(raw);
+      top.textParts.push(decoded);
+      if (decoded.length > 0) top.node.items.push({ kind: "text", text: decoded });
+      pos = nextLt >= 0 ? nextLt : len;
+    }
+  }
+  return first.node;
+}
+
+const OSI_CORE_SVG_ELEMENTS: ReadonlyMap<string, string> = new Map([
+  ["svg", "svg"],
+  ["g", "g"],
+  ["defs", "defs"],
+  ["path", "path"],
+  ["rect", "rect"],
+  ["line", "line"],
+  ["circle", "circle"],
+  ["ellipse", "ellipse"],
+  ["polygon", "polygon"],
+  ["polyline", "polyline"],
+  ["text", "text"],
+  ["tspan", "tspan"],
+  ["clippath", "clipPath"],
+  ["lineargradient", "linearGradient"],
+  ["radialgradient", "radialGradient"],
+  ["stop", "stop"],
+  ["use", "use"],
+  ["image", "image"],
+]);
+
+const OSI_CORE_NON_VISUAL_INERT_ELEMENTS = new Set(["metadata", "title", "desc", "style"]);
+
+const OSI_CORE_UNSUPPORTED_ELEMENTS = new Set([
+  "switch",
+  "foreignobject",
+  "filter",
+  "mask",
+  "pattern",
+  "marker",
+  "symbol",
+  "textpath",
+]);
+
+const OSI_CORE_ATTRIBUTES = new Set([
+  "viewBox",
+  "preserveAspectRatio",
+  "width",
+  "height",
+  "x",
+  "y",
+  "dx",
+  "dy",
+  "x1",
+  "y1",
+  "x2",
+  "y2",
+  "cx",
+  "cy",
+  "r",
+  "rx",
+  "ry",
+  "fx",
+  "fy",
+  "fr",
+  "points",
+  "d",
+  "transform",
+  "fill",
+  "opacity",
+  "stroke",
+  "stroke-width",
+  "stroke-opacity",
+  "fill-opacity",
+  "fill-rule",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "font-size",
+  "font-family",
+  "font-style",
+  "font-weight",
+  "font-stretch",
+  "font-variant",
+  "text-anchor",
+  "dominant-baseline",
+  "alignment-baseline",
+  "baseline-shift",
+  "letter-spacing",
+  "word-spacing",
+  "text-decoration",
+  "textLength",
+  "lengthAdjust",
+  "rotate",
+  "writing-mode",
+  "offset",
+  "stop-color",
+  "stop-opacity",
+  "gradientUnits",
+  "gradientTransform",
+  "spreadMethod",
+  "clip-path",
+  "clip-rule",
+  "clipPathUnits",
+  "color",
+  "display",
+  "visibility",
+  "overflow",
+  "paint-order",
+  "vector-effect",
+  "shape-rendering",
+  "text-rendering",
+  "image-rendering",
+]);
+
+const OSI_CORE_CSS_ONLY = new Set([
+  "font",
+  "line-height",
+  "white-space",
+  "mix-blend-mode",
+  "isolation",
+  "font-variant-numeric",
+  "font-feature-settings",
+  "font-kerning",
+  "text-transform",
+  "background",
+  "background-color",
+]);
+
+const OSI_CORE_HARMLESS_ATTRS = new Set([
+  "id",
+  "class",
+  "role",
+  "version",
+  "baseProfile",
+  "lang",
+  "tabindex",
+  "focusable",
+  "cursor",
+  "pointer-events",
+  "user-select",
+  "transition",
+  "enable-background",
+  "zoomAndPan",
+  "contentScriptType",
+  "contentStyleType",
+  "shape-inside",
+  "stroke-dashadjust",
+]);
+
+const INTERNAL_FRAGMENT_ID_RE = /^#[A-Za-z0-9_.-]+$/;
+const SAFE_RASTER_DATA_URI_RE =
+  /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/]+={0,2})$/;
+const OSI_PAINT_URL_RE = /^url\(#([A-Za-z0-9_.-]+)\)( none)?$/;
+const OSI_COLOR_FN_RE = /^(rgba?|hsla?)\([0-9 ,.%]+\)$/;
+
+function isOsiLocalId(id: string): boolean {
+  return id.length > 0 && /^[A-Za-z0-9_.-]+$/.test(id);
+}
+
+function escapeOsiSvgText(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function isOsiHarmlessAttr(name: string, value: string): boolean {
+  return (
+    OSI_CORE_HARMLESS_ATTRS.has(name) ||
+    name.startsWith("data-") ||
+    name.startsWith("aria-") ||
+    name.startsWith("-") ||
+    ((name === "filter" || name === "mask" || name === "marker" || name.startsWith("marker-")) &&
+      value === "none")
+  );
+}
+
+function isOsiSafeAttrValue(name: string, value: string): boolean {
+  if (
+    /[\\:;@!<{}`]/.test(value) ||
+    /[\x00-\x1f\x7f-\x9f]/.test(value) ||
+    value.includes("/*") ||
+    (value.includes("/") && name !== "font") ||
+    (value.split('"').length - 1) % 2 !== 0 ||
+    (value.split("'").length - 1) % 2 !== 0
+  ) {
+    return false;
+  }
+  if (OSI_PAINT_URL_RE.test(value)) {
+    return name === "fill" || name === "stroke" || name === "clip-path";
+  }
+  const lower = value.toLowerCase();
+  if (lower.includes("url") || lower.includes("expression")) {
+    return false;
+  }
+  return (
+    (!value.includes("(") && !value.includes(")")) ||
+    name === "transform" ||
+    name === "gradientTransform" ||
+    OSI_COLOR_FN_RE.test(lower)
+  );
+}
+
+function decodeCssEscapes(css: string): string {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_m, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      if (cp >= 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return "";
+        }
+      }
+      return "";
+    })
+    .replace(/\\(.)/g, "$1");
+}
+
+function validateSafeSvgCss(cssText: string, context: string): void {
+  const decoded = decodeCssEscapes(cssText);
+  if (
+    /@import\b|@charset\b|@namespace\b|image-set\s*\(|expression\s*\(|-moz-binding\b|behavior\s*:/i.test(
+      decoded,
+    )
+  ) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      `SVG ${context} contains forbidden CSS directive`,
+    );
+  }
+  if (/(?:https?:|ftp:|file:|javascript:|vbscript:|data:|\/\/)/i.test(decoded)) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      `SVG ${context} contains forbidden external or data URI`,
+    );
+  }
+  const lower = decoded.toLowerCase();
+  let searchPos = 0;
+  while (true) {
+    const idx = lower.indexOf("url(", searchPos);
+    if (idx < 0) break;
+    if (idx > 0 && /[a-z0-9_-]/i.test(lower[idx - 1])) {
+      searchPos = idx + 4;
+      continue;
+    }
+    const closeIdx = decoded.indexOf(")", idx + 4);
+    if (closeIdx < 0) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG ${context} contains unclosed CSS url( reference`,
+      );
+    }
+    let target = decoded.slice(idx + 4, closeIdx).trim();
+    if (
+      (target.startsWith('"') && target.endsWith('"')) ||
+      (target.startsWith("'") && target.endsWith("'"))
+    ) {
+      target = target.slice(1, -1).trim();
+    }
+    if (!INTERNAL_FRAGMENT_ID_RE.test(target)) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG ${context} contains forbidden non-fragment url("${target}") reference`,
+      );
+    }
+    searchPos = closeIdx + 1;
+  }
+}
+
+function parseOsiCssDeclarations(css: string): string[] {
+  const kept: string[] = [];
+  for (const rawItem of css.split(";")) {
+    const item = rawItem.trim();
+    if (!item) continue;
+    const colon = item.indexOf(":");
+    if (colon < 0) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        "SVG style declaration is malformed (missing colon)",
+      );
+    }
+    const name = item.slice(0, colon).trim().toLowerCase();
+    const value = item.slice(colon + 1).trim().split(/\s+/).filter(Boolean).join(" ");
+    if (
+      (OSI_CORE_ATTRIBUTES.has(name) || OSI_CORE_CSS_ONLY.has(name)) &&
+      isOsiSafeAttrValue(name, value)
+    ) {
+      kept.push(`${name}: ${value}`);
+    } else if (!isOsiHarmlessAttr(name, value)) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG style declaration "${name}" uses unsupported or unsafe CSS`,
+      );
+    }
+  }
+  return kept;
+}
+
+interface OsiCssRule {
+  selector: string;
+  specificity: number;
+  css: string[];
+}
+
+function parseOsiStylesheet(css: string, rules: OsiCssRule[]): void {
+  const blockRe = /\s*([^{}]+)\{([^{}]*)\}\s*/gy;
+  const simpleRe = /^(\*|[.#]?[A-Za-z][A-Za-z0-9_-]*)$/;
+  let end = 0;
+  for (;;) {
+    blockRe.lastIndex = end;
+    const m = blockRe.exec(css);
+    if (!m || m.index !== end) break;
+    end = blockRe.lastIndex;
+    const body = parseOsiCssDeclarations(m[2]);
+    for (const rawSel of m[1].split(",")) {
+      const selector = rawSel.trim();
+      if (!simpleRe.test(selector)) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG <style> contains unsupported complex CSS selector "${selector}"`,
+        );
+      }
+      const specificity =
+        selector[0] === "*" ? 0 : selector[0] === "." ? 2 : selector[0] === "#" ? 3 : 1;
+      rules.push({ selector, specificity, css: [...body] });
+    }
+  }
+  if (css.slice(end).trim().length > 0) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      "SVG <style> contains unparseable or unsupported @-rule CSS",
+    );
+  }
+}
+
+function matchesOsiCssRule(rule: OsiCssRule, node: SvgXmlNode, canonicalTag: string): boolean {
+  if (rule.specificity === 0) return true;
+  if (rule.specificity === 2) {
+    const cls = Object.hasOwn(node.attrs, "class") ? node.attrs.class : "";
+    return cls.split(/\s+/).includes(rule.selector.slice(1));
+  }
+  if (rule.specificity === 3) {
+    return (Object.hasOwn(node.attrs, "id") ? node.attrs.id : "") === rule.selector.slice(1);
+  }
+  return canonicalTag === rule.selector;
+}
+
+const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function encodeBase64StdBytes(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.byteLength; i += 3) {
+    const b0 = bytes[i];
+    const has1 = i + 1 < bytes.byteLength;
+    const has2 = i + 2 < bytes.byteLength;
+    const b1 = has1 ? bytes[i + 1] : 0;
+    const b2 = has2 ? bytes[i + 2] : 0;
+    parts.push(
+      B64_ALPHABET[b0 >> 2],
+      B64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)],
+      has1 ? B64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)] : "=",
+      has2 ? B64_ALPHABET[b2 & 0x3f] : "=",
+    );
+  }
+  return parts.join("");
+}
+
+function decodeBase64StrictBytes(b64: string): Uint8Array | null {
+  if (b64.length === 0 || b64.length % 4 !== 0) return null;
+  const val = (c: number): number => {
+    if (c >= 65 && c <= 90) return c - 65;
+    if (c >= 97 && c <= 122) return c - 97 + 26;
+    if (c >= 48 && c <= 57) return c - 48 + 52;
+    if (c === 43) return 62;
+    if (c === 47) return 63;
+    return -1;
+  };
+  const out: number[] = [];
+  const totalChunks = b64.length / 4;
+  for (let chunkIdx = 0; chunkIdx < totalChunks; chunkIdx++) {
+    const off = chunkIdx * 4;
+    const isLast = chunkIdx + 1 === totalChunks;
+    const c0 = b64.charCodeAt(off);
+    const c1 = b64.charCodeAt(off + 1);
+    const c2 = b64.charCodeAt(off + 2);
+    const c3 = b64.charCodeAt(off + 3);
+    const a = val(c0);
+    const b = val(c1);
+    if (a < 0 || b < 0) return null;
+    out.push((a << 2) | (b >> 4));
+    if (c2 === 61) {
+      if (!isLast || c3 !== 61 || (b & 0x0f) !== 0) return null;
+      break;
+    }
+    const c = val(c2);
+    if (c < 0) return null;
+    out.push(((b & 0x0f) << 4) | (c >> 2));
+    if (c3 === 61) {
+      if (!isLast || (c & 0x03) !== 0) return null;
+      break;
+    }
+    const d = val(c3);
+    if (d < 0) return null;
+    out.push(((c & 0x03) << 6) | d);
+  }
+  return Uint8Array.from(out);
+}
+
+function sanitizePngDataBytes(bytes: Uint8Array): Uint8Array | null {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (bytes.byteLength > 16 * 1024 * 1024 || bytes.byteLength < 33) return null;
+  for (let i = 0; i < 8; i++) {
+    if (bytes[i] !== sig[i]) return null;
+  }
+  const keptKinds = new Set([
+    "IHDR",
+    "PLTE",
+    "tRNS",
+    "gAMA",
+    "cHRM",
+    "sRGB",
+    "sBIT",
+    "bKGD",
+    "pHYs",
+    "IDAT",
+    "IEND",
+  ]);
+  const chunks: Uint8Array[] = [bytes.subarray(0, 8)];
+  let totalLen = 8;
+  let pos = 8;
+  let first = true;
+  let sawIdat = false;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  while (pos < bytes.byteLength) {
+    if (pos + 12 > bytes.byteLength) return null;
+    const len = dv.getUint32(pos, false);
+    const end = pos + 12 + len;
+    if (end > bytes.byteLength) return null;
+    const kind = String.fromCharCode(
+      bytes[pos + 4],
+      bytes[pos + 5],
+      bytes[pos + 6],
+      bytes[pos + 7],
+    );
+    if (kind === "acTL") return null;
+    if (first) {
+      if (kind !== "IHDR" || len !== 13) return null;
+      first = false;
+    }
+    if (kind === "IDAT") sawIdat = true;
+    if (keptKinds.has(kind)) {
+      const slice = bytes.subarray(pos, end);
+      chunks.push(slice);
+      totalLen += slice.byteLength;
+    }
+    pos = end;
+    if (kind === "IEND") {
+      if (len !== 0 || !sawIdat || pos !== bytes.byteLength) return null;
+      const out = new Uint8Array(totalLen);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      return out;
+    }
+  }
+  return null;
+}
+
+function sanitizeJpegDataBytes(bytes: Uint8Array): Uint8Array | null {
+  if (
+    bytes.byteLength > 16 * 1024 * 1024 ||
+    bytes.byteLength < 4 ||
+    bytes[0] !== 0xff ||
+    bytes[1] !== 0xd8
+  ) {
+    return null;
+  }
+  const out: number[] = [0xff, 0xd8];
+  let pos = 2;
+  let sawSof = false;
+  let sawSos = false;
+
+  while (pos < bytes.byteLength) {
+    if (bytes[pos] !== 0xff) return null;
+    while (pos < bytes.byteLength && bytes[pos] === 0xff) pos++;
+    if (pos >= bytes.byteLength) return null;
+    const marker = bytes[pos++];
+    if (marker === 0x00 || marker === 0xd8) return null;
+    if (marker === 0xd9) {
+      if (!sawSof || !sawSos || pos !== bytes.byteLength) return null;
+      out.push(0xff, 0xd9);
+      return Uint8Array.from(out);
+    }
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      out.push(0xff, marker);
+      continue;
+    }
+    if (pos + 2 > bytes.byteLength) return null;
+    const segLen = (bytes[pos] << 8) | bytes[pos + 1];
+    if (segLen < 2 || pos + segLen > bytes.byteLength) return null;
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      sawSof = true;
+    }
+    if (marker === 0xfe || (marker >= 0xe1 && marker <= 0xef)) {
+      pos += segLen;
+    } else if (marker === 0xe0) {
+      const segStart = pos + 2;
+      const segEnd = pos + segLen;
+      if (
+        segEnd - segStart >= 14 &&
+        bytes[segStart] === 0x4a &&
+        bytes[segStart + 1] === 0x46 &&
+        bytes[segStart + 2] === 0x49 &&
+        bytes[segStart + 3] === 0x46 &&
+        bytes[segStart + 4] === 0x00
+      ) {
+        out.push(0xff, 0xe0, 0x00, 0x10);
+        for (let i = 0; i < 12; i++) out.push(bytes[segStart + i]);
+        out.push(0x00, 0x00);
+      }
+      pos += segLen;
+    } else if (marker === 0xda) {
+      sawSos = true;
+      out.push(0xff, marker);
+      for (let i = 0; i < segLen; i++) out.push(bytes[pos + i]);
+      pos += segLen;
+      const scanStart = pos;
+      while (pos < bytes.byteLength) {
+        if (bytes[pos] !== 0xff) {
+          pos++;
+          continue;
+        }
+        const ffPos = pos;
+        let look = pos + 1;
+        while (look < bytes.byteLength && bytes[look] === 0xff) look++;
+        if (look >= bytes.byteLength) return null;
+        const nextMarker = bytes[look];
+        if (nextMarker === 0x00 || (nextMarker >= 0xd0 && nextMarker <= 0xd7)) {
+          pos = look + 1;
+        } else {
+          pos = ffPos;
+          break;
+        }
+      }
+      for (let i = scanStart; i < pos; i++) out.push(bytes[i]);
+    } else {
+      out.push(0xff, marker);
+      for (let i = 0; i < segLen; i++) out.push(bytes[pos + i]);
+      pos += segLen;
+    }
+  }
+  return null;
+}
+
+function validateAndSanitizeImageDataUri(uri: string): string {
+  const compact = uri.replace(/\s+/g, "");
+  const m = SAFE_RASTER_DATA_URI_RE.exec(compact);
+  if (!m) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      "SVG <image> href must be an inline base64-encoded PNG or JPEG data URI",
+    );
+  }
+  const kind = m[1];
+  const raw = decodeBase64StrictBytes(m[2]);
+  if (!raw) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      "SVG <image> base64 data URI has malformed padding or length",
+    );
+  }
+  const stripped = kind === "png" ? sanitizePngDataBytes(raw) : sanitizeJpegDataBytes(raw);
+  if (!stripped) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      `SVG <image> embedded ${kind.toUpperCase()} data is malformed, animated, or exceeds 16 MiB`,
+    );
+  }
+  return `data:image/${kind};base64,${encodeBase64StdBytes(stripped)}`;
+}
+
 /**
- * Defense-in-depth sanitizer for vector SVG handoffs: strips `<script>`,
- * `<switch>`, and `<metadata>` blocks before transmitting to FigSmith.
+ * Pure-TS XML-AST SVG firewall matching `osi-core::sanitize_svg` byte-for-byte.
+ * Refuses `<script>`, `<svg:script>`, `<foreignObject>`, `<switch>`, `<filter>`,
+ * `<mask>`, `<pattern>`, `<marker>`, `<symbol>`, `<textPath>`, `on*` event attributes,
+ * external URLs, DTD/XXE declarations, and nested `<use>` expansion bombs.
+ */
+export function inspectAndValidateOsiSvg(svgText: string): {
+  cleanSvg: string;
+  cleanSha256: string;
+  hasEmbeddedRaster: boolean;
+} {
+  const trimmed = svgText.trim();
+  if (!trimmed.startsWith("<")) {
+    throw new OsiHandoffError("HANDOFF_SVG_FIREWALL", "SVG payload must begin with XML/SVG markup");
+  }
+  if (/<![ \t\r\n]*(?:DOCTYPE|ENTITY|ATTLIST|ELEMENT|NOTATION)\b/i.test(trimmed)) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      "SVG contains forbidden DTD / ENTITY declaration",
+    );
+  }
+  const afterXmlDecl = trimmed.replace(/^<\?xml\s[^?]*\?>\s*/i, "");
+  if (/<\?/.test(afterXmlDecl)) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      "SVG contains forbidden XML processing instruction",
+    );
+  }
+
+  let root: SvgXmlNode;
+  try {
+    root = parseSvgXmlAst(trimmed);
+  } catch (err) {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      `Malformed SVG XML: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (root.localName.toLowerCase() !== "svg") {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      `SVG root element must be <svg>, got <${root.tag}>`,
+    );
+  }
+  const rootXmlns = Object.hasOwn(root.attrs, "xmlns") ? root.attrs.xmlns : undefined;
+  if (rootXmlns !== undefined && rootXmlns !== "http://www.w3.org/2000/svg") {
+    throw new OsiHandoffError(
+      "HANDOFF_SVG_FIREWALL",
+      `SVG root xmlns must be "http://www.w3.org/2000/svg", got "${rootXmlns}"`,
+    );
+  }
+
+  const rules: OsiCssRule[] = [];
+  const ids = new Map<string, SvgXmlNode>();
+  const duplicateIds = new Set<string>();
+  const sanitizedImageUris = new WeakMap<SvgXmlNode, string>();
+  let hasEmbeddedRaster = false;
+
+  const collectKept = (node: SvgXmlNode, depth: number, insideMeta: boolean): void => {
+    if (depth > 128) {
+      throw new OsiHandoffError("HANDOFF_SVG_FIREWALL", "SVG exceeds maximum nesting depth (128)");
+    }
+    const hasPrefix = node.tag.includes(":");
+    const prefix = hasPrefix ? node.tag.slice(0, node.tag.indexOf(":")).toLowerCase() : "";
+    if (hasPrefix && prefix !== "svg") {
+      if (
+        OSI_CORE_UNSUPPORTED_ELEMENTS.has(node.localName.toLowerCase()) ||
+        node.localName.toLowerCase() === "script"
+      ) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG contains forbidden element <${node.tag}>`,
+        );
+      }
+      return;
+    }
+
+    const local = node.localName.toLowerCase();
+    if (local === "script" || OSI_CORE_UNSUPPORTED_ELEMENTS.has(local)) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG uses unsupported or forbidden element <${node.tag}> rejected by osi-core SVG firewall`,
+      );
+    }
+    if (
+      !insideMeta &&
+      !OSI_CORE_SVG_ELEMENTS.has(local) &&
+      !OSI_CORE_NON_VISUAL_INERT_ELEMENTS.has(local)
+    ) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG contains forbidden or unknown element <${node.tag}>`,
+      );
+    }
+
+    const isMetaNode = local === "metadata" || local === "title" || local === "desc";
+    if (insideMeta && (local === "style" || local === "use" || local === "image")) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG forbids <${node.tag}> nested inside metadata/title/desc`,
+      );
+    }
+
+    for (const rawAttrName of Object.keys(node.attrs)) {
+      const attrVal = node.attrs[rawAttrName];
+      const fullLower = rawAttrName.toLowerCase();
+      const attrLocal = getSvgLocalName(fullLower);
+      if (fullLower.startsWith("on") || attrLocal.startsWith("on")) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG contains forbidden inline event handler attribute "${rawAttrName}"`,
+        );
+      }
+      if (attrLocal === "src" || attrLocal === "action" || attrLocal === "formaction") {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG contains forbidden URI attribute "${rawAttrName}"`,
+        );
+      }
+      if (!insideMeta && !isMetaNode && attrLocal === "href" && fullLower !== "xmlns:xlink") {
+        const trimmedUri = attrVal.trim();
+        if (local === "image") {
+          sanitizedImageUris.set(node, validateAndSanitizeImageDataUri(trimmedUri));
+          hasEmbeddedRaster = true;
+        } else if (local === "use") {
+          if (!INTERNAL_FRAGMENT_ID_RE.test(trimmedUri)) {
+            throw new OsiHandoffError(
+              "HANDOFF_SVG_FIREWALL",
+              `SVG <use> href "${trimmedUri}" must reference a valid local "#id"`,
+            );
+          }
+        } else {
+          throw new OsiHandoffError(
+            "HANDOFF_SVG_FIREWALL",
+            `SVG attribute "${rawAttrName}" is not permitted on <${node.tag}>`,
+          );
+        }
+      } else if (!insideMeta && !isMetaNode && attrLocal === "style") {
+        validateSafeSvgCss(attrVal, `style attribute on <${node.tag}>`);
+        parseOsiCssDeclarations(attrVal);
+      } else if (
+        !insideMeta &&
+        !isMetaNode &&
+        (/url\s*\(/i.test(attrVal) || /javascript:|vbscript:|data:/i.test(attrVal))
+      ) {
+        validateSafeSvgCss(attrVal, `attribute "${rawAttrName}" on <${node.tag}>`);
+        if (/javascript:|vbscript:|data:/i.test(decodeCssEscapes(attrVal))) {
+          throw new OsiHandoffError(
+            "HANDOFF_SVG_FIREWALL",
+            `SVG attribute "${rawAttrName}" contains forbidden URI scheme`,
+          );
+        }
+      }
+    }
+
+    if (insideMeta || isMetaNode) {
+      for (const child of node.children) {
+        collectKept(child, depth + 1, true);
+      }
+      return;
+    }
+
+    if (local === "style") {
+      if (node.text.length > 0) {
+        validateSafeSvgCss(node.text, "<style> block");
+        parseOsiStylesheet(node.text, rules);
+      }
+      return;
+    }
+
+    const idVal = Object.hasOwn(node.attrs, "id") ? node.attrs.id : undefined;
+    if (idVal !== undefined && isOsiLocalId(idVal)) {
+      if (ids.has(idVal)) {
+        duplicateIds.add(idVal);
+      } else {
+        ids.set(idVal, node);
+      }
+    }
+
+    for (const child of node.children) {
+      collectKept(child, depth + 1, false);
+    }
+  };
+
+  collectKept(root, 0, false);
+
+  const sortedRules = rules
+    .map((r, idx) => ({ r, idx }))
+    .sort((a, b) => a.r.specificity - b.r.specificity || a.idx - b.idx)
+    .map((x) => x.r);
+
+  const countUseExpansion = (target: SvgXmlNode): number => {
+    let count = 0;
+    const stack: SvgXmlNode[] = [target];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (cur !== target && cur.localName.toLowerCase() === "use") {
+        return 0;
+      }
+      count++;
+      for (const c of cur.children) stack.push(c);
+    }
+    return count;
+  };
+  let totalUseNodes = 0;
+  const useCostCache = new WeakMap<SvgXmlNode, number>();
+
+  const outParts: string[] = [];
+  const emitNode = (node: SvgXmlNode, depth: number): void => {
+    const hasPrefix = node.tag.includes(":");
+    const prefix = hasPrefix ? node.tag.slice(0, node.tag.indexOf(":")).toLowerCase() : "";
+    if (hasPrefix && prefix !== "svg") return;
+
+    const local = node.localName.toLowerCase();
+    if (OSI_CORE_NON_VISUAL_INERT_ELEMENTS.has(local)) return;
+    const canonicalName = OSI_CORE_SVG_ELEMENTS.get(local);
+    if (!canonicalName) {
+      throw new OsiHandoffError(
+        "HANDOFF_SVG_FIREWALL",
+        `SVG element <${node.tag}> cannot be emitted cleanly`,
+      );
+    }
+
+    let resolvedHref: string | undefined;
+    if (canonicalName === "image") {
+      resolvedHref = sanitizedImageUris.get(node);
+      if (!resolvedHref) {
+        const rawHref =
+          (Object.hasOwn(node.attrs, "href") ? node.attrs.href : undefined) ??
+          (Object.hasOwn(node.attrs, "xlink:href") ? node.attrs["xlink:href"] : undefined) ??
+          "";
+        resolvedHref = validateAndSanitizeImageDataUri(rawHref);
+        hasEmbeddedRaster = true;
+      }
+    } else if (canonicalName === "use") {
+      const rawHref = (
+        (Object.hasOwn(node.attrs, "href") ? node.attrs.href : undefined) ??
+        (Object.hasOwn(node.attrs, "xlink:href") ? node.attrs["xlink:href"] : undefined) ??
+        ""
+      ).trim();
+      const targetId = rawHref.startsWith("#") ? rawHref.slice(1) : "";
+      if (!isOsiLocalId(targetId) || duplicateIds.has(targetId)) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG <use> target "#${targetId}" is missing or ambiguous`,
+        );
+      }
+      const found = ids.get(targetId);
+      if (!found || found === node) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG <use> target "#${targetId}" does not resolve to a valid non-self element`,
+        );
+      }
+      let cost = useCostCache.get(found);
+      if (cost === undefined) {
+        cost = countUseExpansion(found);
+        useCostCache.set(found, cost);
+      }
+      if (cost <= 0) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG <use> target "#${targetId}" nests another <use>`,
+        );
+      }
+      totalUseNodes += cost;
+      if (totalUseNodes > 1_000_000) {
+        throw new OsiHandoffError("HANDOFF_SVG_FIREWALL", "SVG <use> expansion exceeds 1,000,000 nodes");
+      }
+      resolvedHref = `#${targetId}`;
+    }
+
+    outParts.push(`<${canonicalName}`);
+    if (depth === 0) {
+      outParts.push(' xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"');
+    }
+    if (resolvedHref !== undefined) {
+      outParts.push(` xlink:href="${resolvedHref}"`);
+    }
+
+    let inlineStyle = "";
+    for (const rawKey of Object.keys(node.attrs)) {
+      const value = node.attrs[rawKey];
+      if (rawKey === "xml:space" && value === "preserve") {
+        outParts.push(' xml:space="preserve"');
+        continue;
+      }
+      if (rawKey === "xmlns" || rawKey.includes(":")) {
+        if (
+          rawKey.toLowerCase() === "xlink:href" &&
+          canonicalName !== "use" &&
+          canonicalName !== "image"
+        ) {
+          throw new OsiHandoffError(
+            "HANDOFF_SVG_FIREWALL",
+            `SVG attribute "${rawKey}" is not permitted on <${canonicalName}>`,
+          );
+        }
+        continue;
+      }
+      if (rawKey === "style") {
+        inlineStyle = value;
+      } else if (
+        (rawKey === "id" && isOsiLocalId(value)) ||
+        (OSI_CORE_ATTRIBUTES.has(rawKey) && isOsiSafeAttrValue(rawKey, value))
+      ) {
+        outParts.push(` ${rawKey}="${escapeOsiSvgText(value)}"`);
+      } else if (
+        !(rawKey === "href" && (canonicalName === "use" || canonicalName === "image")) &&
+        !isOsiHarmlessAttr(rawKey, value)
+      ) {
+        throw new OsiHandoffError(
+          "HANDOFF_SVG_FIREWALL",
+          `SVG attribute "${rawKey}" on <${canonicalName}> is unsupported or unsafe under osi-core SVG firewall`,
+        );
+      }
+    }
+
+    const cssDecls: string[] = [];
+    for (const rule of sortedRules) {
+      if (matchesOsiCssRule(rule, node, canonicalName)) {
+        cssDecls.push(...rule.css);
+      }
+    }
+    if (inlineStyle.length > 0) {
+      cssDecls.push(...parseOsiCssDeclarations(inlineStyle));
+    }
+    if (cssDecls.length > 0) {
+      outParts.push(` style="${escapeOsiSvgText(cssDecls.join("; "))}"`);
+    }
+    outParts.push(">");
+
+    if (canonicalName === "text" || canonicalName === "tspan") {
+      for (const item of node.items) {
+        if (item.kind === "text") {
+          outParts.push(escapeOsiSvgText(item.text));
+        } else {
+          emitNode(item.node, depth + 1);
+        }
+      }
+    } else {
+      for (const child of node.children) {
+        emitNode(child, depth + 1);
+      }
+    }
+
+    outParts.push(`</${canonicalName}>`);
+  };
+
+  emitNode(root, 0);
+  const cleanSvg = outParts.join("");
+  return {
+    cleanSvg,
+    cleanSha256: sha256HexFallback(cleanSvg),
+    hasEmbeddedRaster,
+  };
+}
+
+/**
+ * Strict XML-AST SVG firewall returning canonical `osi-core::sanitize_svg` SVG XML.
+ * Throws `OsiHandoffError("HANDOFF_SVG_FIREWALL", ...)` on any unsafe or unsupported element/attribute.
  */
 export function sanitizeSvgForHandoff(svg: string): string {
-  return svg
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<script\b[^>]*\/>/gi, "")
-    .replace(/<switch\b[^>]*>[\s\S]*?<\/switch>/gi, "")
-    .replace(/<switch\b[^>]*\/>/gi, "")
-    .replace(/<metadata\b[^>]*>[\s\S]*?<\/metadata>/gi, "")
-    .replace(/<metadata\b[^>]*\/>/gi, "");
+  return inspectAndValidateOsiSvg(svg).cleanSvg;
 }
 
 function buildStyleContract(): OsiStyleContract {
@@ -284,9 +1756,54 @@ function buildStyleContract(): OsiStyleContract {
   };
 }
 
+function buildCoreStyleContract(): OsiCoreStyleContract {
+  return {
+    paletteId: "okabe-ito",
+    fontFloorPt: 7,
+  };
+}
+
+export function validateOsiHandoffV2Envelope(envelope: OsiHandoffV2Envelope): OsiHandoffV2Envelope {
+  if (envelope.schemaVersion !== OSI_HANDOFF_V2_SCHEMA) {
+    throw new OsiHandoffError("HANDOFF_INVALID_ENVELOPE", "Invalid schemaVersion");
+  }
+  if (!UUID_ANY_LOWER_RE.test(envelope.handoffId)) {
+    throw new OsiHandoffError("HANDOFF_INVALID_ENVELOPE", `Invalid handoffId "${envelope.handoffId}"`);
+  }
+  if (!APP_SLUG_RE.test(envelope.fromApp) || !APP_SLUG_RE.test(envelope.toApp)) {
+    throw new OsiHandoffError("HANDOFF_INVALID_ENVELOPE", "Invalid fromApp or toApp slug");
+  }
+  if (!UUID_V7_LOWER_RE.test(envelope.artifactId)) {
+    throw new OsiHandoffError("HANDOFF_INVALID_ENVELOPE", `Invalid UUIDv7 artifactId "${envelope.artifactId}"`);
+  }
+  if (
+    !FILE_NAME_RE.test(envelope.fileName) ||
+    envelope.fileName.toLowerCase() === "envelope.json" ||
+    envelope.fileName.toLowerCase() === "handoff.json"
+  ) {
+    throw new OsiHandoffError("HANDOFF_UNSAFE_PATH", `Invalid fileName "${envelope.fileName}"`);
+  }
+  if (hasOsiAbsolutePathToken(envelope)) {
+    throw new OsiHandoffError(
+      "HANDOFF_UNSAFE_PATH",
+      "Envelope contains a host filesystem path or backslash token disallowed by osi-core",
+    );
+  }
+  if (!SHA256_LOWER_RE.test(envelope.rawSha256)) {
+    throw new OsiHandoffError("HANDOFF_INVALID_DIGEST", "Invalid rawSha256");
+  }
+  if (envelope.payloadContract.startsWith("osi.panel.svg")) {
+    if (!envelope.cleanSha256 || !SHA256_LOWER_RE.test(envelope.cleanSha256)) {
+      throw new OsiHandoffError("HANDOFF_INVALID_DIGEST", "SVG envelope requires cleanSha256");
+    }
+  }
+  rfc8785CanonicalJson(envelope);
+  return envelope;
+}
+
 async function buildConstructProvenance(construct: Construct): Promise<OsiProvenance> {
   const slug = sanitizeHandoffSlug(construct.name);
-  const canonicalSource = JSON.stringify({
+  const canonicalSource = rfc8785CanonicalJson({
     id: construct.id,
     name: construct.name,
     topology: construct.topology,
@@ -304,10 +1821,26 @@ async function buildConstructProvenance(construct: Construct): Promise<OsiProven
   };
 }
 
+function isReplicateDesignEligible(samples: readonly OsiDesignSample[]): boolean {
+  if (samples.length < 2) return false;
+  const unitsByCondition = new Map<string, Set<string>>();
+  for (const s of samples) {
+    let set = unitsByCondition.get(s.condition);
+    if (!set) {
+      set = new Set<string>();
+      unitsByCondition.set(s.condition, set);
+    }
+    set.add(s.unitId);
+  }
+  for (const units of unitsByCondition.values()) {
+    if (units.size < 2) return false;
+  }
+  return true;
+}
+
 /**
- * Build a structured `osi-handoff-v2` + `sigcurve-handoff-v1` JSON payload for SigCurve.
- * Replaces raw CSV handoffs so feature names, types, coordinates, and design metadata
- * are preserved losslessly without null-coercion.
+ * Build a structured `osi-handoff-v2` + `.strict()` `SigCurve` `SuiteHandoffPayloadSchema`
+ * payload and canonical `osi-core` `envelope.json` manifest for SigCurve.
  */
 export async function buildSigCurveHandoffPayload(
   construct: Construct,
@@ -315,6 +1848,8 @@ export async function buildSigCurveHandoffPayload(
   const seq = construct.sequence ?? "";
   const seqLen = seq.length;
   const slug = sanitizeHandoffSlug(construct.name);
+  const nowMs = Date.now();
+  const sentAt = new Date(nowMs).toISOString();
 
   const rowTitles: string[] = [];
   const rowTypes: string[] = [];
@@ -356,7 +1891,7 @@ export async function buildSigCurveHandoffPayload(
     strands.push(strand);
     samples.push({
       sampleId: `feature-${i + 1}-${sanitizeHandoffSlug(title)}`,
-      unitId: `${slug}:feature:${i + 1}`,
+      unitId: `${slug}_feature_${i + 1}`,
       condition: type,
       role: "test",
     });
@@ -367,10 +1902,19 @@ export async function buildSigCurveHandoffPayload(
     const primer = primers[i];
     const pSeq = primer.sequence ?? "";
     const title = (primer.name || "").trim() || `Primer ${i + 1}`;
-    const startBp = (primer.start ?? 0) + 1;
-    const endBp = primer.end ?? pSeq.length;
-    const lengthBp =
-      pSeq.length > 0 ? pSeq.length : Math.max(0, (primer.end ?? 0) - (primer.start ?? 0));
+    const rawStart = primer.start ?? 0;
+    const rawEnd = primer.end ?? pSeq.length;
+    const startBp = rawStart + 1;
+    const endBp = rawEnd;
+    let coordSpanBp: number;
+    if (construct.topology === "circular" && seqLen > 0 && rawStart > rawEnd) {
+      const s0 = Math.max(0, Math.min(seqLen, rawStart));
+      const e0 = Math.max(0, Math.min(seqLen, rawEnd));
+      coordSpanBp = (seqLen - s0) + e0;
+    } else {
+      coordSpanBp = Math.max(0, rawEnd - rawStart);
+    }
+    const lengthBp = pSeq.length > 0 ? pSeq.length : coordSpanBp;
     const strand = typeof primer.strand === "number" ? primer.strand : 1;
 
     rowTitles.push(title);
@@ -381,13 +1925,12 @@ export async function buildSigCurveHandoffPayload(
     strands.push(strand);
     samples.push({
       sampleId: `primer-${i + 1}-${sanitizeHandoffSlug(title)}`,
-      unitId: `${slug}:primer:${i + 1}`,
+      unitId: `${slug}_primer_${i + 1}`,
       condition: "primer",
       role: "test",
     });
   }
 
-  // Ensure constructs with no annotations still emit a valid construct-level row
   if (rowTitles.length === 0) {
     const title = construct.name.trim() || "Construct";
     const type = construct.topology || "circular";
@@ -399,22 +1942,27 @@ export async function buildSigCurveHandoffPayload(
     strands.push(1);
     samples.push({
       sampleId: `construct-1-${slug}`,
-      unitId: `${slug}:construct:1`,
+      unitId: `${slug}_construct_1`,
       condition: type,
       role: "test",
     });
   }
 
+  const studyTitle = sanitizeEnvelopeLabel(`${construct.name} Features & Primers`).slice(0, 200);
+  const tableId = `pstash-${slug.slice(0, 48)}-annotations`;
   const table: SigCurveHandoffTable = {
-    title: `${construct.name} Features & Primers`,
+    id: tableId,
+    title: studyTitle,
+    yTitle: "Coordinate / Length (bp)",
     yUnits: "bp",
+    kind: "column",
     rowTitles,
     rowTypes,
     columns: [
-      { name: "Start (bp)", unit: "bp", values: starts },
-      { name: "End (bp)", unit: "bp", values: ends },
-      { name: "Length (bp)", unit: "bp", values: lengths },
-      { name: "Strand", unit: "strand", values: strands },
+      { id: "start-bp", name: "Start (bp)", unit: "bp", values: starts },
+      { id: "end-bp", name: "End (bp)", unit: "bp", values: ends },
+      { id: "length-bp", name: "Length (bp)", unit: "bp", values: lengths },
+      { id: "strand", name: "Strand", unit: "strand", values: strands },
     ],
   };
 
@@ -422,14 +1970,79 @@ export async function buildSigCurveHandoffPayload(
     schemaVersion: "design.v1",
     experimentalUnit: "construct_feature",
     unitVsCondition: "nested",
-    source: "inferred_from_filename",
+    source: "user_confirmed",
     samples,
   };
+  const designEligible = isReplicateDesignEligible(samples);
 
-  const [provenance, rawSha256] = await Promise.all([
-    buildConstructProvenance(construct),
-    sha256Hex(JSON.stringify(table)),
-  ]);
+  const provenance = await buildConstructProvenance(construct);
+  const handoffId = generateOsiUuidV4();
+  const artifactId = generateOsiUuidV7(nowMs);
+  const coreStyle = buildCoreStyleContract();
+
+  const wirePayload: SigCurveSuiteWirePayload = {
+    protocol: "osi-handoff-v2",
+    sourceApp: "pstash",
+    sourceVersion: BIO_CORE_VERSION,
+    handoffId,
+    sentAt,
+    studyTitle,
+    payloadContract: "osi.table/1",
+    tables: [
+      {
+        id: table.id,
+        title: table.title,
+        yTitle: table.yTitle,
+        yUnits: table.yUnits,
+        kind: "column",
+        rowTitles: table.rowTitles,
+        columns: table.columns.map((c) => ({
+          id: c.id,
+          name: c.name,
+          values: c.values,
+        })),
+      },
+    ],
+    sampleMetadata: samples.map((s) => ({
+      sampleId: s.sampleId,
+      unitId: s.unitId,
+      condition: s.condition,
+      role: "test",
+    })),
+    ...(designEligible ? { design } : {}),
+    provenance: {
+      sourceSha256: provenance.sourceSha256,
+      rawInputSha256s: provenance.rawInputSha256s,
+      appVersion: provenance.appVersion,
+    },
+    styleContract: coreStyle,
+  };
+
+  const wireCanonicalJson = rfc8785CanonicalJson(wirePayload);
+  const wireBytes = new TextEncoder().encode(wireCanonicalJson);
+  const rawSha256 = await sha256Hex(wireBytes);
+
+  const fileName = `${slug}.osi-handoff.json`;
+  const envelope = validateOsiHandoffV2Envelope({
+    schemaVersion: "osi-handoff-v2",
+    handoffId,
+    fromApp: "pstash",
+    toApp: "sigcurve",
+    payloadContract: "osi.table/1",
+    mimeType: "application/json",
+    label: studyTitle,
+    artifactId,
+    fileName,
+    sizeBytes: wireBytes.byteLength,
+    rawSha256,
+    styleContract: coreStyle,
+    provenance: {
+      sourceSha256: provenance.sourceSha256,
+      rawInputSha256s: provenance.rawInputSha256s,
+    },
+    createdAtIso: sentAt,
+  });
+  const envelopeCanonicalJson = rfc8785CanonicalJson(envelope);
 
   return {
     schemaVersion: "osi-handoff-v2",
@@ -439,16 +2052,24 @@ export async function buildSigCurveHandoffPayload(
     payloadContract: "osi.table/1",
     mimeType: "application/json",
     appVersion: BIO_CORE_VERSION,
+    handoffId,
+    artifactId,
     table,
     design,
+    designEligible,
     provenance,
     rawSha256,
     styleContract: buildStyleContract(),
+    wirePayload,
+    wireCanonicalJson,
+    envelope,
+    envelopeCanonicalJson,
   };
 }
 
 /**
- * Build a publication vector SVG `osi-handoff-v2` payload for FigSmith (`osi.panel.svg/1`).
+ * Build a publication vector SVG `osi-handoff-v2` payload for FigSmith (`osi.panel.svg/1`),
+ * validated and canonicalized through the exact `osi-core::sanitize_svg` XML-AST firewall.
  */
 export async function buildFigSmithSvgHandoffPayload(
   construct: Construct,
@@ -471,15 +2092,46 @@ export async function buildFigSmithSvgHandoffPayload(
         showScaleBar: true,
       });
 
-  const cleanSvg = sanitizeSvgForHandoff(rawSvg);
+  const checked = inspectAndValidateOsiSvg(rawSvg);
+  const cleanSvg = checked.cleanSvg;
+  const cleanSvgBytes = new TextEncoder().encode(cleanSvg);
   const widthMm = options?.widthMm ?? (useCircular ? 90 : 120);
   const heightMm = options?.heightMm ?? (useCircular ? 90 : 60);
+  const nowMs = Date.now();
+  const createdAtIso = new Date(nowMs).toISOString();
+  const handoffId = generateOsiUuidV4();
+  const artifactId = generateOsiUuidV7(nowMs);
+  const slug = sanitizeHandoffSlug(construct.name);
+  const fileName = `${slug}.svg`;
+  const label = sanitizeEnvelopeLabel(`${construct.name} Plasmid Map`);
 
-  const [provenance, rawSha256, cleanSha256] = await Promise.all([
+  const [provenance, rawSha256] = await Promise.all([
     buildConstructProvenance(construct),
-    sha256Hex(rawSvg),
-    sha256Hex(cleanSvg),
+    sha256Hex(cleanSvgBytes),
   ]);
+  const cleanSha256 = checked.cleanSha256;
+
+  const envelope = validateOsiHandoffV2Envelope({
+    schemaVersion: "osi-handoff-v2",
+    handoffId,
+    fromApp: "pstash",
+    toApp: "figsmith",
+    payloadContract: "osi.panel.svg/1",
+    mimeType: "image/svg+xml",
+    label,
+    artifactId,
+    fileName,
+    sizeBytes: cleanSvgBytes.byteLength,
+    rawSha256,
+    cleanSha256,
+    styleContract: buildCoreStyleContract(),
+    provenance: {
+      sourceSha256: provenance.sourceSha256,
+      rawInputSha256s: provenance.rawInputSha256s,
+    },
+    createdAtIso,
+  });
+  const envelopeCanonicalJson = rfc8785CanonicalJson(envelope);
 
   return {
     schemaVersion: "osi-handoff-v2",
@@ -488,7 +2140,9 @@ export async function buildFigSmithSvgHandoffPayload(
     payloadContract: "osi.panel.svg/1",
     mimeType: "image/svg+xml",
     appVersion: BIO_CORE_VERSION,
-    label: `${construct.name} Plasmid Map`,
+    handoffId,
+    artifactId,
+    label,
     widthMm,
     heightMm,
     svg: cleanSvg,
@@ -496,6 +2150,8 @@ export async function buildFigSmithSvgHandoffPayload(
     cleanSha256,
     styleContract: buildStyleContract(),
     provenance,
+    envelope,
+    envelopeCanonicalJson,
   };
 }
 
@@ -503,8 +2159,9 @@ export async function buildFigSmithSvgHandoffPayload(
  * Dispatch an `osi-handoff-v2` payload to FigSmith or SigCurve.
  *
  * - Inside OSI Hub (`window.__OSI_HOST__` on Desktop OR Mobile): invokes
- *   `osiPlatform.createHandoff(...)` and calls `host.openStudio(targetApp, { handoffId })`.
- * - Standalone Desktop/Web: exports the handoff file via `saveExportFile`
+ *   `osiPlatform.createHandoff(...)` with exact RFC 8785 payload bytes matching `envelope.rawSha256`
+ *   and calls `host.openStudio(targetApp, { handoffId })`.
+ * - Standalone Desktop/Web: exports the canonical handoff file via `saveExportFile`
  *   (`.osi-handoff.json` for SigCurve, `.svg` with manifest note for FigSmith).
  */
 export async function dispatchStudioHandoff(
@@ -513,12 +2170,11 @@ export async function dispatchStudioHandoff(
   options?: FigSmithHandoffOptions,
 ): Promise<StudioHandoffResult> {
   const host = getOsiHost();
-  const slug = sanitizeHandoffSlug(construct.name);
 
   if (targetApp === "sigcurve") {
     const payload = await buildSigCurveHandoffPayload(construct);
-    const filename = `${slug}.osi-handoff.json`;
-    const serialized = JSON.stringify(payload, null, 2);
+    const filename = payload.envelope.fileName;
+    const serialized = payload.wireCanonicalJson;
 
     if (host) {
       const bytesBase64 = bytesToBase64(new TextEncoder().encode(serialized));
@@ -529,14 +2185,10 @@ export async function dispatchStudioHandoff(
         fileName: filename,
         filename,
         bytesBase64,
-        label: payload.table.title,
+        label: payload.envelope.label,
         metadata: {
-          schemaVersion: payload.schemaVersion,
+          ...payload.envelope,
           compatProtocol: payload.compatProtocol,
-          payloadContract: payload.payloadContract,
-          rawSha256: payload.rawSha256,
-          styleContract: payload.styleContract,
-          provenance: payload.provenance,
         },
       });
       await host.openStudio("sigcurve", { handoffId: handoff.handoffId });
@@ -571,7 +2223,7 @@ export async function dispatchStudioHandoff(
 
   // targetApp === "figsmith"
   const payload = await buildFigSmithSvgHandoffPayload(construct, options);
-  const filename = `${slug}.svg`;
+  const filename = payload.envelope.fileName;
   const manifestNote = `osi-handoff-v2 (${payload.payloadContract}, ${payload.widthMm}×${payload.heightMm} mm, Okabe-Ito, sha256:${payload.cleanSha256.slice(0, 12)})`;
 
   if (host) {
@@ -583,16 +2235,11 @@ export async function dispatchStudioHandoff(
       fileName: filename,
       filename,
       bytesBase64,
-      label: payload.label,
+      label: payload.envelope.label,
       metadata: {
-        schemaVersion: payload.schemaVersion,
-        payloadContract: payload.payloadContract,
+        ...payload.envelope,
         widthMm: payload.widthMm,
         heightMm: payload.heightMm,
-        rawSha256: payload.rawSha256,
-        cleanSha256: payload.cleanSha256,
-        styleContract: payload.styleContract,
-        provenance: payload.provenance,
       },
     });
     await host.openStudio("figsmith", { handoffId: handoff.handoffId });

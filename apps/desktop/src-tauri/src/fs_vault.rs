@@ -30,15 +30,18 @@ impl ApprovedVaultScope {
 
     pub fn with_root(root: PathBuf) -> Self {
         let scope = Self::new();
-        scope.set_root(root);
+        scope
+            .set_root(root)
+            .expect("ApprovedVaultScope::with_root requires a valid non-forbidden vault directory");
         scope
     }
 
-    pub fn set_root(&self, root: PathBuf) {
-        let canonical = canonicalize_with_ancestor(&root);
+    pub fn set_root(&self, root: PathBuf) -> Result<PathBuf, String> {
+        let canonical = validate_safe_vault_root(&root)?;
         if let Ok(mut guard) = self.root.lock() {
-            *guard = Some(canonical);
+            *guard = Some(canonical.clone());
         }
+        Ok(canonical)
     }
 
     pub fn get_root(&self) -> Option<PathBuf> {
@@ -109,6 +112,88 @@ pub fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Validates that a candidate vault root is not `/`, `$HOME`, a system directory,
+/// the shared OS temp root (`/tmp`), or a credential/agent-config directory (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`).
+pub fn validate_safe_vault_root(raw_root: &Path) -> Result<PathBuf, String> {
+    let raw_str = raw_root.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') || raw_str.contains('\r') || raw_str.contains('\n') {
+        return Err("Invalid vault root path".to_string());
+    }
+    let canonical = canonicalize_with_ancestor(raw_root);
+    if canonical.parent().is_none() {
+        return Err(format!(
+            "Refusing forbidden filesystem root \"{}\" as vault directory.",
+            raw_root.display()
+        ));
+    }
+
+    let tmp_raw = std::env::temp_dir();
+    let tmp_canon = canonicalize_with_ancestor(&tmp_raw);
+    if canonical == tmp_raw
+        || canonical == tmp_canon
+        || canonical == Path::new("/tmp")
+        || canonical == Path::new("/private/tmp")
+        || canonical == Path::new("/var")
+        || canonical == Path::new("/private/var")
+        || canonical == Path::new("/Users")
+        || canonical == Path::new("/home")
+    {
+        return Err(format!(
+            "Refusing shared top-level system or temp root \"{}\" as vault directory.",
+            raw_root.display()
+        ));
+    }
+
+    for sys_prefix in [
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/proc",
+        "/sys",
+        "/dev",
+    ] {
+        let sp = Path::new(sys_prefix);
+        if canonical == sp || canonical.starts_with(sp) {
+            return Err(format!(
+                "Refusing system directory \"{}\" as vault directory.",
+                raw_root.display()
+            ));
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let home_canon = canonicalize_with_ancestor(&home);
+        if canonical == home || canonical == home_canon {
+            return Err(format!(
+                "Refusing user home directory \"{}\" ($HOME) as vault directory. Choose a dedicated vault folder (e.g. ~/OSI-Vault).",
+                raw_root.display()
+            ));
+        }
+        for sensitive in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config",
+            ".claude",
+            ".codex",
+            ".gemini",
+        ] {
+            let sens_path = home_canon.join(sensitive);
+            if canonical == sens_path || canonical.starts_with(&sens_path) {
+                return Err(format!(
+                    "Refusing sensitive credential/config directory \"{}\" as vault directory.",
+                    raw_root.display()
+                ));
+            }
+        }
+    }
+
+    Ok(canonical)
+}
+
 /// Atomically replaces `target` with `tmp_path` without ever deleting the original
 /// before replacement succeeds. On failure, the original remains intact and `tmp_path`
 /// is preserved for recovery.
@@ -127,6 +212,12 @@ where
             if meta.is_dir() {
                 return Err(format!(
                     "Refusing to overwrite directory {} via atomic file replace.",
+                    target.display()
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symlink {} via atomic file replace.",
                     target.display()
                 ));
             }
@@ -366,7 +457,7 @@ pub async fn vault_pick_folder(
         .map_err(|_| "Folder picker dialog was cancelled unexpectedly".to_string())?;
 
     if let Some(ref dir) = picked {
-        scope.set_root(dir.clone());
+        scope.set_root(dir.clone())?;
         read_scope.approve_path(dir);
     }
 
@@ -978,6 +1069,24 @@ mod tests {
             )
             .is_err());
             assert_eq!(fs::read_to_string(&root_marker).unwrap(), "ROOT_INTACT");
+
+            // 5. atomic_replace_with_ops refuses symlink targets directly
+            let tmp_src = vault_dir.join("tmp_src.txt");
+            fs::write(&tmp_src, "NEW").unwrap();
+            let sym_replace_err = atomic_replace_file(&tmp_src, &in_vault_link)
+                .expect_err("atomic_replace_file must refuse symlink target");
+            assert!(sym_replace_err.contains("symlink"));
+            assert_eq!(fs::read_to_string(&root_marker).unwrap(), "ROOT_INTACT");
+        }
+
+        // 6. Forbidden vault roots (/, $HOME, /tmp, /etc, ~/.ssh) are rejected by set_root
+        let guard_scope = ApprovedVaultScope::new();
+        assert!(guard_scope.set_root(PathBuf::from("/")).is_err());
+        assert!(guard_scope.set_root(std::env::temp_dir()).is_err());
+        assert!(guard_scope.set_root(PathBuf::from("/etc")).is_err());
+        if let Some(home) = dirs::home_dir() {
+            assert!(guard_scope.set_root(home.clone()).is_err());
+            assert!(guard_scope.set_root(home.join(".ssh")).is_err());
         }
 
         let _ = fs::remove_dir_all(&parent_dir);

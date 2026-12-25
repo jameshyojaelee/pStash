@@ -866,12 +866,364 @@ fn resolve_http_mcp_spawn(
     )
 }
 
+const MAX_AGENT_CONFIG_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB bounded config read
+
+fn antigravity_config_path(home: &Path) -> (PathBuf, String) {
+    let primary = home.join(".gemini/antigravity/mcp_config.json");
+    let unified = home.join(".gemini/config/mcp_config.json");
+    if !primary.exists() && unified.exists() {
+        (unified, "~/.gemini/config/mcp_config.json".to_string())
+    } else {
+        (
+            primary,
+            "~/.gemini/antigravity/mcp_config.json".to_string(),
+        )
+    }
+}
+
+fn codex_config_path(home: &Path) -> (PathBuf, String) {
+    if let Ok(raw_codex_home) = std::env::var("CODEX_HOME") {
+        let trimmed = raw_codex_home.trim();
+        if !trimmed.is_empty() {
+            let dir = expand_tilde(trimmed);
+            let cfg = dir.join("config.toml");
+            let disp = format!("{}/config.toml", trimmed.trim_end_matches(['/', '\\']));
+            return (cfg, disp);
+        }
+    }
+    (
+        home.join(".codex/config.toml"),
+        "~/.codex/config.toml".to_string(),
+    )
+}
+
+fn reject_symlinks_in_target_and_ancestors(path: &Path) -> Result<(), String> {
+    let stop_home = dirs::home_dir();
+    let stop_tmp = std::env::temp_dir();
+
+    let mut chain: Vec<&Path> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if stop_tmp.as_path() == p {
+            break;
+        }
+        chain.push(p);
+        if stop_home.as_deref() == Some(p) {
+            break;
+        }
+        match p.parent() {
+            Some(parent) if parent != p && parent.parent().is_some() => cur = Some(parent),
+            _ => break,
+        }
+    }
+
+    for ancestor in chain.into_iter().rev() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to access symlinked agent config path or directory: {}",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed inspecting agent config path {}: {}",
+                    ancestor.display(),
+                    e
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_writable_if_exists(path: &Path) -> Result<(), String> {
+    reject_symlinks_in_target_and_ancestors(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular file at {}",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o777;
+                if (mode & 0o222) == 0 {
+                    return Err(format!(
+                        "Refusing to overwrite read-only config file {} (mode {:04o})",
+                        path.display(),
+                        mode
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if meta.permissions().readonly() {
+                    return Err(format!(
+                        "Refusing to overwrite read-only config file {}",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Failed inspecting {}: {}", path.display(), e)),
+    }
+}
+
+fn ensure_private_parent_dirs(parent: &Path) -> Result<(), String> {
+    reject_symlinks_in_target_and_ancestors(parent)?;
+    if parent.exists() {
+        let meta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("Failed inspecting {}: {}", parent.display(), e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing to create file inside non-directory or symlink {}",
+                parent.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(p) = cur {
+        if p.exists() {
+            let meta = fs::symlink_metadata(p)
+                .map_err(|e| format!("Failed inspecting {}: {}", p.display(), e))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing to traverse symlink or non-directory {}",
+                    p.display()
+                ));
+            }
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+
+    for dir_to_create in missing.into_iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&dir_to_create).map_err(|e| {
+                format!(
+                    "Failed creating private directory {}: {}",
+                    dir_to_create.display(),
+                    e
+                )
+            })?;
+            fs::set_permissions(&dir_to_create, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                format!(
+                    "Failed setting 0700 permissions on {}: {}",
+                    dir_to_create.display(),
+                    e
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&dir_to_create).map_err(|e| {
+                format!("Failed creating directory {}: {}", dir_to_create.display(), e)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn read_existing_config_bounded(path: &Path) -> Result<Option<String>, String> {
+    reject_symlinks_in_target_and_ancestors(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed inspecting {}: {}", path.display(), e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Refusing to read non-regular or symlinked config file {}",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_AGENT_CONFIG_BYTES {
+        return Err(format!(
+            "Config file {} ({} bytes) exceeds {} byte safety limit",
+            path.display(),
+            meta.len(),
+            MAX_AGENT_CONFIG_BYTES
+        ));
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        #[cfg(target_os = "linux")]
+        const NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const NOFOLLOW_NONBLOCK: i32 = 0;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("Failed opening {}: {}", path.display(), e))?
+    };
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("Failed opening {}: {}", path.display(), e))?;
+
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed reading metadata of {}: {}", path.display(), e))?;
+    if !fd_meta.is_file() {
+        return Err(format!(
+            "Refusing to read non-regular file descriptor at {}",
+            path.display()
+        ));
+    }
+    if fd_meta.len() > MAX_AGENT_CONFIG_BYTES {
+        return Err(format!(
+            "Config file {} ({} bytes) exceeds {} byte safety limit",
+            path.display(),
+            fd_meta.len(),
+            MAX_AGENT_CONFIG_BYTES
+        ));
+    }
+
+    let mut buf = Vec::new();
+    file.take(MAX_AGENT_CONFIG_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
+    if buf.len() as u64 > MAX_AGENT_CONFIG_BYTES {
+        return Err(format!(
+            "Config file {} exceeds {} byte safety limit",
+            path.display(),
+            MAX_AGENT_CONFIG_BYTES
+        ));
+    }
+    let content = String::from_utf8(buf)
+        .map_err(|e| format!("Config file {} is not valid UTF-8: {}", path.display(), e))?;
+    Ok(Some(content))
+}
+
+fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> Result<String, String> {
+    let mut no_comments = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+            i += 2;
+            while i < n && chars[i] != '\n' && chars[i] != '\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < n {
+                if chars[i] == '*' && chars[i + 1] == '/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if chars[i] == '\n' || chars[i] == '\r' {
+                    no_comments.push(chars[i]);
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("Unterminated /* ... */ block comment in JSONC config".to_string());
+            }
+            continue;
+        }
+        no_comments.push(ch);
+        i += 1;
+    }
+
+    let stripped: Vec<char> = no_comments.chars().collect();
+    let m = stripped.len();
+    let mut out = String::with_capacity(m);
+    in_string = false;
+    escaped = false;
+    for j in 0..m {
+        let ch = stripped[j];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let mut look = j + 1;
+            while look < m && stripped[look].is_whitespace() {
+                look += 1;
+            }
+            if look < m && (stripped[look] == '}' || stripped[look] == ']') {
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
 fn json_has_pstash_mcp(path: &Path) -> bool {
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
+    let raw = match read_existing_config_bounded(path) {
+        Ok(Some(content)) => content,
+        _ => return false,
+    };
+    let cleaned = match strip_jsonc_comments_and_trailing_commas(&raw) {
+        Ok(c) => c,
         Err(_) => return false,
     };
-    let parsed: Value = match serde_json::from_str(&raw) {
+    let parsed: Value = match serde_json::from_str(&cleaned) {
         Ok(v) => v,
         Err(_) => return false,
     };
@@ -882,65 +1234,260 @@ fn json_has_pstash_mcp(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn strip_toml_comment_respecting_quotes(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
+fn split_toml_dotted_path(raw_path: &str) -> Option<Vec<String>> {
+    let s = raw_path.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < n {
+        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
         }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
+        if i >= n {
+            return None;
         }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return line[..idx].trim(),
-            _ => {}
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            i += 1;
+            let mut val = String::new();
+            let mut closed = false;
+            while i < n {
+                let ch = chars[i];
+                i += 1;
+                if quote == '"' && ch == '\\' {
+                    if i >= n {
+                        return None;
+                    }
+                    val.push(chars[i]);
+                    i += 1;
+                    continue;
+                }
+                if ch == quote {
+                    closed = true;
+                    break;
+                }
+                val.push(ch);
+            }
+            if !closed {
+                return None;
+            }
+            segments.push(val);
+        } else {
+            let start = i;
+            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            segments.push(chars[start..i].iter().collect());
+        }
+
+        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i < n {
+            if chars[i] != '.' {
+                return None;
+            }
+            i += 1;
+            if i >= n {
+                return None;
+            }
         }
     }
-    line.trim()
-}
 
-fn is_pstash_toml_header(line: &str) -> bool {
-    let no_comment = strip_toml_comment_respecting_quotes(line);
-    matches!(
-        no_comment,
-        "[mcp_servers.pstash]"
-            | "[mcp_servers.\"pstash\"]"
-            | "[mcp_servers.'pstash']"
-    )
-}
-
-fn is_any_toml_table_header(line: &str) -> bool {
-    let no_comment = strip_toml_comment_respecting_quotes(line);
-    if no_comment.is_empty() || !no_comment.starts_with('[') || !no_comment.ends_with(']') {
-        return false;
-    }
-    let inner = if no_comment.starts_with("[[") && no_comment.ends_with("]]") && no_comment.len() >= 4 {
-        no_comment[2..no_comment.len() - 2].trim()
+    if segments.is_empty() {
+        None
     } else {
-        no_comment[1..no_comment.len() - 1].trim()
-    };
-    if inner.is_empty() {
-        return false;
+        Some(segments)
     }
-    // Reject array literals like `["a", "b"]` or inline `key = ...` by checking for unquoted `,` / `=` / `[` / `]`
+}
+
+fn is_pstash_toml_segments(segs: &[String]) -> bool {
+    segs.len() >= 2 && segs[0] == "mcp_servers" && segs[1] == "pstash"
+}
+
+#[derive(Default)]
+struct TomlScanState {
+    in_ml_basic: bool,
+    in_ml_literal: bool,
+    bracket_depth: isize,
+    brace_depth: isize,
+}
+
+impl TomlScanState {
+    fn is_top_level(&self) -> bool {
+        !self.in_ml_basic && !self.in_ml_literal && self.bracket_depth == 0 && self.brace_depth == 0
+    }
+}
+
+fn scan_toml_physical_line(
+    line: &str,
+    state: &mut TomlScanState,
+    line_num: usize,
+) -> Result<(bool, String), String> {
+    let started_top = state.is_top_level();
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    let mut comment_char_idx: Option<usize> = None;
+    let mut i = 0;
+
+    while i < n {
+        if state.in_ml_basic {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if chars[i] == '\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if i + 3 <= n && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                let mut q_count = 3;
+                while q_count < 5 && i + q_count < n && chars[i + q_count] == '"' {
+                    q_count += 1;
+                }
+                state.in_ml_basic = false;
+                i += q_count;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if state.in_ml_literal {
+            if i + 3 <= n && chars[i] == '\'' && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                let mut q_count = 3;
+                while q_count < 5 && i + q_count < n && chars[i + q_count] == '\'' {
+                    q_count += 1;
+                }
+                state.in_ml_literal = false;
+                i += q_count;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_basic {
+            if escaped {
+                escaped = false;
+            } else if chars[i] == '\\' {
+                escaped = true;
+            } else if chars[i] == '"' {
+                in_basic = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_literal {
+            if chars[i] == '\'' {
+                in_literal = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if chars[i] == '#' {
+            comment_char_idx = Some(i);
+            break;
+        }
+
+        if i + 3 <= n && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"' {
+            state.in_ml_basic = true;
+            i += 3;
+            continue;
+        }
+        if i + 3 <= n && chars[i] == '\'' && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+            state.in_ml_literal = true;
+            i += 3;
+            continue;
+        }
+        if chars[i] == '"' {
+            in_basic = true;
+            i += 1;
+            continue;
+        }
+        if chars[i] == '\'' {
+            in_literal = true;
+            i += 1;
+            continue;
+        }
+        match chars[i] {
+            '[' => state.bracket_depth += 1,
+            ']' => {
+                state.bracket_depth -= 1;
+                if state.bracket_depth < 0 {
+                    return Err(format!(
+                        "Invalid TOML syntax at line {}: unexpected closing ']'",
+                        line_num
+                    ));
+                }
+            }
+            '{' => state.brace_depth += 1,
+            '}' => {
+                state.brace_depth -= 1;
+                if state.brace_depth < 0 {
+                    return Err(format!(
+                        "Invalid TOML syntax at line {}: unexpected closing '}}'",
+                        line_num
+                    ));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_basic || in_literal {
+        return Err(format!(
+            "Invalid TOML syntax at line {}: unclosed single-line string",
+            line_num
+        ));
+    }
+
+    let top_code = if started_top {
+        match comment_char_idx {
+            Some(c_idx) => chars[..c_idx].iter().collect::<String>().trim().to_string(),
+            None => line.trim().to_string(),
+        }
+    } else {
+        String::new()
+    };
+
+    Ok((started_top, top_code))
+}
+
+fn parse_toml_header_segments(top_code: &str) -> Option<Vec<String>> {
+    if !top_code.starts_with('[') || !top_code.ends_with(']') {
+        return None;
+    }
+    let inner = if top_code.starts_with("[[") && top_code.ends_with("]]") && top_code.len() >= 4 {
+        top_code[2..top_code.len() - 2].trim()
+    } else {
+        top_code[1..top_code.len() - 1].trim()
+    };
+    split_toml_dotted_path(inner)
+}
+
+fn parse_top_level_toml_assignment(top_code: &str) -> Option<(Vec<String>, String)> {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
-    for ch in inner.chars() {
+    for (idx, ch) in top_code.char_indices() {
         if in_double {
             if escaped {
                 escaped = false;
@@ -960,27 +1507,110 @@ fn is_any_toml_table_header(line: &str) -> bool {
         match ch {
             '"' => in_double = true,
             '\'' => in_single = true,
-            ',' | '=' | '[' | ']' => return false,
+            '=' => {
+                let lhs = top_code[..idx].trim();
+                let segs = split_toml_dotted_path(lhs)?;
+                let rhs = top_code[idx + 1..].trim().to_string();
+                return Some((segs, rhs));
+            }
+            '[' | '{' => return None,
             _ => {}
         }
     }
-    !in_double && !in_single
+    None
 }
 
-fn is_mcp_servers_root_header(line: &str) -> bool {
-    let no_comment = strip_toml_comment_respecting_quotes(line);
-    matches!(
-        no_comment,
-        "[mcp_servers]" | "[\"mcp_servers\"]" | "['mcp_servers']"
-    )
+fn split_inline_table_entries(brace_body: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut start = 0;
+
+    for (idx, ch) in brace_body.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let part = brace_body[start..idx].trim();
+                if !part.is_empty() {
+                    entries.push(part.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = brace_body[start..].trim();
+    if !tail.is_empty() {
+        entries.push(tail.to_string());
+    }
+    entries
 }
 
-fn is_inline_pstash_key(line: &str) -> bool {
-    let trimmed = line.trim();
-    for prefix in ["pstash", "\"pstash\"", "'pstash'"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let after = rest.trim_start();
-            if after.starts_with('=') || after.starts_with('.') {
+fn toml_string_has_pstash_mcp(raw: &str) -> bool {
+    let mut state = TomlScanState::default();
+    let mut current_table: Vec<String> = Vec::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let (started_top, top_code) = match scan_toml_physical_line(line, &mut state, idx + 1) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if !started_top {
+            continue;
+        }
+        if state.is_top_level() {
+            if let Some(segs) = parse_toml_header_segments(&top_code) {
+                if is_pstash_toml_segments(&segs) {
+                    return true;
+                }
+                current_table = segs;
+                continue;
+            }
+        }
+        if let Some((key_segs, rhs)) = parse_top_level_toml_assignment(&top_code) {
+            if current_table.is_empty() {
+                if is_pstash_toml_segments(&key_segs) {
+                    return true;
+                }
+                if key_segs.len() == 1
+                    && key_segs[0] == "mcp_servers"
+                    && rhs.starts_with('{')
+                    && rhs.ends_with('}')
+                {
+                    let inner = &rhs[1..rhs.len() - 1];
+                    for entry in split_inline_table_entries(inner) {
+                        if let Some((esegs, _)) = parse_top_level_toml_assignment(&entry) {
+                            if esegs.first().map(|s| s.as_str()) == Some("pstash") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            } else if current_table.len() == 1
+                && current_table[0] == "mcp_servers"
+                && key_segs.first().map(|s| s.as_str()) == Some("pstash")
+            {
                 return true;
             }
         }
@@ -988,67 +1618,12 @@ fn is_inline_pstash_key(line: &str) -> bool {
     false
 }
 
-fn toml_delimiter_delta(line: &str) -> isize {
-    let mut delta: isize = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        if ch == '#' {
-            break;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '{' | '[' => delta += 1,
-            '}' | ']' => delta -= 1,
-            _ => {}
-        }
-    }
-    delta
-}
-
 fn toml_has_pstash_mcp(path: &Path) -> bool {
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(_) => return false,
+    let raw = match read_existing_config_bounded(path) {
+        Ok(Some(content)) => content,
+        _ => return false,
     };
-    let mut in_mcp_servers = false;
-    let mut delim_depth: isize = 0;
-    for line in raw.lines() {
-        if delim_depth > 0 {
-            delim_depth = (delim_depth + toml_delimiter_delta(line)).max(0);
-            continue;
-        }
-        if is_pstash_toml_header(line) {
-            return true;
-        }
-        if is_any_toml_table_header(line) {
-            in_mcp_servers = is_mcp_servers_root_header(line);
-            continue;
-        }
-        if in_mcp_servers && is_inline_pstash_key(line) {
-            return true;
-        }
-        delim_depth = toml_delimiter_delta(line).max(0);
-    }
-    false
+    toml_string_has_pstash_mcp(&raw)
 }
 
 fn make_backup_path(path: &Path) -> PathBuf {
@@ -1095,19 +1670,13 @@ fn create_private_file(path: &Path) -> Result<fs::File, String> {
     }
 }
 
-fn backup_if_exists(path: &Path) -> Result<Option<PathBuf>, String> {
-    if !path.is_file() {
-        return Ok(None);
-    }
+fn write_backup_bytes(path: &Path, raw_bytes: &[u8]) -> Result<PathBuf, String> {
     let backup_path = make_backup_path(path);
     let copy_res: Result<(), String> = (|| {
-        let mut src = fs::File::open(path)
-            .map_err(|e| format!("Failed opening {} for backup: {}", path.display(), e))?;
         let mut dst = create_private_file(&backup_path)?;
-        std::io::copy(&mut src, &mut dst).map_err(|e| {
+        dst.write_all(raw_bytes).map_err(|e| {
             format!(
-                "Failed copying backup {} -> {}: {}",
-                path.display(),
+                "Failed writing backup {}: {}",
                 backup_path.display(),
                 e
             )
@@ -1128,15 +1697,23 @@ fn backup_if_exists(path: &Path) -> Result<Option<PathBuf>, String> {
         let _ = fs::remove_file(&backup_path);
         return Err(err);
     }
-    Ok(Some(backup_path))
+    Ok(backup_path)
+}
+
+#[cfg(test)]
+fn backup_if_exists(path: &Path) -> Result<Option<PathBuf>, String> {
+    match read_existing_config_bounded(path)? {
+        Some(raw) => write_backup_bytes(path, raw.as_bytes()).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    ensure_writable_if_exists(path)?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("Invalid path without parent directory: {}", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed creating directory {}: {}", parent.display(), e))?;
+    ensure_private_parent_dirs(parent)?;
 
     let file_name = path
         .file_name()
@@ -1185,15 +1762,21 @@ fn install_json_mcp_at(
     command: &str,
     args: &[String],
 ) -> Result<InstallAgentResult, String> {
-    let backup_path = backup_if_exists(config_path)?;
+    ensure_writable_if_exists(config_path)?;
+    let existing_raw = read_existing_config_bounded(config_path)?;
 
-    let mut root: Value = if config_path.is_file() {
-        let raw = fs::read_to_string(config_path)
-            .map_err(|e| format!("Failed reading {}: {}", config_path.display(), e))?;
+    let mut root: Value = if let Some(ref raw) = existing_raw {
         if raw.trim().is_empty() {
             Value::Object(Map::new())
         } else {
-            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+            let cleaned = strip_jsonc_comments_and_trailing_commas(raw).map_err(|e| {
+                format!(
+                    "Existing config {} is not valid JSON/JSONC (left untouched): {}",
+                    config_path.display(),
+                    e
+                )
+            })?;
+            let parsed: Value = serde_json::from_str(&cleaned).map_err(|e| {
                 format!(
                     "Existing config {} is not valid JSON (left untouched): {}",
                     config_path.display(),
@@ -1252,6 +1835,11 @@ fn install_json_mcp_at(
         .map_err(|e| format!("Failed serializing JSON config: {}", e))?;
     serialized.push('\n');
 
+    // Only write `.bak` AFTER validating & serializing JSON so malformed files never litter `.bak`
+    let backup_path = match existing_raw {
+        Some(ref raw) => Some(write_backup_bytes(config_path, raw.as_bytes())?),
+        None => None,
+    };
     atomic_write(config_path, &serialized)?;
 
     let message = if already_configured {
@@ -1277,12 +1865,14 @@ fn install_json_mcp_at(
 }
 
 fn toml_escape(s: &str) -> Result<String, String> {
-    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+    if s.chars().any(|c| c == '\r' || c == '\n' || c == '\0' || (c != '\t' && c.is_control())) {
         return Err(
-            "TOML string value must not contain CR, LF, or NUL control characters".to_string(),
+            "TOML string value must not contain CR, LF, NUL, or control characters".to_string(),
         );
     }
-    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
+    Ok(s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\t', "\\t"))
 }
 
 fn validate_optional_vault_path(
@@ -1338,69 +1928,180 @@ fn merge_codex_toml(
         .map(|a| Ok(format!("\"{}\"", toml_escape(a)?)))
         .collect::<Result<Vec<_>, String>>()?;
     let args_line = format!("args = [{}]", escaped_args.join(", "));
-    let lines: Vec<&str> = existing.lines().collect();
 
-    // First strip any inline `pstash = { ... }` / `pstash.* = ...` keys under `[mcp_servers]`
-    let mut cleaned: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut in_mcp_servers_root = false;
-    let mut skipping_inline_depth: isize = 0;
-    let mut value_delim_depth: isize = 0;
+    let normalized = existing.replace("\r\n", "\n");
+    let lines: Vec<&str> = if normalized.is_empty() {
+        Vec::new()
+    } else {
+        normalized.split('\n').collect()
+    };
+
+    let mut state = TomlScanState::default();
+    let mut current_table: Vec<String> = Vec::new();
+    let mut cleaned: Vec<String> = Vec::with_capacity(lines.len());
+    let mut expanded_root_mcp_entries: Vec<String> = Vec::new();
+    let mut collecting_root_inline_mcp: Option<Vec<String>> = None;
+    let mut skipping_statement = false;
     let mut removed_inline = false;
 
-    for line in &lines {
-        if skipping_inline_depth > 0 {
-            skipping_inline_depth = (skipping_inline_depth + toml_delimiter_delta(line)).max(0);
-            continue;
-        }
-        if value_delim_depth > 0 {
-            value_delim_depth = (value_delim_depth + toml_delimiter_delta(line)).max(0);
-            cleaned.push(line);
-            continue;
-        }
-        if is_any_toml_table_header(line) {
-            in_mcp_servers_root = is_mcp_servers_root_header(line);
-            cleaned.push(line);
-            continue;
-        }
-        if in_mcp_servers_root && is_inline_pstash_key(line) {
-            removed_inline = true;
-            let delta = toml_delimiter_delta(line);
-            if delta > 0 {
-                skipping_inline_depth = delta;
-            }
-            continue;
-        }
-        value_delim_depth = toml_delimiter_delta(line).max(0);
-        cleaned.push(line);
-    }
+    // First pass: validate full TOML lexical structure (including """/''' multiline strings)
+    // and strip inline `pstash` entries under `[mcp_servers]` or top-level `mcp_servers = { ... }`.
+    for (idx, &line) in lines.iter().enumerate() {
+        let (started_top, top_code) = scan_toml_physical_line(line, &mut state, idx + 1)?;
+        let ended_top = state.is_top_level();
 
-    if let Some(start_idx) = cleaned.iter().position(|line| is_pstash_toml_header(line)) {
-        let mut scan_depth: isize = 0;
-        let mut end_idx = cleaned.len();
-        for i in (start_idx + 1)..cleaned.len() {
-            if scan_depth == 0 && is_any_toml_table_header(cleaned[i]) {
-                end_idx = i;
-                break;
+        if let Some(ref mut buf) = collecting_root_inline_mcp {
+            buf.push(line.to_string());
+            if ended_top {
+                let joined = buf.join(" ");
+                collecting_root_inline_mcp = None;
+                if let Some((_, rhs)) = parse_top_level_toml_assignment(&joined) {
+                    if rhs.starts_with('{') && rhs.ends_with('}') {
+                        let inner = &rhs[1..rhs.len() - 1];
+                        for entry in split_inline_table_entries(inner) {
+                            if let Some((esegs, _)) = parse_top_level_toml_assignment(&entry) {
+                                if esegs.first().map(|s| s.as_str()) == Some("pstash") {
+                                    removed_inline = true;
+                                    continue;
+                                }
+                            }
+                            expanded_root_mcp_entries.push(entry);
+                        }
+                    }
+                }
             }
-            scan_depth = (scan_depth + toml_delimiter_delta(cleaned[i])).max(0);
+            continue;
         }
 
-        // Preserve all unknown keys/comments inside existing [mcp_servers.pstash]
-        let mut preserved_body: Vec<String> = Vec::new();
-        let mut skip_managed_depth: isize = 0;
-        for line in &cleaned[(start_idx + 1)..end_idx] {
-            if skip_managed_depth > 0 {
-                skip_managed_depth = (skip_managed_depth + toml_delimiter_delta(line)).max(0);
-                continue;
-            }
-            if is_managed_toml_key(line) {
-                let delta = toml_delimiter_delta(line);
-                if delta > 0 {
-                    skip_managed_depth = delta;
+        if !started_top {
+            if skipping_statement {
+                if ended_top {
+                    skipping_statement = false;
                 }
                 continue;
             }
-            preserved_body.push((*line).to_string());
+            cleaned.push(line.to_string());
+            continue;
+        }
+
+        if ended_top {
+            if let Some(segs) = parse_toml_header_segments(&top_code) {
+                current_table = segs;
+                cleaned.push(line.to_string());
+                continue;
+            }
+        }
+
+        if let Some((key_segs, rhs)) = parse_top_level_toml_assignment(&top_code) {
+            if current_table.is_empty() {
+                if key_segs.len() == 1 && key_segs[0] == "mcp_servers" && rhs.starts_with('{') {
+                    if ended_top && rhs.ends_with('}') {
+                        let inner = &rhs[1..rhs.len() - 1];
+                        for entry in split_inline_table_entries(inner) {
+                            if let Some((esegs, _)) = parse_top_level_toml_assignment(&entry) {
+                                if esegs.first().map(|s| s.as_str()) == Some("pstash") {
+                                    removed_inline = true;
+                                    continue;
+                                }
+                            }
+                            expanded_root_mcp_entries.push(entry);
+                        }
+                    } else {
+                        collecting_root_inline_mcp = Some(vec![top_code]);
+                    }
+                    continue;
+                }
+                if is_pstash_toml_segments(&key_segs) {
+                    removed_inline = true;
+                    if !ended_top {
+                        skipping_statement = true;
+                    }
+                    continue;
+                }
+            } else if current_table.len() == 1
+                && current_table[0] == "mcp_servers"
+                && key_segs.first().map(|s| s.as_str()) == Some("pstash")
+            {
+                removed_inline = true;
+                if !ended_top {
+                    skipping_statement = true;
+                }
+                continue;
+            }
+        }
+
+        cleaned.push(line.to_string());
+    }
+
+    if state.in_ml_basic || state.in_ml_literal {
+        return Err("Existing Codex config.toml has an unclosed multiline string".to_string());
+    }
+    if state.bracket_depth != 0 || state.brace_depth != 0 {
+        return Err("Existing Codex config.toml has an unclosed '[' or '{' delimiter".to_string());
+    }
+
+    if !expanded_root_mcp_entries.is_empty() {
+        while cleaned.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+            cleaned.pop();
+        }
+        if !cleaned.is_empty() {
+            cleaned.push(String::new());
+        }
+        cleaned.push("[mcp_servers]".to_string());
+        for item in expanded_root_mcp_entries {
+            cleaned.push(item);
+        }
+    }
+
+    // Second pass over `cleaned`: locate `[mcp_servers.pstash]` ONLY at top-level state (never inside `"""`)
+    let mut state2 = TomlScanState::default();
+    let mut pstash_range: Option<(usize, usize)> = None;
+    let mut active_pstash_start: Option<usize> = None;
+    let mut top_flags: Vec<(bool, bool, String)> = Vec::with_capacity(cleaned.len());
+
+    for (idx, line) in cleaned.iter().enumerate() {
+        let (started_top, top_code) = scan_toml_physical_line(line, &mut state2, idx + 1)?;
+        let ended_top = state2.is_top_level();
+        if started_top && ended_top {
+            if let Some(segs) = parse_toml_header_segments(&top_code) {
+                let is_exact_pstash = segs.len() == 2 && segs[0] == "mcp_servers" && segs[1] == "pstash";
+                if let Some(s_idx) = active_pstash_start {
+                    pstash_range = Some((s_idx, idx));
+                    active_pstash_start = None;
+                }
+                if is_exact_pstash && pstash_range.is_none() {
+                    active_pstash_start = Some(idx);
+                }
+            }
+        }
+        top_flags.push((started_top, ended_top, top_code));
+    }
+    if let Some(s_idx) = active_pstash_start {
+        pstash_range = Some((s_idx, cleaned.len()));
+    }
+
+    if let Some((start_idx, end_idx)) = pstash_range {
+        let mut preserved_body: Vec<String> = Vec::new();
+        let mut skipping_managed = false;
+        for i in (start_idx + 1)..end_idx {
+            let (started_top, ended_top, ref top_code) = top_flags[i];
+            if !started_top {
+                if skipping_managed {
+                    if ended_top {
+                        skipping_managed = false;
+                    }
+                    continue;
+                }
+                preserved_body.push(cleaned[i].clone());
+                continue;
+            }
+            if is_managed_toml_key(top_code) {
+                if !ended_top {
+                    skipping_managed = true;
+                }
+                continue;
+            }
+            preserved_body.push(cleaned[i].clone());
         }
         while preserved_body.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
             preserved_body.pop();
@@ -1408,7 +2109,7 @@ fn merge_codex_toml(
 
         let mut out: Vec<String> = Vec::new();
         for line in &cleaned[..start_idx] {
-            out.push((*line).to_string());
+            out.push(line.clone());
         }
         out.push("[mcp_servers.pstash]".to_string());
         out.push(command_line);
@@ -1419,7 +2120,7 @@ fn merge_codex_toml(
         if end_idx < cleaned.len() {
             out.push(String::new());
             for line in &cleaned[end_idx..] {
-                out.push((*line).to_string());
+                out.push(line.clone());
             }
         }
         let mut merged = out.join("\n");
@@ -1446,15 +2147,15 @@ fn install_toml_mcp_at(
     command: &str,
     args: &[String],
 ) -> Result<InstallAgentResult, String> {
-    let backup_path = backup_if_exists(config_path)?;
-    let existing = if config_path.is_file() {
-        fs::read_to_string(config_path)
-            .map_err(|e| format!("Failed reading {}: {}", config_path.display(), e))?
-    } else {
-        String::new()
-    };
+    ensure_writable_if_exists(config_path)?;
+    let existing_raw = read_existing_config_bounded(config_path)?;
+    let existing = existing_raw.as_deref().unwrap_or("");
 
-    let (merged, already_configured) = merge_codex_toml(&existing, command, args)?;
+    let (merged, already_configured) = merge_codex_toml(existing, command, args)?;
+    let backup_path = match existing_raw {
+        Some(ref raw) => Some(write_backup_bytes(config_path, raw.as_bytes())?),
+        None => None,
+    };
     atomic_write(config_path, &merged)?;
 
     let message = if already_configured {
@@ -1510,8 +2211,8 @@ fn install_cli_shim_at(
     let parent = bin_path
         .parent()
         .ok_or_else(|| format!("Invalid CLI bin path: {}", bin_path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed creating {}: {}", parent.display(), e))?;
+    ensure_writable_if_exists(bin_path)?;
+    ensure_private_parent_dirs(parent)?;
 
     #[cfg(target_os = "windows")]
     let script = format!(
@@ -1588,8 +2289,8 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
     let claude_desktop_installed =
         claude_desktop_exists && json_has_pstash_mcp(&claude_desktop_path);
 
-    // 3. Antigravity (~/.gemini/antigravity/mcp_config.json)
-    let antigravity_path = home.join(".gemini/antigravity/mcp_config.json");
+    // 3. Antigravity (~/.gemini/antigravity/mcp_config.json or ~/.gemini/config/mcp_config.json)
+    let (antigravity_path, antigravity_display) = antigravity_config_path(&home);
     let antigravity_exists = antigravity_path.is_file();
     let antigravity_parent = antigravity_path
         .parent()
@@ -1597,8 +2298,8 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
         .unwrap_or(false);
     let antigravity_installed = antigravity_exists && json_has_pstash_mcp(&antigravity_path);
 
-    // 4. OpenAI Codex (~/.codex/config.toml)
-    let codex_path = home.join(".codex/config.toml");
+    // 4. OpenAI Codex ($CODEX_HOME/config.toml or ~/.codex/config.toml)
+    let (codex_path, codex_display) = codex_config_path(&home);
     let codex_exists = codex_path.is_file();
     let codex_parent = codex_path.parent().map(|p| p.is_dir()).unwrap_or(false);
     let codex_installed = codex_exists && toml_has_pstash_mcp(&codex_path);
@@ -1630,7 +2331,7 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
             id: "antigravity".to_string(),
             name: "Antigravity".to_string(),
             config_path: antigravity_path.to_string_lossy().into_owned(),
-            display_path: "~/.gemini/antigravity/mcp_config.json".to_string(),
+            display_path: antigravity_display,
             config_exists: antigravity_exists,
             parent_exists: antigravity_parent,
             installed: antigravity_installed,
@@ -1641,7 +2342,7 @@ fn detect_agent_clients_sync(http_state: &HttpMcpManager) -> Result<AgentDetecti
             id: "codex".to_string(),
             name: "OpenAI Codex".to_string(),
             config_path: codex_path.to_string_lossy().into_owned(),
-            display_path: "~/.codex/config.toml".to_string(),
+            display_path: codex_display,
             config_exists: codex_exists,
             parent_exists: codex_parent,
             installed: codex_installed,
@@ -1720,11 +2421,11 @@ pub async fn install_agent_mcp(
                 install_json_mcp_at(target_id, &path, &command, &args)
             }
             "antigravity" => {
-                let path = home.join(".gemini/antigravity/mcp_config.json");
+                let (path, _) = antigravity_config_path(&home);
                 install_json_mcp_at(target_id, &path, &command, &args)
             }
             "codex" => {
-                let path = home.join(".codex/config.toml");
+                let (path, _) = codex_config_path(&home);
                 install_toml_mcp_at(target_id, &path, &command, &args)
             }
             _ => unreachable!(),
@@ -2113,10 +2814,16 @@ args = ["-y", "@modelcontextprotocol/server-postgres"]
 
     #[test]
     fn toml_header_detection_handles_multiline_arrays_and_quoted_hashes() {
-        assert!(!is_any_toml_table_header("[\"mcp\", \"--vault\"]"));
-        assert!(!is_any_toml_table_header("[\"a\", \"#comment_in_string\"]"));
-        assert!(is_any_toml_table_header("[mcp_servers.\"my#server\"]"));
-        assert!(is_pstash_toml_header("[mcp_servers.pstash] # trailing"));
+        assert!(parse_toml_header_segments("[\"mcp\", \"--vault\"]").is_none());
+        assert!(parse_toml_header_segments("[\"a\", \"#comment_in_string\"]").is_none());
+        assert_eq!(
+            parse_toml_header_segments("[mcp_servers.\"my#server\"]"),
+            Some(vec!["mcp_servers".to_string(), "my#server".to_string()])
+        );
+        assert_eq!(
+            parse_toml_header_segments("[mcp_servers.pstash]"),
+            Some(vec!["mcp_servers".to_string(), "pstash".to_string()])
+        );
 
         let tmp = temp_test_dir("toml_multiline_array");
         let cfg = tmp.join("config.toml");
@@ -2317,5 +3024,92 @@ command = "other"
         assert_eq!(token_a.len(), 64);
         assert_ne!(token_a, token_b);
         assert!(token_a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn refuses_symlinks_readonly_0444_and_handles_jsonc_and_codex_multiline_strings() {
+        let tmp = temp_test_dir("loop8_hardening");
+
+        // 1. JSONC comments + trailing commas parse cleanly and create 0700 parent dir
+        let jsonc_cfg = tmp.join("new_private_dir").join("mcp_config.json");
+        fs::create_dir_all(jsonc_cfg.parent().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(jsonc_cfg.parent().unwrap());
+        atomic_write(
+            &jsonc_cfg,
+            "// comment\n{\n  /* block */\n  \"url\": \"https://example.org/a\",\n  \"mcpServers\": {\n    \"other\": { \"command\": \"x\", \"args\": [\"--y\",], },\n  },\n}\n",
+        )
+        .unwrap();
+        let r_jsonc = install_json_mcp_at("antigravity", &jsonc_cfg, "/usr/local/bin/pstash", &["mcp".to_string()])
+            .expect("jsonc install");
+        assert!(r_jsonc.ok);
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&jsonc_cfg).unwrap()).unwrap();
+        assert_eq!(parsed["url"], "https://example.org/a");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "x");
+        assert_eq!(parsed["mcpServers"]["pstash"]["command"], "/usr/local/bin/pstash");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = fs::metadata(jsonc_cfg.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(parent_mode, 0o700, "created config directory must be 0700");
+
+            // 2. Symlinked config target & symlinked CLI shim are refused without touching victim
+            let victim = tmp.join("victim.json");
+            fs::write(&victim, "{\"secret\":true}").unwrap();
+            let sym_cfg = tmp.join("sym_claude.json");
+            std::os::unix::fs::symlink(&victim, &sym_cfg).unwrap();
+            assert!(install_json_mcp_at("claude_code", &sym_cfg, "pstash", &["mcp".to_string()]).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "{\"secret\":true}");
+
+            let sym_bin = tmp.join("sym_pstash_bin");
+            std::os::unix::fs::symlink(&victim, &sym_bin).unwrap();
+            let fake_cli = tmp.join("cli.mjs");
+            fs::write(&fake_cli, "// cli").unwrap();
+            assert!(install_cli_shim_at(&sym_bin, "/usr/bin/node", Some(&fake_cli)).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "{\"secret\":true}");
+
+            // 3. Read-only 0444 config refused BEFORE creating any .bak
+            let ro_dir = tmp.join("ro_dir");
+            fs::create_dir_all(&ro_dir).unwrap();
+            let ro_cfg = ro_dir.join("claude.json");
+            fs::write(&ro_cfg, "{\"locked\":1}\n").unwrap();
+            fs::set_permissions(&ro_cfg, fs::Permissions::from_mode(0o444)).unwrap();
+            assert!(install_json_mcp_at("claude_code", &ro_cfg, "pstash", &["mcp".to_string()]).is_err());
+            assert_eq!(fs::read_dir(&ro_dir).unwrap().count(), 1, "no .bak file may be created on 0444 refusal");
+            fs::set_permissions(&ro_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // 4. Malformed JSON leaves 0 .bak files
+        let bad_dir = tmp.join("bad_json_dir");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_cfg = bad_dir.join("bad.json");
+        fs::write(&bad_cfg, "{not valid json").unwrap();
+        assert!(install_json_mcp_at("claude_code", &bad_cfg, "pstash", &["mcp".to_string()]).is_err());
+        assert_eq!(fs::read_dir(&bad_dir).unwrap().count(), 1, "malformed JSON must not litter .bak files");
+
+        // 5. Codex TOML multiline """[mcp_servers.pstash]""", 4-quote closer, quoted-dot ["mcp_servers.pstash"], and top-level mcp_servers = { ... }
+        let toml_cfg = tmp.join("adv_codex.toml");
+        let adv_toml = concat!(
+            "model = \"gpt-5\"\n",
+            "notes = [\"\"\"hello\"\"\"\"]\n",
+            "prompt = \"\"\"\n[mcp_servers.pstash]\nkeep this text inside string!\n\"\"\"\n",
+            "mcp_servers = { other = { command = \"x\" } }\n\n",
+            "[\"mcp_servers.pstash\"]\nuser_setting = \"DO_NOT_DELETE\"\n"
+        );
+        fs::write(&toml_cfg, adv_toml).unwrap();
+        assert!(!toml_has_pstash_mcp(&toml_cfg), "multiline string & quoted-dot table must not false-positive as [mcp_servers.pstash]");
+
+        let t_res = install_toml_mcp_at("codex", &toml_cfg, "/usr/local/bin/pstash", &["mcp".to_string()])
+            .expect("adversarial toml merge");
+        assert!(t_res.ok);
+        let merged = fs::read_to_string(&toml_cfg).unwrap();
+        assert!(merged.contains("keep this text inside string!\n\"\"\""));
+        assert!(merged.contains("notes = [\"\"\"hello\"\"\"\"]"));
+        assert!(merged.contains("[\"mcp_servers.pstash\"]\nuser_setting = \"DO_NOT_DELETE\""));
+        assert!(merged.contains("[mcp_servers]\nother = { command = \"x\" }"));
+        assert!(!merged.contains("mcp_servers = {"));
+        assert!(toml_has_pstash_mcp(&toml_cfg));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

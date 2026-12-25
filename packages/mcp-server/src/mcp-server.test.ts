@@ -224,9 +224,9 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 57 tools, vault resources, and prebuilt prompts", async () => {
+  it("registers all 58 tools, vault resources, and prebuilt prompts", async () => {
     expect(getServerInfo().toolCount).toBe(ALL_TOOL_NAMES.length);
-    expect(ALL_TOOL_NAMES.length).toBe(57);
+    expect(ALL_TOOL_NAMES.length).toBe(58);
     expect(mcpInstance.sync.connectTimeoutMs).toBe(5000);
 
     const toolsRes = await client.listTools();
@@ -236,6 +236,7 @@ describe("@pstash/mcp-server E2E", () => {
     expect(names).toContain("crispr_design_hdr");
     expect(names).toContain("crispr_design_base_editing");
     expect(names).toContain("construct_find_primer_binding_sites");
+    expect(names).toContain("chromatogram_qc");
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();
@@ -996,11 +997,16 @@ describe("@pstash/mcp-server E2E", () => {
   });
 
   it("executes notion_sync_database for dry-run preview, push, and pulling new Notion rows into the vault", async () => {
+    const prevNotionKey = process.env.NOTION_API_KEY;
+    const prevPstashNotion = process.env.PSTASH_NOTION_TOKEN;
+    delete process.env.NOTION_API_KEY;
+    delete process.env.PSTASH_NOTION_TOKEN;
     const missingTokenRes = await client.callTool({
       name: "notion_sync_database",
       arguments: { databaseId: "11111111-1111-1111-1111-111111111111" },
     });
     expect(missingTokenRes.isError).toBe(true);
+    process.env.NOTION_API_KEY = "ntn_mcp_test";
 
     const dbId = "11111111-2222-3333-4444-555555555555";
     const schemaProps: Record<string, unknown> = {
@@ -1095,7 +1101,6 @@ describe("@pstash/mcp-server E2E", () => {
         savedPaths: string[];
       }>(client, "notion_sync_database", {
         databaseId: dbId,
-        token: "ntn_mcp_test",
         constructs: ["pUC19"],
         direction: "both",
         dryRun: true,
@@ -1116,7 +1121,6 @@ describe("@pstash/mcp-server E2E", () => {
         ensuredColumns: string[];
       }>(client, "notion_sync_database", {
         databaseId: dbId,
-        token: "ntn_mcp_test",
         constructs: ["pUC19"],
         direction: "both",
         dryRun: false,
@@ -1131,6 +1135,10 @@ describe("@pstash/mcp-server E2E", () => {
       expect(fs.existsSync(path.join(vaultDir, "pMcpPulled.pstash.json"))).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
+      if (prevNotionKey === undefined) delete process.env.NOTION_API_KEY;
+      else process.env.NOTION_API_KEY = prevNotionKey;
+      if (prevPstashNotion === undefined) delete process.env.PSTASH_NOTION_TOKEN;
+      else process.env.PSTASH_NOTION_TOKEN = prevPstashNotion;
     }
   });
 });

@@ -16,11 +16,174 @@ use fs_vault::ApprovedVaultScope;
 use mcp_bridge::{BridgeState, DEFAULT_WS_BRIDGE_PORT};
 use migration_probe::ApprovedReadScope;
 use pty_terminal::PtyManager;
-use std::path::PathBuf;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
+
+/// Process-wide native Strict Offline gate synced with the frontend and persisted in `~/.pstash/strict-offline.json`.
+#[derive(Clone)]
+pub struct StrictOfflineState {
+    enabled: Arc<AtomicBool>,
+    persist_path: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedStrictOffline {
+    enabled: bool,
+}
+
+impl Default for StrictOfflineState {
+    fn default() -> Self {
+        Self::with_initial(false)
+    }
+}
+
+impl StrictOfflineState {
+    pub fn with_initial(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            persist_path: None,
+        }
+    }
+
+    pub fn with_persist_path(path: PathBuf) -> Self {
+        let initial = Self::read_persisted(&path).unwrap_or(false);
+        Self {
+            enabled: Arc::new(AtomicBool::new(initial)),
+            persist_path: Some(path),
+        }
+    }
+
+    pub fn load_default() -> Self {
+        match dirs::home_dir().map(|h| h.join(".pstash").join("strict-offline.json")) {
+            Some(path) => Self::with_persist_path(path),
+            None => Self::with_initial(false),
+        }
+    }
+
+    fn read_persisted(path: &Path) -> Option<bool> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.is_dir() || meta.file_type().is_symlink() || meta.len() > 4096 {
+            return None;
+        }
+        let raw = fs::read_to_string(path).ok()?;
+        let parsed: PersistedStrictOffline = serde_json::from_str(&raw).ok()?;
+        Some(parsed.enabled)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn set_and_persist(&self, enabled: bool) -> Result<bool, String> {
+        self.set(enabled);
+        if let Some(ref path) = self.persist_path {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.is_dir() || meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to overwrite non-regular strict-offline state file {}",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(parent) = path.parent() {
+                if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                    if pmeta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Refusing to write strict-offline state inside symlinked directory {}",
+                            parent.display()
+                        ));
+                    }
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        let mut builder = fs::DirBuilder::new();
+                        builder.recursive(true).mode(0o700);
+                        builder.create(parent).map_err(|e| {
+                            format!("Failed creating {}: {}", parent.display(), e)
+                        })?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("Failed creating {}: {}", parent.display(), e)
+                        })?;
+                    }
+                }
+                let tmp = parent.join(format!(
+                    ".strict-offline.json.tmp.{}",
+                    std::process::id()
+                ));
+                let payload = format!(
+                    "{}\n",
+                    serde_json::to_string(&PersistedStrictOffline { enabled })
+                        .unwrap_or_else(|_| format!("{{\"enabled\":{}}}", enabled))
+                );
+                let write_res: Result<(), String> = (|| {
+                    #[cfg(unix)]
+                    let mut f = {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(&tmp)
+                            .map_err(|e| e.to_string())?
+                    };
+                    #[cfg(not(unix))]
+                    let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+                    f.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
+                    f.sync_all().map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("Failed writing strict-offline preference: {}", e));
+                }
+                fs_vault::atomic_replace_file(&tmp, path)?;
+            }
+        }
+        Ok(enabled)
+    }
+
+    pub fn require_online(&self, action: &str) -> Result<(), String> {
+        if self.is_enabled() {
+            return Err(format!(
+                "Strict offline mode is on. Blocked {}: Change it in Settings -> General to connect.",
+                action
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn get_strict_offline(state: State<'_, StrictOfflineState>) -> bool {
+    state.is_enabled()
+}
+
+#[tauri::command]
+fn set_strict_offline(
+    state: State<'_, StrictOfflineState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let res = state.set_and_persist(enabled)?;
+    if enabled {
+        let _ = oauth::oauth_pkce_cancel();
+    }
+    Ok(res)
+}
 
 const SUPPORTED_OPEN_EXTS: &[&str] = &[
     "dna", "rna", "prot", "ftrs", "gb", "gbk", "genbank", "gp", "gbff", "ape", "ma4", "pa4",
@@ -225,6 +388,7 @@ pub fn run() {
         .manage(fs_export::ApprovedExportDir::new())
         .manage(ApprovedVaultScope::new())
         .manage(ApprovedReadScope::new())
+        .manage(StrictOfflineState::load_default())
         .manage(integrations::IntegrationHttpClient::new())
         .manage(bridge_state)
         .manage(PendingOpenFiles::default())
@@ -280,6 +444,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_pending_open_files,
+            get_strict_offline,
+            set_strict_offline,
             deep_link::get_pending_deep_links,
             fs_export::export_pick_folder,
             fs_export::export_clear_default_folder,

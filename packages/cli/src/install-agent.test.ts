@@ -89,8 +89,8 @@ describe("@pstash/cli install-agent & mcp --http", () => {
       command: "npx",
       args: ["-y", "@modelcontextprotocol/server-postgres"],
     });
-    expect(mergedClaude.mcpServers.pstash.command).toBe("pstash");
-    expect(mergedClaude.mcpServers.pstash.args).toEqual(["mcp", "--vault", vaultDir]);
+    expect(path.isAbsolute(mergedClaude.mcpServers.pstash.command)).toBe(true);
+    expect(mergedClaude.mcpServers.pstash.args.slice(-3)).toEqual(["mcp", "--vault", vaultDir]);
 
     // Pre-populate claude_desktop_config.json and test claude-cowork alias
     const desktopPath = path.join(configDir, "claude_desktop_config.json");
@@ -130,7 +130,8 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     const agConfig = JSON.parse(fs.readFileSync(agRes.results[0].configPath, "utf8")) as {
       mcpServers: Record<string, { command: string; args: string[] }>;
     };
-    expect(agConfig.mcpServers.pstash.args).toEqual(["mcp", "--vault", vaultDir]);
+    expect(path.isAbsolute(agConfig.mcpServers.pstash.command)).toBe(true);
+    expect(agConfig.mcpServers.pstash.args.slice(-3)).toEqual(["mcp", "--vault", vaultDir]);
   });
 
   it("non-destructively merges OpenAI Codex TOML config and stays idempotent on repeat runs", () => {
@@ -352,5 +353,127 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     expect(dirSymRes.status).not.toBe(0);
     expect(`${dirSymRes.stdout}\n${dirSymRes.stderr}`).toMatch(/symlink/i);
     expect(fs.existsSync(path.join(realTargetDir, "config.toml"))).toBe(false);
+  });
+
+  it("Loop 8 (P0-XS-1..3, P1-XS-2): enforces forbidden-root refusal, 0444 read-only preservation, JSONC comments/trailing commas, and multiline/quoted-dot/inline Codex TOML safety", () => {
+    // 1. Forbidden vault roots refused (/ , $HOME, /tmp, /etc, ~/.ssh)
+    for (const badVault of ["/", os.homedir(), "/tmp", "/etc", path.join(os.homedir(), ".ssh")]) {
+      const badRes = spawnSync(
+        process.execPath,
+        [CLI_BIN, "install-agent", "claude-code", "--config-dir", path.join(tmpDir, "never-written"), "--vault", badVault, "--dry-run", "--json"],
+        { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" } },
+      );
+      expect(badRes.status).not.toBe(0);
+      expect(`${badRes.stdout}\n${badRes.stderr}`).toMatch(/Refusing/i);
+    }
+
+    // 2. Omitted --vault defaults safely to ~/OSI-Vault (never "." or "/")
+    const defaultVaultDry = runCliJson<{ ok: boolean; vaultDir: string }>([
+      "install-agent",
+      "claude-code",
+      "--config-dir",
+      path.join(tmpDir, "default-vault-dry"),
+      "--dry-run",
+      "--json",
+    ]);
+    expect(defaultVaultDry.vaultDir).toBe(path.join(os.homedir(), "OSI-Vault"));
+
+    // 3. Read-only 0444 config refused BEFORE creating any .bak
+    if (process.platform !== "win32") {
+      const roDir = path.join(tmpDir, "readonly-guard");
+      fs.mkdirSync(roDir, { recursive: true });
+      const roCfg = path.join(roDir, ".claude.json");
+      const roContent = '{"theme":"locked"}\n';
+      fs.writeFileSync(roCfg, roContent, { mode: 0o444 });
+      fs.chmodSync(roCfg, 0o444);
+
+      const roRes = spawnSync(
+        process.execPath,
+        [CLI_BIN, "install-agent", "claude-code", "--config-dir", roDir, "--vault", vaultDir, "--json"],
+        { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" } },
+      );
+      expect(roRes.status).not.toBe(0);
+      expect(`${roRes.stdout}\n${roRes.stderr}`).toMatch(/read-only|non-writable/i);
+      expect(fs.readFileSync(roCfg, "utf8")).toBe(roContent);
+      const roFiles = fs.readdirSync(roDir);
+      expect(roFiles).toEqual([".claude.json"]);
+      fs.chmodSync(roCfg, 0o600);
+    }
+
+    // 4. JSONC comments + trailing commas parsed cleanly
+    const jsoncDir = path.join(tmpDir, "jsonc-configs");
+    fs.mkdirSync(jsoncDir, { recursive: true });
+    const jsoncPath = path.join(jsoncDir, "mcp_config.json");
+    fs.writeFileSync(
+      jsoncPath,
+      [
+        "// VS Code / Cursor style JSONC config",
+        "{",
+        '  /* Keep URLs with // intact inside strings */',
+        '  "endpoint": "https://example.org/api",',
+        '  "mcpServers": {',
+        '    "other": { "command": "other-mcp", "args": ["--flag",], },',
+        "  },",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const jsoncRes = runCliJson<{ ok: boolean; results: Array<{ preservedServers: string[] }> }>([
+      "install-agent",
+      "antigravity",
+      "--config-dir",
+      jsoncDir,
+      "--vault",
+      vaultDir,
+      "--json",
+    ]);
+    expect(jsoncRes.ok).toBe(true);
+    expect(jsoncRes.results[0].preservedServers).toEqual(["other"]);
+    const parsedJsonc = JSON.parse(fs.readFileSync(jsoncPath, "utf8")) as {
+      endpoint: string;
+      mcpServers: Record<string, unknown>;
+    };
+    expect(parsedJsonc.endpoint).toBe("https://example.org/api");
+    expect(parsedJsonc.mcpServers.pstash).toBeDefined();
+
+    // 5. Codex TOML multiline """[mcp_servers.pstash]""", 4-quote closer, quoted-dot ["mcp_servers.pstash"], and top-level inline mcp_servers = { ... }
+    const advTomlDir = path.join(tmpDir, "toml-adversarial");
+    fs.mkdirSync(advTomlDir, { recursive: true });
+    const advTomlPath = path.join(advTomlDir, "config.toml");
+    fs.writeFileSync(
+      advTomlPath,
+      [
+        'model = "gpt-5"',
+        'notes = ["""hello""""]',
+        'prompt = """',
+        "[mcp_servers.pstash]",
+        "keep this text inside string!",
+        '"""',
+        'mcp_servers = { other = { command = "x" } }',
+        "",
+        '["mcp_servers.pstash"]',
+        'user_setting = "DO_NOT_DELETE"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const advRes = runCliJson<{ ok: boolean; results: Array<{ preservedServers: string[] }> }>([
+      "install-agent",
+      "codex",
+      "--config-dir",
+      advTomlDir,
+      "--vault",
+      vaultDir,
+      "--json",
+    ]);
+    expect(advRes.ok).toBe(true);
+    expect(advRes.results[0].preservedServers).toContain("other");
+    const mergedAdv = fs.readFileSync(advTomlPath, "utf8");
+    expect(mergedAdv).toContain('keep this text inside string!\n"""');
+    expect(mergedAdv).toContain('notes = ["""hello""""]');
+    expect(mergedAdv).toContain('["mcp_servers.pstash"]\nuser_setting = "DO_NOT_DELETE"');
+    expect(mergedAdv).toContain('[mcp_servers]\nother = { command = "x" }');
+    expect(mergedAdv).not.toContain("mcp_servers = {");
   });
 });

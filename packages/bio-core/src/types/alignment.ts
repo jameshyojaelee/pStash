@@ -56,6 +56,123 @@ export interface MixedPeakSummary {
   evaluatedBases: number;
 }
 
+export type ChromatogramQcStatus = "pass" | "warn" | "fail";
+
+export type ChromatogramQualitySource =
+  | "native_phred"
+  | "native_phred_snr_guarded"
+  | "snr_estimated"
+  | "unscored";
+
+export interface ChromatogramMixedBaseDiagnostic extends MixedPeakCall {
+  /** Whether this mixed peak falls inside the Mott high-quality window `[hqStart, hqEnd)`. */
+  inHqWindow: boolean;
+  /** Local primary-channel signal-to-noise ratio at `sampleIndex`. */
+  snr: number;
+  /** Ratio `tertiaryHeight / primaryHeight` distinguishing clean double peaks from multi-channel baseline noise. */
+  tertiaryRatio: number;
+  /** Diagnostic classification distinguishing clean heterozygous/mixed-template double peaks from low-SNR/background artifacts. */
+  classification: "heterozygous_candidate" | "background_artifact";
+}
+
+export interface ChromatogramSnrDiagnostics {
+  /** Whether 4-channel fluorescence waveform samples and `peakLocations` were available for SNR computation. */
+  available: boolean;
+  /** Mean primary-peak SNR across evaluated called bases. */
+  meanSnr: number;
+  /** Median primary-peak SNR across evaluated called bases. */
+  medianSnr: number;
+  /** 10th-percentile primary-peak SNR across evaluated called bases. */
+  p10Snr: number;
+  /** Minimum SNR threshold used to flag low-SNR bases (default: 5.0). */
+  lowSnrThreshold: number;
+  /** Number of called bases with primary-peak SNR below `lowSnrThreshold`. */
+  lowSnrBaseCount: number;
+  /** Fraction of called bases (`0..1`) with primary-peak SNR below `lowSnrThreshold`. */
+  lowSnrFraction: number;
+  /** Robust lower-half MAD baseline noise floor (RFU, floored at 1.0) per channel (`A`, `C`, `G`, `T`). */
+  channelNoiseFloor: Record<BaseChannel, number>;
+  /** Median called-peak SNR per nucleotide channel (`null` if channel has no called peaks). */
+  perChannelSnr: Record<BaseChannel, number | null>;
+}
+
+export interface ChromatogramQcOptions {
+  /** Mott error-probability cutoff (default: `0.05`, ~Phred 13.01). */
+  errorProbCutoff?: number;
+  /** Optional Phred quality cutoff overriding `errorProbCutoff` via `10^(-phredCutoff / 10)`. */
+  phredCutoff?: number;
+  /** Minimum `secondaryHeight / primaryHeight` ratio to flag a secondary-peak mixed base (default: `0.25`). */
+  secondaryRatioThreshold?: number;
+  /** Minimum Phred quality for calling mixed peaks (default: `0`). */
+  minMixedPeakPhred?: number;
+  /** Minimum primary-peak SNR threshold below which a base is considered low-SNR (default: `5.0`). */
+  lowSnrThreshold?: number;
+  /** Penalize low-SNR bases (`snr < lowSnrThreshold`) during Mott quality trimming even when native PCON scores are inflated (default: `true`). */
+  penalizeLowSnrInTrim?: boolean;
+  /** Minimum trimmed HQ read length in bp below which QC fails (default: `25`). */
+  minHqLengthFail?: number;
+  /** Minimum trimmed HQ read length in bp below which QC warns on full-length Sanger reads (default: `100`). */
+  minHqLengthWarn?: number;
+}
+
+export interface ChromatogramQcReport {
+  fileName: string;
+  sampleName?: string;
+  /** Raw untrimmed called read length (`trace.sequence.length`). */
+  rawLength: number;
+  /** Provenance of quality scores used for Mott trimming (`native_phred`, `native_phred_snr_guarded`, `snr_estimated`, or `unscored`). */
+  qualitySource: ChromatogramQualitySource;
+  /** 0-indexed inclusive start of Mott high-quality window. */
+  hqStart: number;
+  /** 0-indexed exclusive end of Mott high-quality window. */
+  hqEnd: number;
+  /** High-quality trimmed read length (`hqEnd - hqStart`). */
+  trimmedLength: number;
+  /** High-quality trimmed nucleotide substring (`trace.sequence.slice(hqStart, hqEnd)`). */
+  trimmedSequence: string;
+  /** Fraction of raw bases retained inside the Mott HQ window (`0..1`). */
+  hqFraction: number;
+  /** Mean effective Phred score across the entire raw read (`0..rawLength`). */
+  meanPhredRaw: number;
+  /** Mean effective Phred score across the Mott HQ window (`hqStart..hqEnd`). */
+  meanPhredHq: number;
+  /** Median effective Phred score across the Mott HQ window. */
+  medianPhredHq: number;
+  /** Minimum effective Phred score inside the Mott HQ window. */
+  minPhredHq: number;
+  /** Count and fraction (`0..1`) of raw bases with effective Phred >= 20. */
+  q20Count: number;
+  q20Fraction: number;
+  /** Count and fraction (`0..1`) of raw bases with effective Phred >= 30. */
+  q30Count: number;
+  q30Fraction: number;
+  /** Fraction (`0..1`) of bases inside the Mott HQ window with effective Phred >= 20 and >= 30. */
+  hqQ20Fraction: number;
+  hqQ30Fraction: number;
+  /** Per-channel and read-wide fluorescence signal-to-noise diagnostics. */
+  snr: ChromatogramSnrDiagnostics;
+  /** Secondary-peak mixed-base and indel-decomposition diagnostics. */
+  mixedBases: {
+    evaluatedBases: number;
+    secondaryRatioThreshold: number;
+    totalCount: number;
+    hqCount: number;
+    mixedBaseFraction: number;
+    indelOnsetPosition: number | null;
+    calls: ChromatogramMixedBaseDiagnostic[];
+  };
+  /** Full-length sequence with IUPAC ambiguity codes (`R/Y/S/W/K/M`) substituted at high-confidence mixed-base peaks. */
+  iupacSequence: string;
+  /** Mott HQ window slice (`[hqStart, hqEnd)`) of `iupacSequence`. */
+  trimmedIupacSequence: string;
+  /** Structured chromatogram QC status (`"pass"`, `"warn"`, or `"fail"`). */
+  qcStatus: ChromatogramQcStatus;
+  /** Machine-readable diagnostic flag codes (e.g. `"LOW_SNR"`, `"MIXED_BASE_PEAKS_DETECTED"`, `"INDEL_TRACE_DECOMPOSITION"`). */
+  flags: string[];
+  /** Human-readable scientific QC warnings. */
+  warnings: string[];
+}
+
 export interface FastqRead {
   id: string;
   description?: string;

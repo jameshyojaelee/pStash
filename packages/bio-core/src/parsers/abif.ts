@@ -193,12 +193,20 @@ export function parseAb1(
   if (fwoEntry) {
     const fwoStr = decodeLatin1(getAbifEntryBytes(bytes, fwoEntry)).toUpperCase();
     if (fwoStr.length >= 4) {
-      channelOrder = [
-        toBaseChannel(fwoStr[0], "G"),
-        toBaseChannel(fwoStr[1], "A"),
-        toBaseChannel(fwoStr[2], "T"),
-        toBaseChannel(fwoStr[3], "C"),
-      ];
+      const fwoUpper = fwoStr.slice(0, 4).toUpperCase().split("");
+      const validBases = fwoUpper.every(
+        (c): c is BaseChannel => c === "A" || c === "C" || c === "G" || c === "T",
+      );
+      if (!validBases || new Set(fwoUpper).size !== 4) {
+        throw new Error(
+          `Invalid ABIF FWO_1 filter wheel order "${fwoStr.slice(0, 4)}": expected 4 distinct A/C/G/T channels`,
+        );
+      }
+      channelOrder = [fwoUpper[0], fwoUpper[1], fwoUpper[2], fwoUpper[3]];
+    } else if (fwoStr.trim().length > 0) {
+      throw new Error(
+        `Invalid ABIF FWO_1 filter wheel order "${fwoStr}": expected 4 A/C/G/T channels`,
+      );
     }
   }
 
@@ -282,17 +290,38 @@ export function parseAb1(
     traces.T.length
   );
 
+  const alphaIndices: number[] = [];
   let sequence = "";
-  const qualities: number[] = [];
-  const peakLocations: number[] = [];
-  const hasPeaks = rawPeakLocations.length > 0;
   for (let i = 0; i < rawSeq.length; i++) {
     const ch = rawSeq[i];
     if (/[A-Za-z]/.test(ch)) {
+      alphaIndices.push(i);
       sequence += ch.toUpperCase();
-      qualities.push(i < rawQualities.length ? rawQualities[i] : 0);
-      if (hasPeaks && i < rawPeakLocations.length) {
-        const rawPeak = rawPeakLocations[i];
+    }
+  }
+  const alphaCount = alphaIndices.length;
+  const qualities: number[] = new Array<number>(alphaCount);
+  const qualAlignedToAlpha = rawQualities.length === alphaCount;
+  const qualAlignedToRaw = rawQualities.length === rawSeq.length;
+  for (let bIdx = 0; bIdx < alphaCount; bIdx++) {
+    if (qualAlignedToAlpha) {
+      qualities[bIdx] = rawQualities[bIdx];
+    } else if (qualAlignedToRaw) {
+      qualities[bIdx] = rawQualities[alphaIndices[bIdx]];
+    } else {
+      qualities[bIdx] = bIdx < rawQualities.length ? rawQualities[bIdx] : 0;
+    }
+  }
+
+  const peakLocations: number[] = [];
+  if (rawPeakLocations.length > 0 && alphaCount > 0) {
+    const peakAlignedToAlpha = rawPeakLocations.length === alphaCount;
+    const peakAlignedToRaw = rawPeakLocations.length === rawSeq.length;
+    if (peakAlignedToAlpha || peakAlignedToRaw) {
+      for (let bIdx = 0; bIdx < alphaCount; bIdx++) {
+        const rawPeak = peakAlignedToAlpha
+          ? rawPeakLocations[bIdx]
+          : rawPeakLocations[alphaIndices[bIdx]];
         const clampedPeak =
           maxTraceLen > 0
             ? Math.max(0, Math.min(maxTraceLen - 1, rawPeak))
@@ -300,10 +329,6 @@ export function parseAb1(
         peakLocations.push(clampedPeak);
       }
     }
-  }
-  // Enforce 1:1 base-to-peak invariant: drop misaligned/truncated PLOC instead of returning partial array
-  if (peakLocations.length !== sequence.length) {
-    peakLocations.length = 0;
   }
 
   // Sample name: SMPL1
@@ -443,9 +468,9 @@ export function parseScf(
     // prob_A[numBases] (u8), prob_C[numBases] (u8), prob_G[numBases] (u8), prob_T[numBases] (u8)
     // bases[numBases] (ASCII u8)
     let bPos = basesOffset;
-    const peakLocations = new Array<number>(numBases);
+    const rawPeaks = new Array<number>(numBases);
     for (let i = 0; i < numBases; i++) {
-      peakLocations[i] = view.getUint32(bPos, false);
+      rawPeaks[i] = view.getUint32(bPos, false);
       bPos += 4;
     }
     const probA = bytes.subarray(bPos, bPos + numBases);
@@ -456,16 +481,26 @@ export function parseScf(
     bPos += numBases;
     const probT = bytes.subarray(bPos, bPos + numBases);
     bPos += numBases;
-    const sequence = decodeLatin1(bytes, bPos, bPos + numBases).toUpperCase();
+    const rawSeq = decodeLatin1(bytes, bPos, bPos + numBases);
 
-    const qualities = new Array<number>(numBases);
+    let sequence = "";
+    const peakLocations: number[] = [];
+    const qualities: number[] = [];
     for (let i = 0; i < numBases; i++) {
-      const b = sequence[i];
-      if (b === "A") qualities[i] = probA[i];
-      else if (b === "C") qualities[i] = probC[i];
-      else if (b === "G") qualities[i] = probG[i];
-      else if (b === "T") qualities[i] = probT[i];
-      else qualities[i] = Math.max(probA[i], probC[i], probG[i], probT[i]);
+      const ch = rawSeq[i];
+      if (!/[A-Za-z]/.test(ch)) continue;
+      const b = ch.toUpperCase();
+      sequence += b;
+      const clampedPeak =
+        numSamples > 0
+          ? Math.max(0, Math.min(numSamples - 1, rawPeaks[i]))
+          : 0;
+      peakLocations.push(clampedPeak);
+      if (b === "A") qualities.push(probA[i]);
+      else if (b === "C") qualities.push(probC[i]);
+      else if (b === "G") qualities.push(probG[i]);
+      else if (b === "T") qualities.push(probT[i]);
+      else qualities.push(Math.max(probA[i], probC[i], probG[i], probT[i]));
     }
 
     const sampleName = extractScfSampleName(bytes, commentsOffset, commentsSize);
@@ -499,24 +534,29 @@ export function parseScf(
   }
 
   // v2 bases: 12 bytes per base record
-  const peakLocations = new Array<number>(numBases);
-  const qualities = new Array<number>(numBases);
+  const peakLocations: number[] = [];
+  const qualities: number[] = [];
   let seq = "";
   let bPos = basesOffset;
   for (let i = 0; i < numBases; i++) {
-    peakLocations[i] = view.getUint32(bPos, false);
+    const rawPeak = view.getUint32(bPos, false);
     const pA = bytes[bPos + 4];
     const pC = bytes[bPos + 5];
     const pG = bytes[bPos + 6];
     const pT = bytes[bPos + 7];
-    const base = String.fromCharCode(bytes[bPos + 8]).toUpperCase();
-    seq += base;
-    if (base === "A") qualities[i] = pA;
-    else if (base === "C") qualities[i] = pC;
-    else if (base === "G") qualities[i] = pG;
-    else if (base === "T") qualities[i] = pT;
-    else qualities[i] = Math.max(pA, pC, pG, pT);
+    const rawCh = String.fromCharCode(bytes[bPos + 8]);
     bPos += 12;
+    if (!/[A-Za-z]/.test(rawCh)) continue;
+    const base = rawCh.toUpperCase();
+    seq += base;
+    peakLocations.push(
+      numSamples > 0 ? Math.max(0, Math.min(numSamples - 1, rawPeak)) : 0,
+    );
+    if (base === "A") qualities.push(pA);
+    else if (base === "C") qualities.push(pC);
+    else if (base === "G") qualities.push(pG);
+    else if (base === "T") qualities.push(pT);
+    else qualities.push(Math.max(pA, pC, pG, pT));
   }
 
   const sampleName = extractScfSampleName(bytes, commentsOffset, commentsSize);
@@ -613,7 +653,11 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       buf = inflateZlib(buf.subarray(5), MAX_TRACE_ALLOC_BYTES);
     } else if (fmt === 64) {
       // DELTA1 (8-bit): [64][level: u8][data...]
+      if (buf.length < 2) throw new Error("Truncated ZTR DELTA1 chunk");
       const level = buf[1];
+      if (level < 1 || level > 3) {
+        throw new Error(`Invalid ZTR DELTA1 level ${level} (expected 1..3)`);
+      }
       const data = buf.subarray(2).slice();
       for (let pass = 0; pass < level; pass++) {
         for (let i = 1; i < data.length; i++) {
@@ -623,7 +667,13 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       buf = data;
     } else if (fmt === 65) {
       // DELTA2 (16-bit BE): [65][level: u8][data...]
+      if (buf.length < 2 || (buf.length - 2) % 2 !== 0) {
+        throw new Error("Truncated or unaligned ZTR DELTA2 chunk");
+      }
       const level = buf[1];
+      if (level < 1 || level > 3) {
+        throw new Error(`Invalid ZTR DELTA2 level ${level} (expected 1..3)`);
+      }
       const data = buf.subarray(2).slice();
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const count = Math.floor(data.length / 2);
@@ -638,7 +688,13 @@ function decodeZtrFilterChain(payload: Uint8Array): Uint8Array {
       buf = data;
     } else if (fmt === 66) {
       // DELTA4 (32-bit BE): [66][level: u8][pad: 2B][data...]
+      if (buf.length < 4 || (buf.length - 4) % 4 !== 0) {
+        throw new Error("Truncated or unaligned ZTR DELTA4 chunk");
+      }
       const level = buf[1];
+      if (level < 1 || level > 3) {
+        throw new Error(`Invalid ZTR DELTA4 level ${level} (expected 1..3)`);
+      }
       const data = buf.subarray(4).slice();
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       const count = Math.floor(data.length / 4);

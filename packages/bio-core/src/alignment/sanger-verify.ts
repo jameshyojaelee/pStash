@@ -12,6 +12,11 @@ import type {
   Ab1TraceData,
   AlignmentOptions,
   BaseChannel,
+  ChromatogramMixedBaseDiagnostic,
+  ChromatogramQcOptions,
+  ChromatogramQcReport,
+  ChromatogramQcStatus,
+  ChromatogramQualitySource,
   MixedPeakCall,
   MixedPeakSummary,
   TargetInterval,
@@ -134,6 +139,463 @@ const MIXED_PAIR_TO_IUPAC: Readonly<Record<string, string>> = {
 function pairToIupac(b1: BaseChannel, b2: BaseChannel): string {
   const key = b1 < b2 ? `${b1}${b2}` : `${b2}${b1}`;
   return MIXED_PAIR_TO_IUPAC[key] ?? "N";
+}
+
+function roundMetric(val: number, digits = 4): number {
+  if (!Number.isFinite(val)) return 0;
+  const factor = Math.pow(10, digits);
+  return Math.round(val * factor) / factor;
+}
+
+function computeQuantileSorted(sorted: readonly number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0];
+  const pos = Math.max(0, Math.min(1, q)) * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(sorted.length - 1, lo + 1);
+  const frac = pos - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+/**
+ * Estimate a robust baseline fluorescence noise floor (RFU, floored at `1.0`) for a single dye channel
+ * using the lower-half inter-peak sample distribution (`median(lowHalf) + 1.4826 * MAD(lowHalf)`,
+ * falling back to `max(1.0, p25)` on constant synthetic baselines).
+ */
+function estimateChannelNoiseFloor(samples: readonly number[]): number {
+  if (!samples || samples.length === 0) return 1.0;
+  const stride = samples.length > 8192 ? Math.ceil(samples.length / 4096) : 1;
+  const sub: number[] = [];
+  for (let i = 0; i < samples.length; i += stride) {
+    const v = samples[i];
+    if (Number.isFinite(v)) sub.push(Math.max(0, v));
+  }
+  if (sub.length === 0) return 1.0;
+  sub.sort((a, b) => a - b);
+  const lowerHalf = sub.slice(0, Math.max(1, Math.ceil(sub.length * 0.6)));
+  const med = computeQuantileSorted(lowerHalf, 0.5);
+  const absDevs = lowerHalf.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
+  const madSigma = 1.4826 * computeQuantileSorted(absDevs, 0.5);
+  // Combine baseline level and MAD scatter so both realistic Gaussian noise and synthetic constant-baseline traces yield physical SNR
+  return Math.max(1.0, med + madSigma);
+}
+
+/**
+ * Comprehensive Sanger chromatogram QC engine:
+ * - Estimates 4-channel baseline noise floors and per-base / per-channel signal-to-noise ratio (SNR)
+ * - Computes empirical SNR + peak-purity Phred scores for unscored traces and guards Mott HQ trimming against low-SNR 5'/3' trace decay
+ * - Computes Mott HQ window (`[hqStart, hqEnd)`), Q20/Q30 fractions, secondary-peak mixed-base classifications, and IUPAC consensus sequences
+ */
+export function analyzeChromatogramQc(
+  trace: Ab1TraceData,
+  options: ChromatogramQcOptions = {},
+): ChromatogramQcReport {
+  const errorProbCutoff =
+    options.phredCutoff !== undefined
+      ? Math.pow(10, -Math.max(1, options.phredCutoff) / 10)
+      : (options.errorProbCutoff ?? 0.05);
+  if (!Number.isFinite(errorProbCutoff) || errorProbCutoff <= 0 || errorProbCutoff >= 1) {
+    throw new RangeError(
+      `Invalid errorProbCutoff (${String(errorProbCutoff)}): expected finite probability in (0, 1)`,
+    );
+  }
+  const secondaryRatioThreshold = options.secondaryRatioThreshold ?? 0.25;
+  if (
+    !Number.isFinite(secondaryRatioThreshold) ||
+    secondaryRatioThreshold <= 0 ||
+    secondaryRatioThreshold > 1
+  ) {
+    throw new RangeError(
+      `Invalid secondaryRatioThreshold (${String(secondaryRatioThreshold)}): expected finite ratio in (0, 1]`,
+    );
+  }
+  const lowSnrThreshold = options.lowSnrThreshold ?? 5.0;
+  if (!Number.isFinite(lowSnrThreshold) || lowSnrThreshold <= 0) {
+    throw new RangeError(
+      `Invalid lowSnrThreshold (${String(lowSnrThreshold)}): expected finite positive number`,
+    );
+  }
+  const penalizeLowSnrInTrim = options.penalizeLowSnrInTrim ?? true;
+  const minHqLengthFail = options.minHqLengthFail ?? 25;
+  const minHqLengthWarn = options.minHqLengthWarn ?? 100;
+
+  const seq = trace.sequence.toUpperCase();
+  const rawLength = seq.length;
+
+  const maxTraceSamples = Math.max(
+    trace.traces.A?.length ?? 0,
+    trace.traces.C?.length ?? 0,
+    trace.traces.G?.length ?? 0,
+    trace.traces.T?.length ?? 0,
+  );
+  const hasWaveforms =
+    rawLength > 0 &&
+    maxTraceSamples > 0 &&
+    trace.peakLocations.length >= rawLength;
+
+  const channelNoiseFloor: Record<BaseChannel, number> = {
+    A: roundMetric(estimateChannelNoiseFloor(trace.traces.A ?? []), 2),
+    C: roundMetric(estimateChannelNoiseFloor(trace.traces.C ?? []), 2),
+    G: roundMetric(estimateChannelNoiseFloor(trace.traces.G ?? []), 2),
+    T: roundMetric(estimateChannelNoiseFloor(trace.traces.T ?? []), 2),
+  };
+
+  const perBaseSnr = new Array<number>(rawLength).fill(0);
+  const perBaseTertiaryRatio = new Array<number>(rawLength).fill(0);
+  const snrDerivedQualities = new Array<number>(rawLength).fill(0);
+  const perChannelSnrLists: Record<BaseChannel, number[]> = {
+    A: [],
+    C: [],
+    G: [],
+    T: [],
+  };
+
+  if (hasWaveforms) {
+    for (let i = 0; i < rawLength; i++) {
+      const p = trace.peakLocations[i];
+      const lo = Math.max(0, p - 2);
+      const hi = Math.min(maxTraceSamples - 1, p + 2);
+      const heights: Array<{ ch: BaseChannel; h: number }> = [];
+      for (const ch of BASE_CHANNELS) {
+        const arr = trace.traces[ch];
+        let maxH = 0;
+        if (arr && arr.length > 0) {
+          const clampHi = Math.min(arr.length - 1, hi);
+          for (let s = Math.min(lo, clampHi); s <= clampHi; s++) {
+            if (arr[s] > maxH) maxH = arr[s];
+          }
+        }
+        heights.push({ ch, h: Math.max(0, maxH) });
+      }
+      heights.sort((a, b) => b.h - a.h);
+      const primary = heights[0];
+      const tertiary = heights[2];
+      const noise = channelNoiseFloor[primary.ch] || 1.0;
+      const snr = primary.h / noise;
+      const tertiaryRatio = primary.h > 0 ? tertiary.h / primary.h : 1;
+
+      perBaseSnr[i] = snr;
+      perBaseTertiaryRatio[i] = tertiaryRatio;
+
+      const calledCh = seq[i] as BaseChannel;
+      if (calledCh === "A" || calledCh === "C" || calledCh === "G" || calledCh === "T") {
+        const calledEntry = heights.find((x) => x.ch === calledCh) ?? primary;
+        const calledSnr = calledEntry.h / (channelNoiseFloor[calledCh] || 1.0);
+        perChannelSnrLists[calledCh].push(calledSnr);
+      }
+
+      // Empirical SNR + multi-channel background noise -> Phred conversion:
+      // Clean high-SNR peaks (or clean 2-channel heterozygous peaks with low 3rd-channel background)
+      // achieve Q30-Q50, whereas low-SNR (< lowSnrThreshold) or 3/4-channel noisy regions drop below Q13.
+      const snrErr = 1 / (1 + Math.pow(Math.max(0, snr) / 1.6, 2.4));
+      const bgNoiseErr = tertiaryRatio > 0.12 ? Math.min(0.8, Math.pow(tertiaryRatio, 1.5)) : 0;
+      const totalErr = Math.min(0.95, Math.max(1e-5, snrErr + bgNoiseErr));
+      snrDerivedQualities[i] = Math.max(0, Math.min(60, Math.round(-10 * Math.log10(totalErr))));
+    }
+  }
+
+  const hasNativeQualities =
+    trace.qualities.length >= rawLength &&
+    rawLength > 0 &&
+    trace.qualities.some((q) => q > 0);
+
+  let qualitySource: ChromatogramQualitySource;
+  const effectiveQualities = new Array<number>(rawLength).fill(0);
+  if (rawLength === 0) {
+    qualitySource = "unscored";
+  } else if (hasNativeQualities) {
+    let snrGuardedAny = false;
+    for (let i = 0; i < rawLength; i++) {
+      const nativeQ = Math.max(0, trace.qualities[i] ?? 0);
+      if (hasWaveforms && penalizeLowSnrInTrim && perBaseSnr[i] < lowSnrThreshold) {
+        const guarded = Math.min(nativeQ, snrDerivedQualities[i]);
+        if (guarded < nativeQ) snrGuardedAny = true;
+        effectiveQualities[i] = guarded;
+      } else {
+        effectiveQualities[i] = nativeQ;
+      }
+    }
+    qualitySource = snrGuardedAny ? "native_phred_snr_guarded" : "native_phred";
+  } else if (hasWaveforms) {
+    qualitySource = "snr_estimated";
+    for (let i = 0; i < rawLength; i++) {
+      effectiveQualities[i] = snrDerivedQualities[i];
+    }
+  } else {
+    qualitySource = "unscored";
+  }
+
+  // Mott HQ window: note that if qualitySource !== "unscored" and all bases are terrible (all 0),
+  // Mott HQ window is empty [0, 0), whereas truly unscored (no PCON & no waveform) retains [0, rawLength).
+  let hqStart = 0;
+  let hqEnd = 0;
+  if (rawLength > 0) {
+    if (qualitySource === "unscored") {
+      hqStart = 0;
+      hqEnd = rawLength;
+    } else if (effectiveQualities.every((q) => q === 0)) {
+      hqStart = 0;
+      hqEnd = 0;
+    } else {
+      const mott = trimByMottQuality(effectiveQualities, errorProbCutoff);
+      hqStart = mott.trimStart;
+      hqEnd = mott.trimEnd;
+    }
+  }
+  const trimmedLength = Math.max(0, hqEnd - hqStart);
+  const trimmedSequence = seq.slice(hqStart, hqEnd);
+  const hqFraction = rawLength > 0 ? roundMetric(trimmedLength / rawLength, 4) : 0;
+
+  let rawQSum = 0;
+  let q20Count = 0;
+  let q30Count = 0;
+  for (let i = 0; i < rawLength; i++) {
+    const q = effectiveQualities[i];
+    rawQSum += q;
+    if (q >= 20) q20Count++;
+    if (q >= 30) q30Count++;
+  }
+  const meanPhredRaw = rawLength > 0 ? roundMetric(rawQSum / rawLength, 2) : 0;
+  const q20Fraction = rawLength > 0 ? roundMetric(q20Count / rawLength, 4) : 0;
+  const q30Fraction = rawLength > 0 ? roundMetric(q30Count / rawLength, 4) : 0;
+
+  let hqQSum = 0;
+  let hqQ20 = 0;
+  let hqQ30 = 0;
+  const hqQuals: number[] = [];
+  for (let i = hqStart; i < hqEnd; i++) {
+    const q = effectiveQualities[i];
+    hqQSum += q;
+    hqQuals.push(q);
+    if (q >= 20) hqQ20++;
+    if (q >= 30) hqQ30++;
+  }
+  hqQuals.sort((a, b) => a - b);
+  const meanPhredHq = trimmedLength > 0 ? roundMetric(hqQSum / trimmedLength, 2) : 0;
+  const medianPhredHq = trimmedLength > 0 ? roundMetric(computeQuantileSorted(hqQuals, 0.5), 2) : 0;
+  const minPhredHq = trimmedLength > 0 ? hqQuals[0] : 0;
+  const hqQ20Fraction = trimmedLength > 0 ? roundMetric(hqQ20 / trimmedLength, 4) : 0;
+  const hqQ30Fraction = trimmedLength > 0 ? roundMetric(hqQ30 / trimmedLength, 4) : 0;
+
+  // SNR summary statistics
+  let meanSnr = 0;
+  let medianSnr = 0;
+  let p10Snr = 0;
+  let lowSnrBaseCount = 0;
+  const perChannelSnr: Record<BaseChannel, number | null> = {
+    A: null,
+    C: null,
+    G: null,
+    T: null,
+  };
+  if (hasWaveforms) {
+    const sortedSnr = [...perBaseSnr].sort((a, b) => a - b);
+    const snrSum = perBaseSnr.reduce((acc, v) => acc + v, 0);
+    meanSnr = roundMetric(snrSum / rawLength, 2);
+    medianSnr = roundMetric(computeQuantileSorted(sortedSnr, 0.5), 2);
+    p10Snr = roundMetric(computeQuantileSorted(sortedSnr, 0.1), 2);
+    lowSnrBaseCount = perBaseSnr.filter((s) => s < lowSnrThreshold).length;
+    for (const ch of BASE_CHANNELS) {
+      const list = perChannelSnrLists[ch];
+      if (list.length > 0) {
+        const sortedCh = [...list].sort((a, b) => a - b);
+        perChannelSnr[ch] = roundMetric(computeQuantileSorted(sortedCh, 0.5), 2);
+      }
+    }
+  }
+  const lowSnrFraction =
+    hasWaveforms && rawLength > 0 ? roundMetric(lowSnrBaseCount / rawLength, 4) : 0;
+
+  // Secondary-peak mixed-base diagnostics across the full trace + HQ classification
+  const fullMixed = hasWaveforms
+    ? detectMixedPeaks(trace, {
+        secondaryRatioThreshold,
+        minPhred: options.minMixedPeakPhred ?? 0,
+        trimStart: 0,
+        trimEnd: rawLength,
+      })
+    : {
+        peaks: [],
+        indelOnsetPosition: null,
+        indelOnsetReadPos: null,
+        mixedPeakRate: 0,
+        evaluatedBases: 0,
+      };
+
+  const hqMixedSummary =
+    hasWaveforms && trimmedLength > 0
+      ? detectMixedPeaks(trace, {
+          secondaryRatioThreshold,
+          minPhred: options.minMixedPeakPhred ?? 0,
+          trimStart: hqStart,
+          trimEnd: hqEnd,
+        })
+      : null;
+
+  const diagnosticCalls: ChromatogramMixedBaseDiagnostic[] = fullMixed.peaks.map((call) => {
+    const inHqWindow = call.readPos >= hqStart && call.readPos < hqEnd;
+    const snr = roundMetric(perBaseSnr[call.readPos] ?? 0, 2);
+    const tertiaryRatio = roundMetric(perBaseTertiaryRatio[call.readPos] ?? 0, 4);
+    const isCleanHeterozygous =
+      inHqWindow && snr >= lowSnrThreshold && tertiaryRatio < 0.2;
+    return {
+      ...call,
+      inHqWindow,
+      snr,
+      tertiaryRatio,
+      classification: isCleanHeterozygous
+        ? "heterozygous_candidate"
+        : "background_artifact",
+    };
+  });
+
+  const hqCalls = diagnosticCalls.filter((c) => c.inHqWindow);
+  const heteroCandidates = diagnosticCalls.filter(
+    (c) => c.classification === "heterozygous_candidate",
+  );
+
+  // Build IUPAC consensus sequence substituting clean mixed-base calls (and HQ mixed calls)
+  const seqChars = seq.split("");
+  for (const call of diagnosticCalls) {
+    if (call.classification === "heterozygous_candidate" || (call.inHqWindow && !hasWaveforms)) {
+      seqChars[call.readPos] = call.iupacCode;
+    }
+  }
+  const iupacSequence = seqChars.join("");
+  const trimmedIupacSequence = iupacSequence.slice(hqStart, hqEnd);
+
+  const indelOnsetPosition =
+    hqMixedSummary?.indelOnsetPosition ?? fullMixed.indelOnsetPosition;
+  const mixedBaseFraction =
+    trimmedLength > 0
+      ? roundMetric(hqCalls.length / trimmedLength, 4)
+      : fullMixed.evaluatedBases > 0
+        ? roundMetric(diagnosticCalls.length / fullMixed.evaluatedBases, 4)
+        : 0;
+
+  // Structured QC verdict, machine flags, and scientific warnings
+  const flags: string[] = [];
+  const warnings: string[] = [];
+  let qcStatus: ChromatogramQcStatus = "pass";
+  const escalate = (next: ChromatogramQcStatus): void => {
+    if (next === "fail") qcStatus = "fail";
+    else if (next === "warn" && qcStatus === "pass") qcStatus = "warn";
+  };
+
+  if (rawLength === 0) {
+    flags.push("EMPTY_TRACE_SEQUENCE");
+    warnings.push("Chromatogram contains 0 called bases.");
+    escalate("fail");
+  } else {
+    if (trimmedLength === 0 || (rawLength >= minHqLengthFail && trimmedLength < minHqLengthFail)) {
+      flags.push("INSUFFICIENT_HQ_LENGTH");
+      warnings.push(
+        `Mott high-quality window length (${trimmedLength} bp) is below minimum threshold (${minHqLengthFail} bp).`,
+      );
+      escalate("fail");
+    } else if (rawLength >= minHqLengthWarn && trimmedLength < minHqLengthWarn) {
+      flags.push("SHORT_HQ_WINDOW");
+      warnings.push(
+        `Mott high-quality window (${trimmedLength} / ${rawLength} bp, ${(hqFraction * 100).toFixed(1)}%) is shorter than recommended ${minHqLengthWarn} bp.`,
+      );
+      escalate("warn");
+    } else if (rawLength >= 60 && hqFraction < 0.5) {
+      flags.push("LOW_HQ_FRACTION");
+      warnings.push(
+        `Only ${(hqFraction * 100).toFixed(1)}% of raw bases pass Mott quality trimming ([${hqStart}, ${hqEnd})).`,
+      );
+      escalate("warn");
+    }
+
+    if (hasWaveforms) {
+      if (medianSnr < Math.min(3.0, lowSnrThreshold * 0.6)) {
+        flags.push("CRITICAL_LOW_SNR");
+        warnings.push(
+          `Trace median SNR (${medianSnr.toFixed(2)}) indicates severe signal dropout or failed sequencing reaction.`,
+        );
+        escalate("fail");
+      } else if (medianSnr < Math.max(8.0, lowSnrThreshold) || lowSnrFraction > 0.35) {
+        flags.push("LOW_SNR");
+        warnings.push(
+          `Elevated low-SNR trace bases (${(lowSnrFraction * 100).toFixed(1)}% below SNR ${lowSnrThreshold}; median SNR ${medianSnr.toFixed(2)}).`,
+        );
+        escalate("warn");
+      }
+    }
+
+    if (qualitySource !== "unscored" && trimmedLength > 0) {
+      if (meanPhredHq < 15) {
+        flags.push("LOW_HQ_PHRED");
+        warnings.push(`Mean HQ Phred score (${meanPhredHq.toFixed(1)}) is below Q15.`);
+        escalate("fail");
+      } else if (meanPhredHq < 25) {
+        flags.push("MODERATE_HQ_PHRED");
+        warnings.push(`Mean HQ Phred score (${meanPhredHq.toFixed(1)}) is below Q25.`);
+        escalate("warn");
+      }
+    }
+
+    if (indelOnsetPosition !== null) {
+      flags.push("INDEL_TRACE_DECOMPOSITION");
+      warnings.push(
+        `Sustained mixed-peak trace decomposition detected starting at base index ${indelOnsetPosition} (likely heterozygous indel or mixed frame shift).`,
+      );
+      escalate("warn");
+    } else if (heteroCandidates.length > 0) {
+      flags.push("MIXED_BASE_PEAKS_DETECTED");
+      warnings.push(
+        `Detected ${heteroCandidates.length} high-confidence secondary-peak mixed base(s) inside HQ window (mixed template, co-isolated colony, or heterozygous locus).`,
+      );
+      escalate("warn");
+    }
+  }
+
+  return {
+    fileName: trace.fileName,
+    ...(trace.sampleName ? { sampleName: trace.sampleName } : {}),
+    rawLength,
+    qualitySource,
+    hqStart,
+    hqEnd,
+    trimmedLength,
+    trimmedSequence,
+    hqFraction,
+    meanPhredRaw,
+    meanPhredHq,
+    medianPhredHq,
+    minPhredHq,
+    q20Count,
+    q20Fraction,
+    q30Count,
+    q30Fraction,
+    hqQ20Fraction,
+    hqQ30Fraction,
+    snr: {
+      available: hasWaveforms,
+      meanSnr,
+      medianSnr,
+      p10Snr,
+      lowSnrThreshold,
+      lowSnrBaseCount,
+      lowSnrFraction,
+      channelNoiseFloor,
+      perChannelSnr,
+    },
+    mixedBases: {
+      evaluatedBases: trimmedLength > 0 ? trimmedLength : fullMixed.evaluatedBases,
+      secondaryRatioThreshold,
+      totalCount: diagnosticCalls.length,
+      hqCount: hqCalls.length,
+      mixedBaseFraction,
+      indelOnsetPosition,
+      calls: diagnosticCalls,
+    },
+    iupacSequence,
+    trimmedIupacSequence,
+    qcStatus,
+    flags,
+    warnings,
+  };
 }
 
 /**

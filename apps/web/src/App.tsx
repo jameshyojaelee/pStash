@@ -92,7 +92,10 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (offline) void getTauriInvoke()?.("oauth_pkce_cancel").catch(() => {});
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    void invoke("set_strict_offline", { enabled: offline }).catch(() => {});
+    if (offline) void invoke("oauth_pkce_cancel").catch(() => {});
   }, [offline]);
 
   const constructs = useWorkbenchStore((s) => s.constructs);

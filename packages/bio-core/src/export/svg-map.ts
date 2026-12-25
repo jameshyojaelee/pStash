@@ -517,7 +517,7 @@ export function exportCircularMapSvg(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
   );
   svg.push(
-    `  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`,
+    `  <style>text { font-family: ${fontSans}; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`,
   );
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
 
@@ -851,7 +851,7 @@ export function exportLinearMapSvg(
   svg.push(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
   );
-  svg.push(`  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
+  svg.push(`  <style>text { font-family: ${fontSans}; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
 
   // Header
@@ -1033,19 +1033,11 @@ export function exportGelSvg(
   svg.push(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}">`,
   );
-  svg.push(`  <style>text { font-family: ${fontSans}; user-select: none; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
+  svg.push(`  <style>text { font-family: ${fontSans}; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
+  // Outer canvas & gel slab (uses pure vector halo instead of <filter> for strict osi-core SVG firewall compatibility)
   if (themeKey === "dark") {
-    svg.push(
-      `  <defs>`,
-      `    <filter id="gel-glow" x="-20%" y="-40%" width="140%" height="180%">`,
-      `      <feGaussianBlur stdDeviation="2.0" result="blur" />`,
-      `      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>`,
-      `    </filter>`,
-      `  </defs>`,
-    );
+    svg.push(`  <defs><g id="gel-glow" /></defs>`);
   }
-
-  // Outer canvas & gel slab
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
   svg.push(
     `  <text x="${gelLeft}" y="${headerY}" font-size="14" font-weight="700" fill="${t.textPrimary}">${escapeXml(options.title ?? "Virtual Agarose Gel Electrophoresis")}</text>`,
@@ -1074,10 +1066,18 @@ export function exportGelSvg(
       const bandH = band.isReferenceBand ? 4.4 : 3.0;
       const opacity = Math.max(0.2, Math.min(1.0, band.intensity));
       const fill = band.isReferenceBand ? t.refBandColor : t.bandColor;
-      const filterAttr = themeKey === "dark" ? ' filter="url(#gel-glow)"' : "";
+
+      if (themeKey === "dark") {
+        const haloPadX = 1.6;
+        const haloPadY = 2.0;
+        const haloOpacity = Math.min(0.32, opacity * 0.28);
+        svg.push(
+          `    <g class="gel-glow" data-effect="gel-glow"><rect x="${(wellX - haloPadX).toFixed(1)}" y="${(y - bandH / 2 - haloPadY).toFixed(1)}" width="${(bandW + haloPadX * 2).toFixed(1)}" height="${(bandH + haloPadY * 2).toFixed(1)}" rx="2.4" fill="${fill}" fill-opacity="${haloOpacity.toFixed(2)}" /></g>`,
+        );
+      }
 
       svg.push(
-        `    <rect x="${wellX.toFixed(1)}" y="${(y - bandH / 2).toFixed(1)}" width="${bandW.toFixed(1)}" height="${bandH}" rx="1.2" fill="${fill}" fill-opacity="${opacity.toFixed(2)}"${filterAttr}><title>${escapeXml(band.label ?? fmtBp(band.sizeBp))} (${band.sizeBp} bp)</title></rect>`,
+        `    <rect x="${wellX.toFixed(1)}" y="${(y - bandH / 2).toFixed(1)}" width="${bandW.toFixed(1)}" height="${bandH}" rx="1.2" fill="${fill}" fill-opacity="${opacity.toFixed(2)}"><title>${escapeXml(band.label ?? fmtBp(band.sizeBp))} (${band.sizeBp} bp)</title></rect>`,
       );
     }
     svg.push(`  </g>`);

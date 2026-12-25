@@ -312,7 +312,9 @@ async fn fetch_release_payload_from_url(
 #[tauri::command]
 pub async fn check_for_updates(
     http_state: State<'_, crate::integrations::IntegrationHttpClient>,
+    offline_state: State<'_, crate::StrictOfflineState>,
 ) -> Result<UpdateCheckResult, String> {
+    offline_state.require_online("check_for_updates")?;
     let client = http_state.client();
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let platform = current_platform().to_string();
@@ -372,7 +374,12 @@ pub async fn check_for_updates(
 
 /// Open a verified `https://github.com/jameshyojaelee/pStash/...` release or installer URL in the default browser.
 #[tauri::command]
-pub fn open_release_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+pub fn open_release_url(
+    app: tauri::AppHandle,
+    offline_state: State<'_, crate::StrictOfflineState>,
+    url: String,
+) -> Result<(), String> {
+    offline_state.require_online("open_release_url")?;
     if !is_allowed_release_url(&url) {
         return Err("Refusing to open non-pStash GitHub release URL".to_string());
     }

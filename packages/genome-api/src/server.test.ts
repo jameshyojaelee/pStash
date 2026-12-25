@@ -486,4 +486,54 @@ describe("@pstash/genome-api HTTP microservice", () => {
     const shortJson = (await shortSpacerRes.json()) as { error: string };
     expect(shortJson.error).toMatch(/20-nt/i);
   });
+
+  it("Loop 8 (P2-PS2-2): sets headersTimeout/requestTimeout, rejects duplicate Origin headers (403), and aborts oversized 413 bodies", async () => {
+    const genomesDir = makeTempDir("pstash-genomes-l8-");
+    const srv = await createGenomeApiServer({
+      port: 0,
+      genomesDir,
+      maxBodyBytes: 256,
+    });
+    activeServers.push(srv);
+
+    expect(srv.server.headersTimeout).toBe(10_000);
+    expect(srv.server.requestTimeout).toBe(60_000);
+
+    // Oversized body (>256 bytes) -> 413
+    const hugeRes = await fetch(`${srv.url}/v1/offtargets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        genomeId: "inline",
+        fastaText: `>chr1\n${"ACGT".repeat(200)}`,
+        guides: [{ id: "g1", spacer }],
+      }),
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // Duplicate Origin header -> 403
+    const httpMod = await import("node:http");
+    const dupOriginStatus = await new Promise<number>((resolve, reject) => {
+      const req = httpMod.request(
+        {
+          host: "127.0.0.1",
+          port: srv.port,
+          path: "/health",
+          method: "GET",
+          headers: [
+            ["Host", `127.0.0.1:${srv.port}`],
+            ["Origin", "http://127.0.0.1:5173"],
+            ["Origin", "https://evil.example.com"],
+          ] as unknown as import("node:http").OutgoingHttpHeaders,
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(dupOriginStatus).toBe(403);
+  });
 });

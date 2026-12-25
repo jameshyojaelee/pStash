@@ -51,6 +51,9 @@ import { inflateRaw, inflateZlib } from "./zip";
 
 const SNAPGENE_MAGIC = "SnapGene";
 const ECOKI_TAG = "methylation:ecoKI";
+const MAX_SNAPGENE_PACKETS = 10_000;
+const MAX_SNAPGENE_PACKET_INFLATE_BYTES = 64 * 1024 * 1024; // 64 MiB per compressed packet
+const MAX_SNAPGENE_TOTAL_BYTES = 128 * 1024 * 1024; // 128 MiB cumulative decoded/preserved packet budget
 
 // Packet IDs that pStash regenerates on write (note: 0x01 Compressed DNA is NOT regenerated so unknown 0x01 payloads are preserved verbatim)
 const REGENERATED_PACKETS = new Set<number>([
@@ -110,7 +113,7 @@ export interface SnapGeneCommonFeature {
 // ============================================================================
 
 function parseXmlAttrs(attrString: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
+  const attrs: Record<string, string> = Object.create(null) as Record<string, string>;
   const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(attrString)) !== null) {
@@ -374,7 +377,7 @@ function decodeFeaturesXml(
     }
 
     // Qualifiers (<Q name="..."><V text="..." | int="..."/></Q>)
-    const qualifiers: Record<string, string[]> = {};
+    const qualifiers: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
     const qEls = extractTopLevelElements(el.body, "Q");
     for (const qEl of qEls) {
       const rawQName = qEl.attrs.name;
@@ -398,15 +401,17 @@ function decodeFeaturesXml(
         }
       }
       if (values.length > 0) {
-        if (!qualifiers[qName]) qualifiers[qName] = [];
+        if (!Object.hasOwn(qualifiers, qName)) qualifiers[qName] = [];
         qualifiers[qName].push(...values);
       }
     }
 
-    const rawNote = qualifiers.note?.[0];
+    const rawNote = Object.hasOwn(qualifiers, "note") ? qualifiers.note?.[0] : undefined;
     const notes = rawNote ? stripHtmlTags(rawNote) : undefined;
-    const label = qualifiers.label?.[0];
-    const translTableStr = qualifiers.transl_table?.[0];
+    const label = Object.hasOwn(qualifiers, "label") ? qualifiers.label?.[0] : undefined;
+    const translTableStr = Object.hasOwn(qualifiers, "transl_table")
+      ? qualifiers.transl_table?.[0]
+      : undefined;
     const translationTable = translTableStr ? parseInt(translTableStr, 10) : undefined;
 
     if (!color) {
@@ -460,12 +465,11 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
       : undefined;
 
     if (sites.length > 0) {
-      const meetsHybParams = (s: XmlElementNode): boolean => {
-        const annealedLen = (s.attrs.annealedBases ?? "").length;
-        const tmVal = s.attrs.meltingTemperature
-          ? parseFloat(s.attrs.meltingTemperature)
-          : undefined;
-        if (minMatchLen > 0 && s.attrs.annealedBases !== undefined && annealedLen < minMatchLen) {
+      const checkHybParams = (
+        annealedBases: string | undefined,
+        tmVal: number | undefined,
+      ): boolean => {
+        if (minMatchLen > 0 && annealedBases !== undefined && annealedBases.length < minMatchLen) {
           return false;
         }
         if (
@@ -479,19 +483,18 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
         return true;
       };
 
-      // Group contiguous same-strand origin-wrapping BindingSite pairs (`s0-(seqLen-1)` + `0-e2`)
-      interface ResolvedSite {
+      interface ParsedSiteHalf {
         site: XmlElementNode;
+        idx: number;
         start: number;
         end: number;
+        strandKey: string;
         strand: 1 | -1;
         tm?: number;
-        tailLength?: number;
-        passesHyb: boolean;
+        annealed?: string;
       }
-      const resolvedSites: ResolvedSite[] = [];
-      for (let sIdx = 0; sIdx < sites.length; sIdx++) {
-        const site = sites[sIdx];
+
+      const parsedHalves: ParsedSiteHalf[] = sites.map((site, idx) => {
         let start = 0;
         let end = Math.min(sequence.length, seqLen);
         const loc = site.attrs.location;
@@ -505,17 +508,6 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
             end = seqLen > 0 ? Math.min(seqLen, e0 + 1) : e0 + 1;
           }
         }
-        const nextSite = sites[sIdx + 1];
-        if (nextSite && seqLen > 0) {
-          const sameStrand =
-            (nextSite.attrs.boundStrand ?? "0") === (site.attrs.boundStrand ?? "0");
-          const loc2 = nextSite.attrs.location;
-          const m2 = loc2 ? /^(\d+)-(\d+)$/.exec(loc2.trim()) : null;
-          if (sameStrand && m2 && end === seqLen && parseInt(m2[1], 10) === 0) {
-            end = Math.min(seqLen, parseInt(m2[2], 10) + 1);
-            sIdx++; // consume merged second half of origin-wrapping binding site
-          }
-        }
         let tmAttr = baseTmAttr;
         if (site.attrs.meltingTemperature !== undefined) {
           const siteTm = parseFloat(site.attrs.meltingTemperature);
@@ -524,20 +516,109 @@ function decodePrimersXml(xml: string, seqLen: number): Primer[] {
         const bs = site.attrs.boundStrand;
         const strand: 1 | -1 =
           bs === "1" || bs === "-1" || bs === "bottom" ? -1 : 1;
-        const annealed = site.attrs.annealedBases;
-        const tailLength =
-          annealed && annealed.length < sequence.length
-            ? sequence.length - annealed.length
-            : undefined;
-
-        resolvedSites.push({
+        return {
           site,
+          idx,
           start,
           end,
+          strandKey: bs ?? "0",
           strand,
           tm: tmAttr,
+          annealed: site.attrs.annealedBases,
+        };
+      });
+
+      // Pair same-strand origin-wrapping BindingSite halves (`sTail-(seqLen-1)` + `0-eHead`)
+      // regardless of whether SnapGene serialized `[tail, head]` or `[head, tail]`.
+      interface ResolvedSite {
+        site: XmlElementNode;
+        start: number;
+        end: number;
+        strand: 1 | -1;
+        tm?: number;
+        tailLength?: number;
+        passesHyb: boolean;
+      }
+      const consumed = new Set<number>();
+      const resolvedSites: ResolvedSite[] = [];
+
+      for (let i = 0; i < parsedHalves.length; i++) {
+        if (consumed.has(i)) continue;
+        const h = parsedHalves[i];
+
+        if (seqLen > 0) {
+          const isTail = h.start > 0 && h.end === seqLen;
+          const isHead = h.start === 0 && h.end > 0 && h.end < seqLen;
+
+          if (isTail || isHead) {
+            let partnerIdx = -1;
+            for (let j = i + 1; j < parsedHalves.length; j++) {
+              if (consumed.has(j)) continue;
+              const cand = parsedHalves[j];
+              if (cand.strand !== h.strand) continue;
+              if (isTail && cand.start === 0 && cand.end > 0 && cand.end <= h.start) {
+                partnerIdx = j;
+                break;
+              }
+              if (isHead && cand.start >= h.end && cand.end === seqLen) {
+                partnerIdx = j;
+                break;
+              }
+            }
+
+            if (partnerIdx >= 0) {
+              const p = parsedHalves[partnerIdx];
+              consumed.add(i);
+              consumed.add(partnerIdx);
+              const tailHalf = isTail ? h : p;
+              const headHalf = isTail ? p : h;
+
+              const mergedAnnealed =
+                tailHalf.annealed !== undefined || headHalf.annealed !== undefined
+                  ? tailHalf.strand === 1
+                    ? `${tailHalf.annealed ?? ""}${headHalf.annealed ?? ""}`
+                    : `${headHalf.annealed ?? ""}${tailHalf.annealed ?? ""}`
+                  : undefined;
+
+              let mergedTm: number | undefined;
+              if (tailHalf.tm !== undefined && headHalf.tm !== undefined) {
+                mergedTm = Math.max(tailHalf.tm, headHalf.tm);
+              } else {
+                mergedTm = tailHalf.tm ?? headHalf.tm ?? baseTmAttr;
+              }
+
+              const tailLength =
+                mergedAnnealed !== undefined && mergedAnnealed.length < sequence.length
+                  ? sequence.length - mergedAnnealed.length
+                  : undefined;
+
+              resolvedSites.push({
+                site: tailHalf.site,
+                start: tailHalf.start,
+                end: headHalf.end,
+                strand: tailHalf.strand,
+                tm: mergedTm,
+                tailLength,
+                passesHyb: checkHybParams(mergedAnnealed, mergedTm),
+              });
+              continue;
+            }
+          }
+        }
+
+        consumed.add(i);
+        const tailLength =
+          h.annealed !== undefined && h.annealed.length < sequence.length
+            ? sequence.length - h.annealed.length
+            : undefined;
+        resolvedSites.push({
+          site: h.site,
+          start: h.start,
+          end: h.end,
+          strand: h.strand,
+          tm: h.tm,
           tailLength,
-          passesHyb: meetsHybParams(site),
+          passesHyb: checkHybParams(h.annealed, h.tm),
         });
       }
 
@@ -923,9 +1004,25 @@ export function parseSnapGeneDetailed(
   const preservedPackets: Array<{ packetType: number; payloadBase64: string }> = [];
   const packetTypesSeen: number[] = [0x09];
   let hasSequencePacket = false;
+  let packetCount = 1; // includes initial 0x09 cookie
+  let totalDecodedBytes = 19;
+  const trackDecodedBytes = (delta: number, label: string): void => {
+    totalDecodedBytes += delta;
+    if (totalDecodedBytes > MAX_SNAPGENE_TOTAL_BYTES) {
+      throw new Error(
+        `SnapGene file exceeds maximum cumulative decoded size (${MAX_SNAPGENE_TOTAL_BYTES} bytes) while reading ${label}`
+      );
+    }
+  };
 
   let pos = 19;
   while (pos + 5 <= bytes.length) {
+    packetCount++;
+    if (packetCount > MAX_SNAPGENE_PACKETS) {
+      throw new Error(
+        `SnapGene file exceeds maximum packet count (${MAX_SNAPGENE_PACKETS})`
+      );
+    }
     const packetType = bytes[pos];
     const payloadLen = view.getUint32(pos + 1, false);
     pos += 5;
@@ -941,6 +1038,7 @@ export function parseSnapGeneDetailed(
     switch (packetType) {
       case 0x00: {
         // DNA (or legacy RNA) sequence: [flags: u8][ASCII sequence]
+        trackDecodedBytes(payload.length, "0x00 DNA packet");
         hasSequencePacket = true;
         if (payload.length >= 1) {
           const prop = payload[0];
@@ -970,10 +1068,17 @@ export function parseSnapGeneDetailed(
 
           let prop: number | undefined;
           let seqRawBytes: Uint8Array | undefined;
+          const remainingBudget = MAX_SNAPGENE_TOTAL_BYTES - totalDecodedBytes;
+          if (remainingBudget <= 0) {
+            throw new Error(
+              `SnapGene file exceeds maximum cumulative decoded size (${MAX_SNAPGENE_TOTAL_BYTES} bytes)`
+            );
+          }
+          const inflateCap = Math.min(MAX_SNAPGENE_PACKET_INFLATE_BYTES, remainingBudget);
 
           try {
             if (isZlibAt(0)) {
-              const decompressed = inflateZlib(payload);
+              const decompressed = inflateZlib(payload, inflateCap);
               if (decompressed.length >= 1 && decompressed[0] < 0x20) {
                 prop = decompressed[0];
                 seqRawBytes = decompressed.subarray(1);
@@ -982,9 +1087,9 @@ export function parseSnapGeneDetailed(
               }
             } else if (isZlibAt(1)) {
               prop = payload[0];
-              seqRawBytes = inflateZlib(payload.subarray(1));
+              seqRawBytes = inflateZlib(payload.subarray(1), inflateCap);
             } else {
-              const decompressed = inflateRaw(payload);
+              const decompressed = inflateRaw(payload, inflateCap);
               if (decompressed.length >= 1 && decompressed[0] < 0x20) {
                 prop = decompressed[0];
                 seqRawBytes = decompressed.subarray(1);
@@ -993,9 +1098,16 @@ export function parseSnapGeneDetailed(
               }
             }
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            if (/maximum|size|exceed/i.test(errMsg)) {
+              throw new Error(
+                `Failed to decompress SnapGene compressed DNA packet (0x01): ${errMsg}`
+              );
+            }
             if (sequence.length > 0) {
               // Non-compressed auxiliary 0x01 packet alongside an already-parsed 0x00 DNA packet:
               // preserve verbatim for lossless round-trip instead of aborting.
+              trackDecodedBytes(payload.length, "auxiliary 0x01 packet");
               preservedPackets.push({
                 packetType: 0x01,
                 payloadBase64: bytesToBase64(payload),
@@ -1003,13 +1115,14 @@ export function parseSnapGeneDetailed(
               break;
             }
             throw new Error(
-              `Failed to decompress SnapGene compressed DNA packet (0x01): ${err instanceof Error ? err.message : String(err)}`
+              `Failed to decompress SnapGene compressed DNA packet (0x01): ${errMsg}`
             );
           }
 
           if (!seqRawBytes) {
             throw new Error("Failed to decompress SnapGene compressed DNA packet (0x01)");
           }
+          trackDecodedBytes(seqRawBytes.length, "0x01 compressed DNA packet");
             if (prop !== undefined) {
               flags.circular = (prop & 0x01) !== 0;
               flags.doubleStranded = (prop & 0x02) !== 0;

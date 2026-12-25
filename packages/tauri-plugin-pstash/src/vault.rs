@@ -34,7 +34,7 @@ impl MobileVaultScope {
     }
 
     pub fn set_root(&self, root: PathBuf) -> Result<PathBuf, String> {
-        let canonical = canonicalize_with_ancestor(&root);
+        let canonical = validate_safe_mobile_vault_root(&root)?;
         if canonical.exists() && !canonical.is_dir() {
             return Err(format!(
                 "Vault root path is not a directory: {}",
@@ -50,7 +50,7 @@ impl MobileVaultScope {
                 )
             })?;
         }
-        let resolved = canonicalize_with_ancestor(&canonical);
+        let resolved = validate_safe_mobile_vault_root(&canonical)?;
         if let Ok(mut guard) = self.root.lock() {
             *guard = resolved.clone();
         }
@@ -141,6 +141,91 @@ pub fn canonicalize_with_ancestor(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Rejects `/`, `$HOME`/`USERPROFILE`, shared OS temp root (`/tmp`), system roots (`/etc`, `/usr`),
+/// and sensitive credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`) in `MobileVaultScope`.
+pub fn validate_safe_mobile_vault_root(raw_root: &Path) -> Result<PathBuf, String> {
+    let raw_str = raw_root.to_string_lossy();
+    if raw_str.trim().is_empty() || raw_str.contains('\0') || raw_str.contains('\r') || raw_str.contains('\n') {
+        return Err("Invalid vault root path".to_string());
+    }
+    let canonical = canonicalize_with_ancestor(raw_root);
+    if canonical.parent().is_none() {
+        return Err(format!(
+            "Refusing forbidden filesystem root \"{}\" as vault directory.",
+            raw_root.display()
+        ));
+    }
+
+    let tmp_raw = std::env::temp_dir();
+    let tmp_canon = canonicalize_with_ancestor(&tmp_raw);
+    if canonical == tmp_raw
+        || canonical == tmp_canon
+        || canonical == Path::new("/tmp")
+        || canonical == Path::new("/private/tmp")
+        || canonical == Path::new("/var")
+        || canonical == Path::new("/private/var")
+        || canonical == Path::new("/Users")
+        || canonical == Path::new("/home")
+    {
+        return Err(format!(
+            "Refusing shared top-level system or temp root \"{}\" as vault directory.",
+            raw_root.display()
+        ));
+    }
+
+    for sys_prefix in [
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/System",
+        "/proc",
+        "/sys",
+        "/dev",
+    ] {
+        let sp = Path::new(sys_prefix);
+        if canonical == sp || canonical.starts_with(sp) {
+            return Err(format!(
+                "Refusing system directory \"{}\" as vault directory.",
+                raw_root.display()
+            ));
+        }
+    }
+
+    let env_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home) = env_home {
+        let home_canon = canonicalize_with_ancestor(&home);
+        if canonical == home || canonical == home_canon {
+            return Err(format!(
+                "Refusing user home directory \"{}\" ($HOME) as vault directory.",
+                raw_root.display()
+            ));
+        }
+        for sensitive in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config",
+            ".claude",
+            ".codex",
+            ".gemini",
+        ] {
+            let sens_path = home_canon.join(sensitive);
+            if canonical == sens_path || canonical.starts_with(&sens_path) {
+                return Err(format!(
+                    "Refusing sensitive credential/config directory \"{}\" as vault directory.",
+                    raw_root.display()
+                ));
+            }
+        }
+    }
+
+    Ok(canonical)
+}
+
 /// Atomically replaces `target` with `tmp_path` without deleting the original before
 /// replacement succeeds. On failure, the original remains intact and `tmp_path` is preserved.
 pub fn atomic_replace_with_ops<FRename, FRemove>(
@@ -158,6 +243,12 @@ where
             if meta.is_dir() {
                 return Err(format!(
                     "Refusing to overwrite directory {} via atomic file replace.",
+                    target.display()
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symlink {} via atomic file replace.",
                     target.display()
                 ));
             }
@@ -777,6 +868,26 @@ mod tests {
 
         // Refusing to delete directory via delete_file
         assert!(vault_delete_file_scoped(&scope, "traces".to_string()).is_err());
+
+        // Forbidden roots and symlink atomic_replace refusal
+        assert!(scope.set_root(PathBuf::from("/")).is_err());
+        assert!(scope.set_root(std::env::temp_dir()).is_err());
+        assert!(scope.set_root(PathBuf::from("/etc")).is_err());
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(scope.set_root(home.clone()).is_err());
+            assert!(scope.set_root(home.join(".ssh")).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let victim = root.join("victim.txt");
+            fs::write(&victim, "KEEP").unwrap();
+            let link = root.join("sym.txt");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let tmp = root.join("tmp.txt");
+            fs::write(&tmp, "OVERWRITE").unwrap();
+            assert!(atomic_replace_file(&tmp, &link).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -73,6 +73,17 @@ function makeOligoSpec(
   };
 }
 
+function remapCircularOligoSpec(
+  spec: QpcrOligoSpec,
+  originOffset: number,
+  seqLen: number,
+): QpcrOligoSpec {
+  const start = (originOffset + spec.start) % seqLen;
+  const rawEnd = (originOffset + spec.end) % seqLen;
+  const end = rawEnd === 0 && spec.end > spec.start ? seqLen : rawEnd;
+  return { ...spec, start, end };
+}
+
 /**
  * Design ranked qPCR / TaqMan primer + hydrolysis probe assays (70-150 bp amplicons,
  * probe Tm 8-10°C above primers, avoiding 5'-G fluorescence quenching, optional exon-junction spanning).
@@ -82,6 +93,48 @@ export function designQpcrAssays(
   options: QpcrAssayOptions = {},
 ): QpcrTaqManAssay[] {
   const fullSeq = construct.sequence.toUpperCase().replace(/U/g, "T");
+  if (
+    construct.topology === "circular" &&
+    fullSeq.length > 0 &&
+    options.targetStart !== undefined &&
+    options.targetEnd !== undefined &&
+    options.targetStart > options.targetEnd
+  ) {
+    const seqLen = fullSeq.length;
+    const originOffset = Math.max(0, Math.min(seqLen - 1, options.targetStart));
+    const headEnd = Math.max(0, Math.min(originOffset, options.targetEnd));
+    const tailLen = seqLen - originOffset;
+    const unwrappedSeq = fullSeq.slice(originOffset) + fullSeq.slice(0, headEnd);
+    let mappedJunc: number | undefined;
+    if (options.spanExonJunctionBp !== undefined) {
+      if (options.spanExonJunctionBp >= originOffset && options.spanExonJunctionBp < seqLen) {
+        mappedJunc = options.spanExonJunctionBp - originOffset;
+      } else if (options.spanExonJunctionBp >= 0 && options.spanExonJunctionBp <= headEnd) {
+        mappedJunc = tailLen + options.spanExonJunctionBp;
+      }
+    }
+    const unwrappedAssays = designQpcrAssays(
+      { ...construct, topology: "linear", sequence: unwrappedSeq },
+      {
+        ...options,
+        targetStart: 0,
+        targetEnd: unwrappedSeq.length,
+        spanExonJunctionBp: mappedJunc,
+      },
+    );
+    return unwrappedAssays.map((a) => {
+      const forward = remapCircularOligoSpec(a.forward, originOffset, seqLen);
+      const reverse = remapCircularOligoSpec(a.reverse, originOffset, seqLen);
+      const probe = remapCircularOligoSpec(a.probe, originOffset, seqLen);
+      return {
+        ...a,
+        id: `qpcr-${forward.start}-${reverse.end}`,
+        forward,
+        reverse,
+        probe,
+      };
+    });
+  }
   const startBound = Math.max(0, options.targetStart ?? 0);
   const endBound = Math.min(fullSeq.length, options.targetEnd ?? fullSeq.length);
   const minAmp = Math.max(60, options.minAmpliconBp ?? 75);
@@ -369,6 +422,44 @@ export function designLampPrimers(
   options: { targetStart?: number; targetEnd?: number; maxSets?: number } = {},
 ): LampPrimerSet[] {
   const fullSeq = construct.sequence.toUpperCase().replace(/U/g, "T");
+  if (
+    construct.topology === "circular" &&
+    fullSeq.length > 0 &&
+    options.targetStart !== undefined &&
+    options.targetEnd !== undefined &&
+    options.targetStart > options.targetEnd
+  ) {
+    const seqLen = fullSeq.length;
+    const originOffset = Math.max(0, Math.min(seqLen - 1, options.targetStart));
+    const headEnd = Math.max(0, Math.min(originOffset, options.targetEnd));
+    const unwrappedSeq = fullSeq.slice(originOffset) + fullSeq.slice(0, headEnd);
+    const unwrappedSets = designLampPrimers(
+      { ...construct, topology: "linear", sequence: unwrappedSeq },
+      { ...options, targetStart: 0, targetEnd: unwrappedSeq.length },
+    );
+    return unwrappedSets.map((s) => {
+      const f3 = remapCircularOligoSpec(s.f3, originOffset, seqLen);
+      const b3 = remapCircularOligoSpec(s.b3, originOffset, seqLen);
+      const f2 = remapCircularOligoSpec(s.f2, originOffset, seqLen);
+      const f1c = remapCircularOligoSpec(s.f1c, originOffset, seqLen);
+      const b2 = remapCircularOligoSpec(s.b2, originOffset, seqLen);
+      const b1c = remapCircularOligoSpec(s.b1c, originOffset, seqLen);
+      const loopF = s.loopF ? remapCircularOligoSpec(s.loopF, originOffset, seqLen) : undefined;
+      const loopB = s.loopB ? remapCircularOligoSpec(s.loopB, originOffset, seqLen) : undefined;
+      return {
+        ...s,
+        id: `lamp-${f3.start}`,
+        f3,
+        b3,
+        f2,
+        f1c,
+        b2,
+        b1c,
+        ...(loopF ? { loopF } : {}),
+        ...(loopB ? { loopB } : {}),
+      };
+    });
+  }
   const start = Math.max(0, options.targetStart ?? 0);
   const end = Math.min(fullSeq.length, options.targetEnd ?? fullSeq.length);
   const maxSets = options.maxSets ?? 3;

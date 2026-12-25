@@ -52,8 +52,42 @@ pub fn write_ws_bridge_file(
             path.display()
         )
     })?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed creating WS bridge dir {}: {}", parent.display(), e))?;
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write WS bridge runtime file inside symlinked directory {}",
+                parent.display()
+            ));
+        }
+        if !pmeta.is_dir() {
+            return Err(format!(
+                "WS bridge runtime parent path {} is not a directory",
+                parent.display()
+            ));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent).map_err(|e| {
+                format!("Failed creating WS bridge dir {}: {}", parent.display(), e)
+            })?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                format!(
+                    "Failed setting 0700 permissions on WS bridge dir {}: {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating WS bridge dir {}: {}", parent.display(), e))?;
+        }
+    }
 
     let payload = serde_json::to_string_pretty(&WsBridgeRuntimeInfo {
         port,
@@ -223,10 +257,22 @@ pub fn is_allowed_ws_origin(origin: &str) -> bool {
     false
 }
 
-fn generate_ws_bridge_token() -> String {
+pub(crate) fn try_generate_ws_bridge_token<F>(fill_random: F) -> Result<String, String>
+where
+    F: FnOnce(&mut [u8]) -> Result<(), String>,
+{
     let mut bytes = [0u8; 24];
-    let _ = getrandom::getrandom(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    fill_random(&mut bytes)
+        .map_err(|e| format!("CSPRNG failure generating WS bridge token: {}", e))?;
+    if bytes.iter().all(|&b| b == 0) {
+        return Err("CSPRNG returned degenerate all-zero bytes for WS bridge token".to_string());
+    }
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn generate_ws_bridge_token() -> String {
+    try_generate_ws_bridge_token(|buf| getrandom::getrandom(buf).map_err(|e| e.to_string()))
+        .expect("OS CSPRNG failed when generating pStash WS bridge token; refusing insecure fallback")
 }
 
 fn extract_ws_request_token(req: &Request) -> Option<String> {
@@ -883,6 +929,60 @@ mod tests {
         // Matching PID removes the runtime file cleanly
         cleanup_ws_bridge_file(&bridge_file, 4242).expect("cleanup match");
         assert!(!bridge_file.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn csprng_failure_or_all_zero_token_fails_closed_and_parent_dir_is_0700_non_symlink() {
+        assert!(try_generate_ws_bridge_token(|_| Err("entropy unavailable".to_string())).is_err());
+        assert!(
+            try_generate_ws_bridge_token(|buf| {
+                buf.fill(0);
+                Ok(())
+            })
+            .is_err(),
+            "all-zero CSPRNG output must be rejected"
+        );
+        let ok_tok = try_generate_ws_bridge_token(|buf| {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = (i as u8) + 1;
+            }
+            Ok(())
+        })
+        .expect("valid CSPRNG bytes");
+        assert_eq!(ok_tok.len(), 32);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pstash_ws_bridge_sec_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let pstash_dir = tmp_dir.join(".pstash");
+        let bridge_file = pstash_dir.join("ws-bridge.json");
+        write_ws_bridge_file(&bridge_file, 47821, &ok_tok, 1234).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&pstash_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, ".pstash directory must be created with 0700 permissions");
+
+            let victim_dir = tmp_dir.join("victim");
+            fs::create_dir_all(&victim_dir).unwrap();
+            let linked_dir = tmp_dir.join("linked_pstash");
+            std::os::unix::fs::symlink(&victim_dir, &linked_dir).unwrap();
+            let sym_err = write_ws_bridge_file(&linked_dir.join("ws-bridge.json"), 47821, &ok_tok, 1)
+                .expect_err("must reject symlinked parent directory");
+            assert!(sym_err.contains("symlink"));
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

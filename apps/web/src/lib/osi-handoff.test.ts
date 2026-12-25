@@ -150,11 +150,11 @@ describe("osi-handoff", () => {
       }
     }
 
-    // OSI v2 Design schema
+    // OSI v2 Design schema & wire payload integrity (rawSha256 === sha256(wireCanonicalJson))
     expect(payload.design.schemaVersion).toBe("design.v1");
     expect(payload.design.experimentalUnit).toBe("construct_feature");
     expect(payload.design.unitVsCondition).toBe("nested");
-    expect(payload.design.source).toBe("inferred_from_filename");
+    expect(payload.design.source).toBe("user_confirmed");
     expect(payload.design.samples).toHaveLength(expectedRows);
     for (const sample of payload.design.samples) {
       expect(sample.role).toBe("test");
@@ -162,6 +162,14 @@ describe("osi-handoff", () => {
       expect(sample.unitId.length).toBeGreaterThan(0);
       expect(sample.condition.length).toBeGreaterThan(0);
     }
+
+    // Exact wire byte SHA-256 parity + closed osi-core envelope compliance
+    expect(await sha256Hex(payload.wireCanonicalJson)).toBe(payload.rawSha256);
+    expect(payload.envelope.rawSha256).toBe(payload.rawSha256);
+    expect(payload.envelope.sizeBytes).toBe(new TextEncoder().encode(payload.wireCanonicalJson).byteLength);
+    expect(payload.wirePayload.protocol).toBe("osi-handoff-v2");
+    expect(payload.wirePayload.sourceApp).toBe("pstash");
+    expect(payload.wirePayload.tables).toHaveLength(1);
 
     // Okabe-Ito style contract & 64-char hex SHA-256 digests
     expect(payload.styleContract).toEqual({
@@ -210,10 +218,29 @@ describe("osi-handoff", () => {
     expect(linearPayload.widthMm).toBeGreaterThan(0);
     expect(linearPayload.heightMm).toBeGreaterThan(0);
 
-    // Defense-in-depth sanitizer strips script/switch/metadata tags
-    const dirty =
-      '<svg><metadata><rdf/></metadata><script>alert(1)</script><switch><g/></switch><circle r="5"/></svg>';
-    expect(sanitizeSvgForHandoff(dirty)).toBe('<svg><circle r="5"/></svg>');
+    // Strict XML-AST SVG firewall strips inert <metadata>, refuses <script>/<svg:script>/<foreignObject>/<switch>/<filter>/on*, and matches osi-core byte-for-byte
+    expect(
+      sanitizeSvgForHandoff(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">\n  <metadata><rdf/></metadata>\n  <rect x="0" y="0" width="50" height="50" fill="#0072B2"/>\n</svg>',
+      ),
+    ).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100"><rect x="0" y="0" width="50" height="50" fill="#0072B2"></rect></svg>',
+    );
+    expect(
+      sha256HexFallback(
+        sanitizeSvgForHandoff(
+          '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">\n  <rect x="0" y="0" width="50" height="50" fill="#0072B2"/>\n</svg>',
+        ),
+      ),
+    ).toBe("6645ce5c22d5b4970508682d45125f72eae347b240ae9de405621783c2499b10");
+    expect(() => sanitizeSvgForHandoff("<svg><script>alert(1)</script></svg>")).toThrow();
+    expect(() => sanitizeSvgForHandoff("<svg><svg:script>alert(1)</svg:script></svg>")).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff("<svg><foreignObject><img src=x onerror=alert(1)/></foreignObject></svg>"),
+    ).toThrow();
+    expect(() => sanitizeSvgForHandoff('<svg><rect onload="alert(2)"/></svg>')).toThrow();
+    expect(() => sanitizeSvgForHandoff("<svg><switch><g/></switch></svg>")).toThrow();
+    expect(() => sanitizeSvgForHandoff("<svg><defs><filter id='f'/></defs></svg>")).toThrow();
   });
 
   it("distinguishes isOsiHost() vs isOsiMobileHost() across desktop macOS/Windows/Linux and mobile iOS/iPadOS hosts", () => {
@@ -301,5 +328,93 @@ describe("osi-handoff", () => {
     expect(figRes.filename).toMatch(/\.svg$/);
     expect(figRes.cleanSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(figRes.note).toContain("osi.panel.svg/1");
+  });
+
+  it("P1-PS2-3 & P0-XS-5: computes origin-wrapping primer lengthBp accurately, matches bytesBase64 rawSha256 exactly, and gates design.v1 on replicate eligibility", async () => {
+    const base = STARTER_PLASMIDS[0];
+    const wrappedConstruct = {
+      ...base,
+      sequence: "ACGT".repeat(25), // 100 bp circular
+      topology: "circular" as const,
+      features: [
+        {
+          id: "f1",
+          name: "OnlyPromoter",
+          type: "promoter" as const,
+          segments: [{ start: 10, end: 40 }],
+          strand: 1 as const,
+          color: "#009E73",
+        },
+      ],
+      primers: [
+        {
+          id: "p-wrap",
+          name: "OriginWrapEmptySeq",
+          sequence: "",
+          start: 90,
+          end: 10,
+          strand: 1 as const,
+          color: "#14B8A6",
+        },
+      ],
+    };
+
+    const singleUnitPayload = await buildSigCurveHandoffPayload(wrappedConstruct);
+    // Row 0 = OnlyPromoter (30 bp), Row 1 = OriginWrapEmptySeq ((100 - 90) + 10 = 20 bp)
+    const lenCol = singleUnitPayload.table.columns.find((c) => c.id === "length-bp")!;
+    expect(lenCol.values).toEqual([30, 20]);
+    // Both conditions ("promoter" and "primer") have n_bio = 1, so designEligible is false and wirePayload omits `design`
+    expect(singleUnitPayload.designEligible).toBe(false);
+    expect(singleUnitPayload.wirePayload.design).toBeUndefined();
+
+    // Verify wireCanonicalJson parses cleanly with exact SigCurve SuiteHandoffPayloadSchema keys and exact SHA-256
+    const wireParsed = JSON.parse(singleUnitPayload.wireCanonicalJson) as Record<string, unknown>;
+    expect(Object.keys(wireParsed).sort()).toEqual([
+      "handoffId",
+      "payloadContract",
+      "protocol",
+      "provenance",
+      "sampleMetadata",
+      "sentAt",
+      "sourceApp",
+      "sourceVersion",
+      "studyTitle",
+      "styleContract",
+      "tables",
+    ]);
+    expect(await sha256Hex(singleUnitPayload.wireCanonicalJson)).toBe(
+      singleUnitPayload.envelope.rawSha256,
+    );
+
+    // When every condition has >= 2 replicate units, designEligible is true and wirePayload includes design
+    const replicatedConstruct = {
+      ...wrappedConstruct,
+      features: [
+        ...wrappedConstruct.features,
+        {
+          id: "f2",
+          name: "SecondPromoter",
+          type: "promoter" as const,
+          segments: [{ start: 45, end: 70 }],
+          strand: 1 as const,
+          color: "#009E73",
+        },
+      ],
+      primers: [
+        ...wrappedConstruct.primers,
+        {
+          id: "p2",
+          name: "SecondPrimer",
+          sequence: "ACGTACGTACGTACGTACGT",
+          start: 5,
+          end: 25,
+          strand: 1 as const,
+          color: "#14B8A6",
+        },
+      ],
+    };
+    const repPayload = await buildSigCurveHandoffPayload(replicatedConstruct);
+    expect(repPayload.designEligible).toBe(true);
+    expect(repPayload.wirePayload.design?.schemaVersion).toBe("design.v1");
   });
 });

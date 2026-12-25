@@ -1167,6 +1167,8 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
       return origLoad.call(this, ref);
     });
     const origFetch = globalThis.fetch;
+    const prevGoogleToken = process.env.GOOGLE_ACCESS_TOKEN;
+    process.env.GOOGLE_ACCESS_TOKEN = "mock-google-token";
     let exportedRowsCount = 0;
     globalThis.fetch = (async () =>
       new Response(
@@ -1183,7 +1185,6 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
         "google_workspace_sync",
         {
           action: "sheets_export_vault",
-          accessToken: "mock-google-token",
         },
       );
       expect(sheetRes.ok).toBe(true);
@@ -1194,6 +1195,8 @@ describe("@pstash/mcp-server Hardening & Data Safety", () => {
     } finally {
       loadSpy.mockRestore();
       globalThis.fetch = origFetch;
+      if (prevGoogleToken === undefined) delete process.env.GOOGLE_ACCESS_TOKEN;
+      else process.env.GOOGLE_ACCESS_TOKEN = prevGoogleToken;
     }
   });
 

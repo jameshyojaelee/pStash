@@ -103,10 +103,177 @@ impl IntegrationHttpClient {
     }
 }
 
+pub(crate) fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+
+    fn is_token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/' | '=')
+    }
+
+    fn redact_prefixed_tokens(
+        text: &str,
+        prefix: &str,
+        min_tail_len: usize,
+        keep_prefix: bool,
+    ) -> String {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let pbytes = prefix.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let matches_ci = if keep_prefix {
+                i + pbytes.len() <= bytes.len()
+                    && bytes[i..i + pbytes.len()].eq_ignore_ascii_case(pbytes)
+                    && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            } else if prefix == "sk-" {
+                i + pbytes.len() <= bytes.len()
+                    && &bytes[i..i + pbytes.len()] == pbytes
+                    && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            } else {
+                i + pbytes.len() <= bytes.len() && &bytes[i..i + pbytes.len()] == pbytes
+            };
+
+            if matches_ci {
+                let mut j = i + pbytes.len();
+                if keep_prefix {
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                }
+                let tok_start = j;
+                while j < bytes.len() && is_token_char(bytes[j] as char) {
+                    j += 1;
+                }
+                if j - tok_start >= min_tail_len {
+                    if keep_prefix {
+                        out.push_str(&text[i..i + pbytes.len()]);
+                        out.push_str(" [REDACTED]");
+                    } else {
+                        out.push_str("[REDACTED]");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn redact_kv_secrets(text: &str) -> String {
+        let mut out = text.to_string();
+        for key in [
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "token",
+            "key",
+        ] {
+            let mut rebuilt = String::with_capacity(out.len());
+            let lower = out.to_ascii_lowercase();
+            let needle = format!("{}=", key);
+            let mut pos = 0;
+            while let Some(rel) = lower[pos..].find(&needle) {
+                let idx = pos + rel;
+                let valid_boundary = if key == "key" || key == "token" {
+                    idx > 0 && matches!(out.as_bytes()[idx - 1], b'?' | b'&')
+                } else {
+                    idx == 0 || !(out.as_bytes()[idx - 1] as char).is_ascii_alphanumeric()
+                };
+                if !valid_boundary {
+                    rebuilt.push_str(&out[pos..idx + needle.len()]);
+                    pos = idx + needle.len();
+                    continue;
+                }
+                rebuilt.push_str(&out[pos..idx + needle.len()]);
+                let val_start = idx + needle.len();
+                let mut val_end = val_start;
+                let ob = out.as_bytes();
+                while val_end < ob.len()
+                    && !matches!(
+                        ob[val_end],
+                        b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>'
+                    )
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    rebuilt.push_str("[REDACTED]");
+                    pos = val_end;
+                } else {
+                    pos = val_start;
+                }
+            }
+            rebuilt.push_str(&out[pos..]);
+            out = rebuilt;
+        }
+
+        for json_key in [
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "api_key",
+            "apiKey",
+        ] {
+            let pat = format!("\"{}\"", json_key);
+            let mut rebuilt = String::with_capacity(out.len());
+            let mut pos = 0;
+            while let Some(rel) = out[pos..].find(&pat) {
+                let idx = pos + rel;
+                let after_key = idx + pat.len();
+                let rest = &out[after_key..];
+                let trimmed = rest.trim_start();
+                if let Some(after_colon) = trimmed.strip_prefix(':') {
+                    let after_colon_ws = after_colon.trim_start();
+                    if let Some(after_open_quote) = after_colon_ws.strip_prefix('"') {
+                        if let Some(close_rel) = after_open_quote.find('"') {
+                            let prefix_len = out.len() - after_open_quote.len();
+                            rebuilt.push_str(&out[pos..prefix_len]);
+                            rebuilt.push_str("[REDACTED]\"");
+                            pos = prefix_len + close_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+                rebuilt.push_str(&out[pos..after_key]);
+                pos = after_key;
+            }
+            rebuilt.push_str(&out[pos..]);
+            out = rebuilt;
+        }
+
+        out
+    }
+
+    let mut s = input.to_string();
+    s = redact_prefixed_tokens(&s, "Bearer", 6, true);
+    s = redact_prefixed_tokens(&s, "Basic", 6, true);
+    s = redact_prefixed_tokens(&s, "sk-ant-", 8, false);
+    s = redact_prefixed_tokens(&s, "sk-", 12, false);
+    s = redact_prefixed_tokens(&s, "AIza", 16, false);
+    s = redact_prefixed_tokens(&s, "ntn_", 8, false);
+    s = redact_prefixed_tokens(&s, "secret_", 8, false);
+    s = redact_prefixed_tokens(&s, "ya29.", 8, false);
+    s = redact_prefixed_tokens(&s, "1//", 16, false);
+    s = redact_kv_secrets(&s);
+    s
+}
+
 pub(crate) fn is_allowed_proxy_url(raw_url: &str) -> Result<url::Url, String> {
     let trimmed = raw_url.trim();
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid proxy URL '{}': {}", trimmed, e))?;
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        format!(
+            "Invalid proxy URL '{}': {}",
+            redact_secrets(trimmed),
+            redact_secrets(&e.to_string())
+        )
+    })?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Proxy URL must not contain embedded credentials".to_string());
@@ -317,7 +484,12 @@ pub async fn api_proxy_request(
         let candidate = builder
             .send()
             .await
-            .map_err(|e| format!("Integration request failed: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "Integration request failed: {}",
+                    redact_secrets(&e.to_string())
+                )
+            })?;
 
         let status = candidate.status();
         if status.is_redirection() {
@@ -334,9 +506,13 @@ pub async fn api_proxy_request(
             let loc_str = loc_header
                 .to_str()
                 .map_err(|_| "Redirect Location header is not valid ASCII".to_string())?;
-            let next_url = current_url
-                .join(loc_str)
-                .map_err(|e| format!("Invalid redirect Location '{}': {}", loc_str, e))?;
+            let next_url = current_url.join(loc_str).map_err(|e| {
+                format!(
+                    "Invalid redirect Location '{}': {}",
+                    redact_secrets(loc_str),
+                    redact_secrets(&e.to_string())
+                )
+            })?;
             let same_origin = validate_redirect_hop(&current_url, &next_url)?;
 
             if !same_origin {
@@ -384,7 +560,7 @@ pub async fn api_proxy_request(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Failed reading response body: {}", e))?
+        .map_err(|e| format!("Failed reading response body: {}", redact_secrets(&e.to_string())))?
     {
         if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
             return Err(format!(
@@ -562,5 +738,20 @@ mod tests {
     fn builds_hardened_rustls_client_without_panicking() {
         let http = IntegrationHttpClient::new();
         let _client = http.client();
+    }
+
+    #[test]
+    fn redacts_query_api_keys_and_bearer_tokens_in_proxy_errors() {
+        let bad_url = "not a url ?key=AIzaSyMOBILEQUERYSECRET123456789&api_key=ncbi_secret_987654&token=tok_xyz999";
+        let err = is_allowed_proxy_url(bad_url).expect_err("invalid url");
+        assert!(!err.contains("AIzaSyMOBILEQUERYSECRET"));
+        assert!(!err.contains("ncbi_secret_987654"));
+        assert!(!err.contains("tok_xyz999"));
+        assert!(err.contains("[REDACTED]"));
+
+        let bearer_msg = "Authorization: Bearer ntn_SECRETNOTION987654321 failed with sk-ant-api03-ANTHROPIC99999";
+        let cleaned = redact_secrets(bearer_msg);
+        assert!(!cleaned.contains("ntn_SECRETNOTION"));
+        assert!(!cleaned.contains("ANTHROPIC99999"));
     }
 }

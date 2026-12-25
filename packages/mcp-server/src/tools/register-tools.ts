@@ -29,6 +29,7 @@ import {
   GoogleWorkspaceClient,
   NotionClient,
   analyzeAntibody,
+  analyzeChromatogramQc,
   analyzeGrowthCurve,
   analyzeHeteroDimer,
   assembleSangerContig,
@@ -207,6 +208,7 @@ export const ALL_TOOL_NAMES = [
   "crispr_design_hdr",
   "crispr_design_base_editing",
   "construct_find_primer_binding_sites",
+  "chromatogram_qc",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -322,6 +324,7 @@ export const TOOL_ANNOTATIONS: Record<PStashToolName, ToolAnnotations> = {
   crispr_design_hdr: READ_ONLY_LOCAL,
   crispr_design_base_editing: READ_ONLY_LOCAL,
   construct_find_primer_binding_sites: READ_ONLY_LOCAL,
+  chromatogram_qc: READ_ONLY_LOCAL,
 };
 
 function levenshteinDistance(a: string, b: string): number {
@@ -810,6 +813,62 @@ export function registerAllTools(
         `STRICT_OFFLINE_BLOCKED: Tool "${toolName}" requires external network access, which is disabled under privacyTier "strict_offline".`,
       );
     }
+  };
+
+  const assertCloudSyncAllowed = (toolName: string): void => {
+    assertOnlineAllowed(toolName);
+    if (isSummaryOnly) {
+      throw new Error(
+        `SUMMARY_ONLY_CLOUD_EGRESS_BLOCKED: Tool "${toolName}" transmits vault data to external cloud APIs and is disabled under default privacyTier "summary_only". Set PSTASH_PRIVACY_TIER=open_local_default to explicitly allow cloud sync.`,
+      );
+    }
+  };
+
+  const redactConstructForInlineExport = (src: Construct): Construct => {
+    const FREE_TEXT_QUALIFIER_KEYS = new Set([
+      "note",
+      "notes",
+      "comment",
+      "comments",
+      "description",
+      "function",
+      "experiment",
+      "inference",
+    ]);
+    return {
+      ...src,
+      description: undefined,
+      features: src.features.map((f) => {
+        let safeQualifiers: Record<string, string[]> | undefined;
+        if (f.qualifiers) {
+          const nextQ: Record<string, string[]> = {};
+          for (const [k, vals] of Object.entries(f.qualifiers)) {
+            if (!FREE_TEXT_QUALIFIER_KEYS.has(k.trim().toLowerCase())) {
+              nextQ[k] = vals;
+            }
+          }
+          if (Object.keys(nextQ).length > 0) {
+            safeQualifiers = nextQ;
+          }
+        }
+        return {
+          ...f,
+          notes: undefined,
+          qualifiers: safeQualifiers,
+        };
+      }),
+      primers: src.primers.map((p) => ({
+        ...p,
+        notes: undefined,
+      })),
+      metadata: {
+        ...src.metadata,
+        customFields: undefined,
+        preservedSnapGenePackets: src.metadata.preservedSnapGenePackets?.filter(
+          (pkt) => pkt.packetType !== 0x06,
+        ),
+      },
+    };
   };
 
   const strictSchemasByTool = new Map<string, z.ZodTypeAny>();
@@ -1586,40 +1645,63 @@ export function registerAllTools(
         const { construct } = vault.loadConstruct(args.construct);
         const normalized = normalizeExportFormat(args.format);
         assertExportFormatCompatible(construct, normalized);
-        let data: string | Uint8Array;
-        let isBinary = false;
 
-        if (normalized === "svg") {
-          const layout = args.mapType ?? construct.topology;
-          data =
-            layout === "circular"
-              ? exportCircularMapSvg(construct, { theme: args.theme })
-              : exportLinearMapSvg(construct, { theme: args.theme });
-        } else {
-          data = serializeConstruct(construct, normalized);
-          isBinary = data instanceof Uint8Array;
-        }
+        const renderExportPayload = (targetConstruct: Construct): {
+          data: string | Uint8Array;
+          isBinary: boolean;
+        } => {
+          if (normalized === "svg") {
+            const layout = args.mapType ?? targetConstruct.topology;
+            const svg =
+              layout === "circular"
+                ? exportCircularMapSvg(targetConstruct, { theme: args.theme })
+                : exportLinearMapSvg(targetConstruct, { theme: args.theme });
+            return { data: svg, isBinary: false };
+          }
+          const serialized = serializeConstruct(targetConstruct, normalized);
+          return { data: serialized, isBinary: serialized instanceof Uint8Array };
+        };
 
+        const fullRendered = renderExportPayload(construct);
         let writtenPath: string | undefined;
         if (args.outputPath) {
-          writtenPath = vault.writeOutputFile(args.outputPath, data);
+          writtenPath = vault.writeOutputFile(args.outputPath, fullRendered.data);
         }
 
         const shouldInclude = args.includeContent ?? !args.outputPath;
+        // Under default summary_only / strict_offline, never leak unredacted free-text notes/descriptions
+        // inline in MCP tool responses (P0-PS2-1). On-disk vault writes via outputPath retain full fidelity.
+        const inlineRendered =
+          shouldInclude && isSummaryOnly
+            ? renderExportPayload(redactConstructForInlineExport(construct))
+            : fullRendered;
+        const reportedData = args.outputPath ? fullRendered.data : inlineRendered.data;
         const sizeBytes =
-          typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.byteLength;
+          typeof reportedData === "string"
+            ? Buffer.byteLength(reportedData, "utf8")
+            : reportedData.byteLength;
+        const sha256 = crypto
+          .createHash("sha256")
+          .update(
+            typeof reportedData === "string"
+              ? Buffer.from(reportedData, "utf8")
+              : reportedData,
+          )
+          .digest("hex");
 
         return okResult({
           ok: true,
           constructName: construct.name,
           format: normalized,
-          isBinary,
+          isBinary: inlineRendered.isBinary,
           sizeBytes,
+          sha256,
+          ...(isSummaryOnly && shouldInclude ? { summaryOnlyRedacted: true } : {}),
           outputPath: writtenPath ? redactPath(writtenPath) : undefined,
           ...(shouldInclude
-            ? isBinary
-              ? { contentBase64: bytesToBase64(data as Uint8Array) }
-              : { content: data as string }
+            ? inlineRendered.isBinary
+              ? { contentBase64: bytesToBase64(inlineRendered.data as Uint8Array) }
+              : { content: inlineRendered.data as string }
             : {}),
         });
       } catch (err) {
@@ -2653,9 +2735,14 @@ export function registerAllTools(
         }
 
         sync.emitVerificationCompleted(report);
+        const traceQc = traces.map((t) => {
+          const qc = analyzeChromatogramQc(t);
+          return isSummaryOnly ? { ...qc, fileName: redactPath(qc.fileName) } : qc;
+        });
         return okResult({
           ok: true,
           report,
+          traceQc,
           ...(savedPath ? { savedPath } : {}),
           ...(warning ? { warning } : {}),
         });
@@ -3830,10 +3917,9 @@ export function registerAllTools(
     {
       title: "Sync Construct or ELN Note with Notion",
       description:
-        "Push a plasmid construct or ELN markdown note to a Notion Page/Database, search shared Notion targets, or pull a Notion Lab Notebook page back into pStash with automatic DNA/primer/Addgene extraction. Uses NOTION_API_KEY env var if token is omitted.",
+        "Push a plasmid construct or ELN markdown note to a Notion Page/Database, search shared Notion targets, or pull a Notion Lab Notebook page back into pStash with automatic DNA/primer/Addgene extraction. Authenticates strictly via NOTION_API_KEY / PSTASH_NOTION_TOKEN environment variables (raw token arguments are not accepted).",
       inputSchema: {
         action: z.enum(["search", "push_construct", "push_eln", "pull_page"]),
-        token: z.string().optional(),
         parentId: z.string().optional(),
         parentType: z.enum(["page", "database"]).optional().default("page"),
         nameOrPath: z.string().optional(),
@@ -3845,10 +3931,13 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        assertOnlineAllowed("notion_sync");
-        const token = args.token ?? process.env.NOTION_API_KEY;
+        assertCloudSyncAllowed("notion_sync");
+        const token =
+          process.env.NOTION_API_KEY?.trim() || process.env.PSTASH_NOTION_TOKEN?.trim();
         if (!token) {
-          throw new Error("Notion token required (pass `token` or set NOTION_API_KEY).");
+          throw new Error(
+            "Notion token required in environment (set NOTION_API_KEY or PSTASH_NOTION_TOKEN; raw token arguments are disallowed for credential hygiene).",
+          );
         }
         const client = new NotionClient(token);
         if (args.action === "search") {
@@ -3893,7 +3982,7 @@ export function registerAllTools(
     {
       title: "Sync with Google Drive, Docs, Sheets & Slides",
       description:
-        "List/upload constructs to Google Drive (My Drive or Shared Drives), create or append Plasmid/Oligo Google Sheets, create or pull Google Docs protocols, or generate a Google Slides plasmid summary deck. Uses GOOGLE_ACCESS_TOKEN env var if accessToken is omitted.",
+        "List/upload constructs to Google Drive (My Drive or Shared Drives), create or append Plasmid/Oligo Google Sheets, create or pull Google Docs protocols, or generate a Google Slides plasmid summary deck. Authenticates strictly via GOOGLE_ACCESS_TOKEN environment variable (raw accessToken arguments are not accepted).",
       inputSchema: {
         action: z.enum([
           "drive_list",
@@ -3904,7 +3993,6 @@ export function registerAllTools(
           "sheets_read",
           "slides_create",
         ]),
-        accessToken: z.string().optional(),
         folderId: z.string().optional(),
         nameOrPath: z.string().optional(),
         format: z.enum(["pstash", "dna", "genbank", "fasta"]).optional().default("pstash"),
@@ -3918,11 +4006,11 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        assertOnlineAllowed("google_workspace_sync");
-        const token = args.accessToken ?? process.env.GOOGLE_ACCESS_TOKEN;
+        assertCloudSyncAllowed("google_workspace_sync");
+        const token = process.env.GOOGLE_ACCESS_TOKEN?.trim();
         if (!token) {
           throw new Error(
-            "Google OAuth access token required (pass `accessToken` or set GOOGLE_ACCESS_TOKEN).",
+            "Google OAuth access token required in environment (set GOOGLE_ACCESS_TOKEN; raw accessToken arguments are disallowed for credential hygiene).",
           );
         }
         const client = new GoogleWorkspaceClient(token);
@@ -4454,13 +4542,9 @@ export function registerAllTools(
     {
       title: "Two-Way Sync Constructs with a Notion Database",
       description:
-        "Inspect a Notion database schema, optionally create missing typed plasmid registry columns, preview diffs (--dry-run), push local vault constructs, and/or pull new Notion database rows back into the vault. Uses NOTION_API_KEY or PSTASH_NOTION_TOKEN env var if token is omitted.",
+        "Inspect a Notion database schema, optionally create missing typed plasmid registry columns, preview diffs (--dry-run), push local vault constructs, and/or pull new Notion database rows back into the vault. Authenticates strictly via NOTION_API_KEY or PSTASH_NOTION_TOKEN environment variable (raw token arguments are not accepted).",
       inputSchema: {
         databaseId: z.string().min(1).describe("Target Notion database ID or URL"),
-        token: z
-          .string()
-          .optional()
-          .describe("Notion integration token (falls back to NOTION_API_KEY / PSTASH_NOTION_TOKEN)"),
         direction: z
           .enum(["push", "pull", "both"])
           .optional()
@@ -4494,14 +4578,13 @@ export function registerAllTools(
     },
     async (args) => {
       try {
-        assertOnlineAllowed("notion_sync_database");
+        assertCloudSyncAllowed("notion_sync_database");
         const token =
-          args.token?.trim() ||
           process.env.NOTION_API_KEY?.trim() ||
           process.env.PSTASH_NOTION_TOKEN?.trim();
         if (!token) {
           throw new Error(
-            "Notion token required (pass `token` or set NOTION_API_KEY / PSTASH_NOTION_TOKEN).",
+            "Notion token required in environment (set NOTION_API_KEY or PSTASH_NOTION_TOKEN; raw token arguments are disallowed for credential hygiene).",
           );
         }
 
@@ -5075,6 +5158,113 @@ export function registerAllTools(
           primerSequence: cleanedPrimer,
           siteCount: sites.length,
           sites,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 58. chromatogram_qc
+  server.registerTool(
+    "chromatogram_qc",
+    {
+      title: "Analyze Sanger Chromatogram QC (.ab1/.scf/.ztr)",
+      description:
+        "Compute per-channel fluorescence baseline noise and SNR, Mott high-quality (HQ) trimmed window, Q20/Q30 metrics, secondary-peak mixed-base classifications, IUPAC ambiguity consensus sequences, and structured pass/warn/fail QC verdicts for one or more Sanger chromatogram trace files.",
+      inputSchema: {
+        tracePaths: z
+          .array(z.string().min(1))
+          .min(1)
+          .max(96)
+          .describe("One or more paths to .ab1, .scf, or .ztr chromatogram files (including .gz)"),
+        phredCutoff: z
+          .number()
+          .min(1)
+          .max(60)
+          .optional()
+          .describe("Optional Phred quality cutoff overriding errorProbCutoff via 10^(-phredCutoff/10)"),
+        errorProbCutoff: z
+          .number()
+          .gt(0)
+          .lt(1)
+          .optional()
+          .describe("Mott error probability cutoff in (0, 1) (default: 0.05, ~Q13.01)"),
+        secondaryRatioThreshold: z
+          .number()
+          .gt(0)
+          .max(1)
+          .optional()
+          .default(0.25)
+          .describe("Minimum secondary/primary peak height ratio to call mixed bases (default: 0.25)"),
+        minMixedPeakPhred: z
+          .number()
+          .min(0)
+          .max(93)
+          .optional()
+          .default(0)
+          .describe("Minimum Phred quality score to evaluate mixed-base peaks (default: 0)"),
+        lowSnrThreshold: z
+          .number()
+          .gt(0)
+          .max(100)
+          .optional()
+          .default(5.0)
+          .describe("Primary-peak SNR threshold below which bases are flagged low-SNR (default: 5.0)"),
+        penalizeLowSnrInTrim: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Guard Mott HQ trimming against low-SNR 5'/3' trace decay (default: true)"),
+      },
+    },
+    async (args) => {
+      try {
+        const reports = args.tracePaths.map((tracePath) => {
+          const trace = vault.loadTrace(tracePath);
+          const qc = analyzeChromatogramQc(trace, {
+            phredCutoff: args.phredCutoff,
+            errorProbCutoff: args.errorProbCutoff,
+            secondaryRatioThreshold: args.secondaryRatioThreshold,
+            minMixedPeakPhred: args.minMixedPeakPhred,
+            lowSnrThreshold: args.lowSnrThreshold,
+            penalizeLowSnrInTrim: args.penalizeLowSnrInTrim,
+          });
+          return isSummaryOnly ? { ...qc, fileName: redactPath(qc.fileName) } : qc;
+        });
+
+        let passCount = 0;
+        let warnCount = 0;
+        let failCount = 0;
+        let trimmedSum = 0;
+        let hqPhredSum = 0;
+        let medianSnrSum = 0;
+        let tracesWithMixedBases = 0;
+
+        for (const r of reports) {
+          if (r.qcStatus === "pass") passCount++;
+          else if (r.qcStatus === "warn") warnCount++;
+          else failCount++;
+          trimmedSum += r.trimmedLength;
+          hqPhredSum += r.meanPhredHq;
+          medianSnrSum += r.snr.medianSnr;
+          if (r.mixedBases.hqCount > 0) tracesWithMixedBases++;
+        }
+        const n = reports.length;
+
+        return okResult({
+          ok: true,
+          count: n,
+          summary: {
+            passCount,
+            warnCount,
+            failCount,
+            meanTrimmedLength: Math.round((trimmedSum / n) * 100) / 100,
+            meanHqPhred: Math.round((hqPhredSum / n) * 100) / 100,
+            meanMedianSnr: Math.round((medianSnrSum / n) * 100) / 100,
+            tracesWithMixedBases,
+          },
+          reports,
         });
       } catch (err) {
         return errResult(err);

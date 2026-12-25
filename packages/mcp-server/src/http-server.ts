@@ -282,6 +282,30 @@ function getHeaderSingleValue(req: IncomingMessage, name: string): string | unde
   return typeof val === "string" && val.length > 0 ? val : undefined;
 }
 
+function extractRawHeaderValues(req: IncomingMessage, targetName: string): string[] {
+  const lower = targetName.toLowerCase();
+  const out: string[] = [];
+  const raw = req.rawHeaders;
+  if (Array.isArray(raw) && raw.length >= 2) {
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      if (raw[i]?.toLowerCase() === lower) {
+        out.push(raw[i + 1] ?? "");
+      }
+    }
+    return out;
+  }
+  const fallback = req.headers[lower];
+  if (Array.isArray(fallback)) return fallback;
+  if (typeof fallback === "string") return [fallback];
+  return [];
+}
+
+function isJsonContentTypeHeader(rawContentType: string | undefined): boolean {
+  if (!rawContentType) return false;
+  const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/json" || mediaType.endsWith("+json");
+}
+
 function isInitPayload(body: unknown): boolean {
   if (Array.isArray(body)) {
     return body.some((item) => isInitializeRequest(item));
@@ -674,8 +698,16 @@ export async function startPStashHttpMcpServer(
       return;
     }
 
-    // 2. Enforce strict Origin allowlist (never Access-Control-Allow-Origin: *)
-    const requestOrigin = getHeaderSingleValue(req, "origin");
+    // 2. Enforce strict Origin allowlist (reject duplicate/comma-joined Origin headers; never Access-Control-Allow-Origin: *)
+    const rawOrigins = extractRawHeaderValues(req, "origin");
+    if (rawOrigins.length > 1 || (rawOrigins.length === 1 && rawOrigins[0].includes(","))) {
+      sendJson(res, 403, {
+        error: "Forbidden",
+        message: "Multiple or duplicate Origin headers are not permitted.",
+      });
+      return;
+    }
+    const requestOrigin = rawOrigins[0]?.trim() || undefined;
     if (requestOrigin) {
       if (!isAllowedOrigin(requestOrigin, allowedOrigins)) {
         sendJson(res, 403, {
@@ -755,6 +787,19 @@ export async function startPStashHttpMcpServer(
         const sessionId = getHeaderSingleValue(req, "mcp-session-id");
 
         if (method === "POST") {
+          const contentTypeHeader = getHeaderSingleValue(req, "content-type");
+          if (!isJsonContentTypeHeader(contentTypeHeader)) {
+            sendJson(res, 415, {
+              jsonrpc: "2.0",
+              error: {
+                code: -32000,
+                message: 'Unsupported Media Type: POST /mcp requires "Content-Type: application/json".',
+              },
+              id: null,
+            });
+            return;
+          }
+
           let parsedBody: unknown;
           try {
             parsedBody = await readJsonBody(req);
@@ -918,6 +963,10 @@ export async function startPStashHttpMcpServer(
       },
     });
   });
+
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 5_000;
 
   await new Promise<void>((resolve, reject) => {
     const onError = (err: Error) => {

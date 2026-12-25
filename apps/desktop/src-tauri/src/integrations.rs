@@ -279,13 +279,38 @@ pub struct ApiProxyResponse {
     pub bytes_base64: Option<String>,
 }
 
+pub(crate) fn check_proxy_url_offline_policy(
+    offline: &crate::StrictOfflineState,
+    parsed: &url::Url,
+) -> Result<(), String> {
+    if !offline.is_enabled() {
+        return Ok(());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_allowed_loopback = parsed.scheme() == "http"
+        && ALLOWED_LOOPBACK_HOSTS.contains(&host.as_str())
+        && parsed
+            .port()
+            .map(|p| ALLOWED_LOOPBACK_PORTS.contains(&p))
+            .unwrap_or(false);
+    if is_allowed_loopback {
+        return Ok(());
+    }
+    offline.require_online("external api_proxy_request")
+}
+
 /// Allowlisted CORS-free HTTP relay for Notion, Google Workspace, BYOK LLMs, and local Ollama.
 #[tauri::command]
 pub async fn api_proxy_request(
     http_state: State<'_, IntegrationHttpClient>,
+    offline_state: State<'_, crate::StrictOfflineState>,
     req: ApiProxyRequest,
 ) -> Result<ApiProxyResponse, String> {
     let mut current_url = is_allowed_proxy_url(&req.url)?;
+    check_proxy_url_offline_policy(offline_state.inner(), &current_url)?;
     let mut current_method =
         reqwest::Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|_| format!("Invalid HTTP method '{}'", req.method))?;
@@ -341,6 +366,7 @@ pub async fn api_proxy_request(
                 )
             })?;
             let same_origin = validate_redirect_hop(&current_url, &next_url)?;
+            check_proxy_url_offline_policy(offline_state.inner(), &next_url)?;
 
             if !same_origin {
                 current_headers.retain(|(name, _)| {
@@ -870,5 +896,41 @@ mod tests {
         let over_err = decode_proxy_request_body(None, Some(&over_b64))
             .expect_err("must reject >16 MiB decoded bodyBase64");
         assert!(over_err.contains("cap"));
+    }
+
+    #[test]
+    fn strict_offline_state_blocks_external_https_proxy_and_persists_atomically() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pstash_strict_offline_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let persist_file = dir.join(".pstash").join("strict-offline.json");
+
+        let state = crate::StrictOfflineState::with_persist_path(persist_file.clone());
+        assert!(!state.is_enabled());
+
+        let notion_url = url::Url::parse("https://api.notion.com/v1/users/me").unwrap();
+        let loopback_url = url::Url::parse("http://127.0.0.1:11434/api/tags").unwrap();
+        assert!(check_proxy_url_offline_policy(&state, &notion_url).is_ok());
+
+        state.set_and_persist(true).expect("persist offline=true");
+        assert!(state.is_enabled());
+        assert!(check_proxy_url_offline_policy(&state, &notion_url).is_err());
+        assert!(check_proxy_url_offline_policy(&state, &loopback_url).is_ok());
+        assert!(state.require_online("check_for_updates").is_err());
+        assert!(state.require_online("oauth_pkce_login").is_err());
+        assert!(state.require_online("open_release_url").is_err());
+
+        // Reloading from persisted path preserves enabled=true
+        let reloaded = crate::StrictOfflineState::with_persist_path(persist_file);
+        assert!(reloaded.is_enabled());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

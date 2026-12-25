@@ -361,13 +361,34 @@ class PayloadTooLargeError extends Error {
   }
 }
 
+const MAX_FASTA_FALLBACK_BYTES = 64 * 1024 * 1024; // 64 MiB cap for pure-TS FASTA off-target fallback
+const MAX_GTF_FALLBACK_BYTES = 64 * 1024 * 1024; // 64 MiB cap for GTF/GFF annotation fallback
+
+function extractRawHeaderValues(req: IncomingMessage, targetName: string): string[] {
+  const lower = targetName.toLowerCase();
+  const out: string[] = [];
+  const raw = req.rawHeaders;
+  if (Array.isArray(raw) && raw.length >= 2) {
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+      if (raw[i]?.toLowerCase() === lower) {
+        out.push(raw[i + 1] ?? "");
+      }
+    }
+    return out;
+  }
+  const fallback = req.headers[lower];
+  if (Array.isArray(fallback)) return fallback;
+  if (typeof fallback === "string") return [fallback];
+  return [];
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBytes: number,
 ): Promise<Record<string, unknown>> {
   const contentLength = Number(req.headers["content-length"]);
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    req.resume();
+    req.pause();
     throw new PayloadTooLargeError(maxBytes);
   }
 
@@ -378,6 +399,8 @@ async function readJsonBody(
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > maxBytes) {
+      chunks.length = 0;
+      req.pause();
       throw new PayloadTooLargeError(maxBytes);
     }
     chunks.push(buf);
@@ -602,9 +625,15 @@ export async function createGenomeApiServer(
 
     const method = (req.method ?? "GET").toUpperCase();
     const urlPath = (req.url ?? "/").split("?")[0];
-    const rawOrigin = Array.isArray(req.headers.origin)
-      ? req.headers.origin[0]
-      : req.headers.origin;
+    const rawOrigins = extractRawHeaderValues(req, "origin");
+    if (rawOrigins.length > 1 || (rawOrigins.length === 1 && rawOrigins[0].includes(","))) {
+      sendJson(res, 403, {
+        ok: false,
+        error: "Multiple or duplicate Origin headers are not permitted.",
+      });
+      return;
+    }
+    const rawOrigin = rawOrigins[0]?.trim() || undefined;
     const cors = resolveCorsOrigin(rawOrigin, configuredCorsOrigin);
 
     if (!cors.allowed) {
@@ -707,6 +736,10 @@ export async function createGenomeApiServer(
         bodyObj = await readJsonBody(req, maxBodyBytes);
       } catch (err) {
         if (err instanceof PayloadTooLargeError) {
+          res.setHeader("Connection", "close");
+          res.once("finish", () => {
+            req.destroy();
+          });
           sendJson(res, 413, { ok: false, error: err.message }, corsOrigin);
           return;
         }
@@ -840,12 +873,29 @@ export async function createGenomeApiServer(
         }
 
         if (fastaMatch) {
+          const fastaStat = fs.statSync(fastaMatch.path);
+          if (fastaStat.size > MAX_FASTA_FALLBACK_BYTES) {
+            sendJson(
+              res,
+              413,
+              {
+                ok: false,
+                error: `Genome '${payload.genomeId}' FASTA file (${fastaStat.size} bytes) exceeds the ${MAX_FASTA_FALLBACK_BYTES}-byte pure-TS fallback limit; build a .pvgenome binary index first.`,
+              },
+              corsOrigin,
+            );
+            return;
+          }
           const fastaText = fs.readFileSync(fastaMatch.path, "utf8");
           const stemPath = fastaMatch.path.replace(/\.(fa|fasta|fna)$/i, "");
           let gtfText: string | undefined;
           for (const ext of [".gtf", ".gff3", ".gff"]) {
-            if (fs.existsSync(stemPath + ext)) {
-              gtfText = fs.readFileSync(stemPath + ext, "utf8");
+            const candidateGtf = stemPath + ext;
+            if (fs.existsSync(candidateGtf)) {
+              const gtfStat = fs.statSync(candidateGtf);
+              if (gtfStat.size <= MAX_GTF_FALLBACK_BYTES) {
+                gtfText = fs.readFileSync(candidateGtf, "utf8");
+              }
               break;
             }
           }
@@ -900,6 +950,10 @@ export async function createGenomeApiServer(
       corsOrigin,
     );
   });
+
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 60_000;
+  server.keepAliveTimeout = 5_000;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

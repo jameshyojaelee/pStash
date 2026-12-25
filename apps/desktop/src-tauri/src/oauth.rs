@@ -375,8 +375,10 @@ async fn write_and_close(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
 pub async fn oauth_pkce_login(
     app: tauri::AppHandle,
     http_state: tauri::State<'_, crate::integrations::IntegrationHttpClient>,
+    offline_state: tauri::State<'_, crate::StrictOfflineState>,
     req: OAuthPkceStartRequest,
 ) -> Result<OAuthPkceResult, String> {
+    offline_state.require_online("oauth_pkce_login")?;
     let provider = req.provider.trim().to_ascii_lowercase();
     if provider != "google" && provider != "notion" {
         return Err("Unsupported OAuth provider (expected 'google' or 'notion')".to_string());

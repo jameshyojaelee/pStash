@@ -450,10 +450,63 @@ export function applyOwczarzySaltCorrection(
  *
  * Defaults to the NEB Q5 profile unless `params.polymerase` is specified.
  */
+/**
+ * Validate physical finiteness and domain bounds of optional oligonucleotide `ThermoParams`.
+ * Throws `RangeError` on `NaN`, `Infinity`, negative salt/dNTP concentrations, non-positive
+ * primer concentration, or non-physical absolute temperatures (`<= -273.15°C`).
+ */
+export function validateThermoParams(params?: ThermoParams): void {
+  if (!params) return;
+  if (params.monovalentMm !== undefined) {
+    if (!Number.isFinite(params.monovalentMm) || params.monovalentMm < 0 || params.monovalentMm > 5000) {
+      throw new RangeError(
+        `Invalid monovalentMm (${String(params.monovalentMm)}): must be a finite number in [0, 5000] mM`,
+      );
+    }
+  }
+  if (params.mg2Mm !== undefined) {
+    if (!Number.isFinite(params.mg2Mm) || params.mg2Mm < 0 || params.mg2Mm > 1000) {
+      throw new RangeError(
+        `Invalid mg2Mm (${String(params.mg2Mm)}): must be a finite number in [0, 1000] mM`,
+      );
+    }
+  }
+  if (params.dntpMm !== undefined) {
+    if (!Number.isFinite(params.dntpMm) || params.dntpMm < 0 || params.dntpMm > 1000) {
+      throw new RangeError(
+        `Invalid dntpMm (${String(params.dntpMm)}): must be a finite number in [0, 1000] mM`,
+      );
+    }
+  }
+  if (params.primerConcentrationNm !== undefined) {
+    if (
+      !Number.isFinite(params.primerConcentrationNm) ||
+      params.primerConcentrationNm <= 0 ||
+      params.primerConcentrationNm > 1e8
+    ) {
+      throw new RangeError(
+        `Invalid primerConcentrationNm (${String(params.primerConcentrationNm)}): must be a finite number in (0, 1e8] nM`,
+      );
+    }
+  }
+  if (params.temperatureC !== undefined) {
+    if (
+      !Number.isFinite(params.temperatureC) ||
+      params.temperatureC <= -KELVIN_OFFSET ||
+      params.temperatureC > 200
+    ) {
+      throw new RangeError(
+        `Invalid temperatureC (${String(params.temperatureC)}): must be a finite temperature in (-273.15, 200] °C`,
+      );
+    }
+  }
+}
+
 export function calculateTm(
   sequence: string,
   params?: ThermoParams & { _customProfile?: PolymeraseProfile },
 ): TmResult {
+  validateThermoParams(params);
   const clean = normalizeOligoSequence(sequence);
   const explicitSaltWithoutPolymerase =
     params?.polymerase === undefined &&
