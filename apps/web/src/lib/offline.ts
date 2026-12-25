@@ -26,6 +26,32 @@ export function setStrictOffline(enabled: boolean): boolean {
   }
 }
 
+/**
+ * Hydrate frontend Strict Offline state from native `~/.pstash/strict-offline.json` on startup
+ * BEFORE pushing any WebView state back to Rust, preventing fresh/cleared `localStorage` from
+ * silently wiping a persisted native `{"enabled": true}` offline policy.
+ */
+export async function hydrateNativeStrictOffline(
+  invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>,
+): Promise<boolean> {
+  let nativeEnabled = false;
+  try {
+    nativeEnabled = Boolean(await invoke("get_strict_offline"));
+  } catch {
+    nativeEnabled = false;
+  }
+  const currentLocal = isStrictOffline();
+  const merged = nativeEnabled || currentLocal;
+  if (merged !== currentLocal) {
+    setStrictOffline(merged);
+  }
+  if (merged && !nativeEnabled) {
+    await invoke("set_strict_offline", { enabled: true }).catch(() => {});
+    await invoke("oauth_pkce_cancel").catch(() => {});
+  }
+  return merged;
+}
+
 export function syncOfflinePreference(event: StorageEvent): void {
   if (
     (event.key === OFFLINE_KEY || event.key === null) &&

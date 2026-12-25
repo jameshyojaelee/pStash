@@ -86,17 +86,19 @@ function isWcPair(a: string, b: string): boolean {
 
 /**
  * Compute effective monovalent Na+ equivalent molarity (M) from ThermoParams
- * for SantaLucia salt entropy scaling: [Na+]_eq = [Mon+] + 3.3 * sqrt([Mg2+]_free).
+ * for SantaLucia salt entropy scaling (von Ahsen et al. 2001 / Primer3 empirical equivalence):
+ *   [Na+]_eq (M) = [Mon+] (M) + 0.12 * sqrt([Mg2+]_free (mM))
+ *                ≈ [Mon+] (M) + 3.7947 * sqrt([Mg2+]_free (M)).
  */
 function effectiveNaMolar(params?: ThermoParams): number {
   const profile = getPolymeraseProfile(params?.polymerase ?? "q5");
   const monMm = params?.monovalentMm ?? profile.monovalentMolarityMm;
   const mgMm = params?.mg2Mm ?? profile.mg2MolarityMm;
   const dntpMm = params?.dntpMm ?? profile.dntpMolarityMm;
-  const freeMgM = Math.max(0, mgMm - dntpMm) * 1e-3;
+  const freeMgMm = Math.max(0, mgMm - dntpMm);
   const monM = Math.max(0, monMm) * 1e-3;
-  // Convert free Mg2+ to equivalent monovalent activity (SantaLucia / von Ahsen)
-  const eqNa = monM + 0.12 * Math.sqrt(freeMgM * 1e3);
+  // Convert free Mg2+ (mM) to equivalent monovalent activity (M) per von Ahsen (2001) / Primer3
+  const eqNa = monM + 0.12 * Math.sqrt(freeMgMm);
   return Math.max(1e-4, Math.min(2.0, eqNa));
 }
 
@@ -371,11 +373,34 @@ export function analyzeHairpin(
 
       if (maxContig < minStem) continue;
 
-      // Incremental O(1)-per-step 4-state IUPAC trellis across L = 1 .. maxContig (O(n^3) total)
-      let prevValid = [false, false, false, false];
-      let prevDH = [0, 0, 0, 0];
-      let prevDS = [0, 0, 0, 0];
-      let prevDG = [0, 0, 0, 0];
+      // O(1)-per-step 3-slot lag IUPAC trellis across t = 0 .. maxContig - 1 (strictly O(n^2) total!)
+      // Simultaneously evaluates BOTH the full outer run (d = 0, preserving 3'-involvement tie-breaking)
+      // AND every trimmed inner sub-stem [d .. t] (t - d + 1 >= minStem = 3) so destabilizing outer A·T
+      // base pairs never mask a stronger inner G·C core stem at PCR annealing temperatures.
+      let fullValid = [false, false, false, false];
+      let fullDH = [0, 0, 0, 0];
+      let fullDS = [0, 0, 0, 0];
+      let fullDG = [0, 0, 0, 0];
+
+      // Lag states for optimal inner sub-stem ending at step t:
+      // len1: sub-stem of length 1 started at t
+      // len2: sub-stem of length 2 started at t - 1
+      // ge3:  best sub-stem of length >= 3 started at optStart[cIdx] <= t - 2
+      let len1Valid = [false, false, false, false];
+      let len1DH = [0, 0, 0, 0];
+      let len1DS = [0, 0, 0, 0];
+      let len1Start = [0, 0, 0, 0];
+
+      let len2Valid = [false, false, false, false];
+      let len2DH = [0, 0, 0, 0];
+      let len2DS = [0, 0, 0, 0];
+      let len2Start = [0, 0, 0, 0];
+
+      let ge3Valid = [false, false, false, false];
+      let ge3DH = [0, 0, 0, 0];
+      let ge3DS = [0, 0, 0, 0];
+      let ge3DG = [0, 0, 0, 0];
+      let ge3Start = [0, 0, 0, 0];
 
       const allowed0 = allowedPairedTopBases(seq[i], seq[j]);
       for (const b0 of allowed0) {
@@ -383,94 +408,196 @@ export function analyzeHairpin(
         const isAT = b0 === "A" || b0 === "T";
         const dH0 = isAT ? termAT.dH : 0;
         const dS0 = isAT ? termAT.dS : 0;
-        prevValid[idx0] = true;
-        prevDH[idx0] = dH0;
-        prevDS[idx0] = dS0;
-        prevDG[idx0] = dH0 - (tempK * dS0) / 1000;
+        const dG0 = dH0 - (tempK * dS0) / 1000;
+        fullValid[idx0] = true;
+        fullDH[idx0] = dH0;
+        fullDS[idx0] = dS0;
+        fullDG[idx0] = dG0;
+        len1Valid[idx0] = true;
+        len1DH[idx0] = dH0;
+        len1DS[idx0] = dS0;
+        len1Start[idx0] = 0;
       }
 
-      for (let L = 2; L <= maxContig; L++) {
-        const k = L - 1;
-        const allowedCur = allowedPairedTopBases(seq[i + k], seq[j - k]);
-        const nextValid = [false, false, false, false];
-        const nextDH = [0, 0, 0, 0];
-        const nextDS = [0, 0, 0, 0];
-        const nextDG = [
+      const considerCandidate = (
+        candDG: number,
+        candDH: number,
+        candTotalDS: number,
+        startOff: number,
+        endStep: number,
+      ) => {
+        if (!Number.isFinite(candDG)) return;
+        const subLen = endStep - startOff + 1;
+        const stem5Start = i + startOff;
+        const stem3Start = j - endStep;
+        const stem3Outer = j - startOff;
+        const tmC =
+          candTotalDS < 0 ? (candDH * 1000) / candTotalDS - KELVIN_OFFSET : 0;
+        const involves3Prime = stem3Outer >= n - 2;
+        if (
+          candDG < bestDeltaG - 0.05 ||
+          (Math.abs(candDG - bestDeltaG) <= 0.05 &&
+            ((involves3Prime && !bestInvolves3Prime) ||
+              (involves3Prime === bestInvolves3Prime && candDG < bestDeltaG)))
+        ) {
+          bestDeltaG = candDG;
+          bestTm = tmC;
+          bestStemLen = subLen;
+          bestStem5Start = stem5Start;
+          bestStem3Start = stem3Start;
+          bestInvolves3Prime = involves3Prime;
+        }
+      };
+
+      for (let t = 1; t < maxContig; t++) {
+        const allowedCur = allowedPairedTopBases(seq[i + t], seq[j - t]);
+
+        const nextFullValid = [false, false, false, false];
+        const nextFullDH = [0, 0, 0, 0];
+        const nextFullDS = [0, 0, 0, 0];
+        const nextFullDG = [
           Number.POSITIVE_INFINITY,
           Number.POSITIVE_INFINITY,
           Number.POSITIVE_INFINITY,
           Number.POSITIVE_INFINITY,
         ];
 
+        const nextGe3Valid = [false, false, false, false];
+        const nextGe3DH = [0, 0, 0, 0];
+        const nextGe3DS = [0, 0, 0, 0];
+        const nextGe3DG = [
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+        ];
+        const nextGe3Start = [0, 0, 0, 0];
+
+        const nextLen2Valid = [false, false, false, false];
+        const nextLen2DH = [0, 0, 0, 0];
+        const nextLen2DS = [0, 0, 0, 0];
+        const nextLen2Start = [0, 0, 0, 0];
+        const nextLen2DG = [
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+          Number.POSITIVE_INFINITY,
+        ];
+
+        const nextLen1Valid = [false, false, false, false];
+        const nextLen1DH = [0, 0, 0, 0];
+        const nextLen1DS = [0, 0, 0, 0];
+        const nextLen1Start = [t, t, t, t];
+
         for (const bCur of allowedCur) {
           const curIdx = BASE_IDX[bCur];
+          const isAT = bCur === "A" || bCur === "T";
+          nextLen1Valid[curIdx] = true;
+          nextLen1DH[curIdx] = isAT ? termAT.dH : 0;
+          nextLen1DS[curIdx] = isAT ? termAT.dS : 0;
+
           for (let pIdx = 0; pIdx < 4; pIdx++) {
-            if (!prevValid[pIdx]) continue;
             const nn = NN_PARAMS_SANTALUCIA_1998[CONCRETE_BASES[pIdx] + bCur];
             if (!nn) continue;
-            const candDH = prevDH[pIdx] + nn.dH;
-            const candDS = prevDS[pIdx] + nn.dS + saltStepDS;
-            const candDG = candDH - (tempK * candDS) / 1000;
-            if (!nextValid[curIdx] || candDG < nextDG[curIdx]) {
-              nextValid[curIdx] = true;
-              nextDH[curIdx] = candDH;
-              nextDS[curIdx] = candDS;
-              nextDG[curIdx] = candDG;
+
+            if (fullValid[pIdx]) {
+              const candDH = fullDH[pIdx] + nn.dH;
+              const candDS = fullDS[pIdx] + nn.dS + saltStepDS;
+              const candDG = candDH - (tempK * candDS) / 1000;
+              if (!nextFullValid[curIdx] || candDG < nextFullDG[curIdx]) {
+                nextFullValid[curIdx] = true;
+                nextFullDH[curIdx] = candDH;
+                nextFullDS[curIdx] = candDS;
+                nextFullDG[curIdx] = candDG;
+              }
+            }
+
+            if (len1Valid[pIdx]) {
+              const candDH = len1DH[pIdx] + nn.dH;
+              const candDS = len1DS[pIdx] + nn.dS + saltStepDS;
+              const candDG = candDH - (tempK * candDS) / 1000;
+              if (!nextLen2Valid[curIdx] || candDG < nextLen2DG[curIdx]) {
+                nextLen2Valid[curIdx] = true;
+                nextLen2DH[curIdx] = candDH;
+                nextLen2DS[curIdx] = candDS;
+                nextLen2DG[curIdx] = candDG;
+                nextLen2Start[curIdx] = len1Start[pIdx];
+              }
+            }
+
+            if (len2Valid[pIdx]) {
+              const candDH = len2DH[pIdx] + nn.dH;
+              const candDS = len2DS[pIdx] + nn.dS + saltStepDS;
+              const candDG = candDH - (tempK * candDS) / 1000;
+              if (!nextGe3Valid[curIdx] || candDG < nextGe3DG[curIdx]) {
+                nextGe3Valid[curIdx] = true;
+                nextGe3DH[curIdx] = candDH;
+                nextGe3DS[curIdx] = candDS;
+                nextGe3DG[curIdx] = candDG;
+                nextGe3Start[curIdx] = len2Start[pIdx];
+              }
+            }
+
+            if (ge3Valid[pIdx]) {
+              const candDH = ge3DH[pIdx] + nn.dH;
+              const candDS = ge3DS[pIdx] + nn.dS + saltStepDS;
+              const candDG = candDH - (tempK * candDS) / 1000;
+              if (!nextGe3Valid[curIdx] || candDG < nextGe3DG[curIdx]) {
+                nextGe3Valid[curIdx] = true;
+                nextGe3DH[curIdx] = candDH;
+                nextGe3DS[curIdx] = candDS;
+                nextGe3DG[curIdx] = candDG;
+                nextGe3Start[curIdx] = ge3Start[pIdx];
+              }
             }
           }
         }
 
-        prevValid = nextValid;
-        prevDH = nextDH;
-        prevDS = nextDS;
-        prevDG = nextDG;
+        fullValid = nextFullValid;
+        fullDH = nextFullDH;
+        fullDS = nextFullDS;
+        fullDG = nextFullDG;
+        len1Valid = nextLen1Valid;
+        len1DH = nextLen1DH;
+        len1DS = nextLen1DS;
+        len1Start = nextLen1Start;
+        len2Valid = nextLen2Valid;
+        len2DH = nextLen2DH;
+        len2DS = nextLen2DS;
+        len2Start = nextLen2Start;
+        ge3Valid = nextGe3Valid;
+        ge3DH = nextGe3DH;
+        ge3DS = nextGe3DS;
+        ge3DG = nextGe3DG;
+        ge3Start = nextGe3Start;
 
+        const L = t + 1;
         if (L < minStem) continue;
-        const stem5End = i + L;
-        const stem3Start = j - L + 1;
-        const loopLen = stem3Start - stem5End;
+        const loopLen = j - t - (i + t + 1) + 1;
         if (loopLen < minLoop) continue;
 
         const loop = hairpinLoopEnergy(loopLen, tempK);
-        let bestStepDG = Number.POSITIVE_INFINITY;
-        let bestStepDH = 0;
-        let bestStepTotalDS = 0;
 
+        // 1. Evaluate full outer stem (startOff = 0)
         for (let cIdx = 0; cIdx < 4; cIdx++) {
-          if (!prevValid[cIdx]) continue;
+          if (!fullValid[cIdx]) continue;
           const endBase = CONCRETE_BASES[cIdx];
           const isAT = endBase === "A" || endBase === "T";
-          const dH = prevDH[cIdx] + (isAT ? termAT.dH : 0);
-          const totalDS = prevDS[cIdx] + (isAT ? termAT.dS : 0) + loop.dS;
+          const dH = fullDH[cIdx] + (isAT ? termAT.dH : 0);
+          const totalDS = fullDS[cIdx] + (isAT ? termAT.dS : 0) + loop.dS;
           const dG = dH - (tempK * totalDS) / 1000;
-          if (dG < bestStepDG) {
-            bestStepDG = dG;
-            bestStepDH = dH;
-            bestStepTotalDS = totalDS;
-          }
+          considerCandidate(dG, dH, totalDS, 0, t);
         }
 
-        if (!Number.isFinite(bestStepDG)) continue;
-
-        // Unimolecular hairpin Tm (°C)
-        const tmC =
-          bestStepTotalDS < 0
-            ? (bestStepDH * 1000) / bestStepTotalDS - KELVIN_OFFSET
-            : 0;
-        const involves3Prime = j >= n - 2;
-
-        // Prefer lower ΔG; break near-ties by 3' involvement or longer stem
-        if (
-          bestStepDG < bestDeltaG - 0.05 ||
-          (Math.abs(bestStepDG - bestDeltaG) <= 0.05 &&
-            (involves3Prime && !bestInvolves3Prime))
-        ) {
-          bestDeltaG = bestStepDG;
-          bestTm = tmC;
-          bestStemLen = L;
-          bestStem5Start = i;
-          bestStem3Start = stem3Start;
-          bestInvolves3Prime = involves3Prime;
+        // 2. Evaluate optimal trimmed inner sub-stem (startOff = ge3Start[cIdx] >= 0)
+        for (let cIdx = 0; cIdx < 4; cIdx++) {
+          if (!ge3Valid[cIdx] || ge3Start[cIdx] === 0) continue;
+          const endBase = CONCRETE_BASES[cIdx];
+          const isAT = endBase === "A" || endBase === "T";
+          const dH = ge3DH[cIdx] + (isAT ? termAT.dH : 0);
+          const totalDS = ge3DS[cIdx] + (isAT ? termAT.dS : 0) + loop.dS;
+          const dG = dH - (tempK * totalDS) / 1000;
+          considerCandidate(dG, dH, totalDS, ge3Start[cIdx], t);
         }
       }
     }
@@ -650,6 +777,46 @@ function scanDimer(
           dS,
           mismatchPenaltyDG: 0,
         });
+
+        // Also check trimmed inner sub-runs (when outer A·T bases destabilize a core G·C duplex at high T)
+        if (run.len >= 4) {
+          let leftTrim = 0;
+          while (
+            leftTrim < run.len - 3 &&
+            /^[ATW]$/.test(subA[leftTrim])
+          ) {
+            leftTrim++;
+          }
+          let rightTrim = 0;
+          while (
+            rightTrim < run.len - leftTrim - 3 &&
+            /^[ATW]$/.test(subA[run.len - 1 - rightTrim])
+          ) {
+            rightTrim++;
+          }
+          if (leftTrim > 0 || rightTrim > 0) {
+            const trimmedStart = run.aStart + leftTrim;
+            const trimmedEnd = run.aEnd - rightTrim;
+            if (trimmedEnd - trimmedStart >= 3) {
+              const inner = evaluateHelixStackThermoIupac(
+                seqA.slice(trimmedStart, trimmedEnd),
+                seqBRev.slice(trimmedStart - shift, trimmedEnd - shift),
+                naMolar,
+                tempK,
+                true,
+                false,
+              );
+              blocks.push({
+                aStart: trimmedStart,
+                aEnd: trimmedEnd,
+                maxContigLen: trimmedEnd - trimmedStart,
+                dH: inner.dH,
+                dS: inner.dS,
+                mismatchPenaltyDG: 0,
+              });
+            }
+          }
+        }
       }
       // Bridge across one or more consecutive 1-bp internal mismatches when flanking stems are >= 2 bp,
       // applying bimolecular initiation ONLY at the outer duplex termini (never at internal mismatch boundaries).
@@ -705,7 +872,26 @@ function scanDimer(
     for (const blk of blocks) {
       const deltaG = blk.dH - (tempK * blk.dS) / 1000 + blk.mismatchPenaltyDG;
       const effDS = blk.dS - (blk.mismatchPenaltyDG * 1000) / tempK;
-      const denom = effDS + GAS_CONSTANT_CAL * Math.log(ctMolar / symDivisor);
+      // For degenerate IUPAC self_dimer where an index aligns against itself (`2 * pos === lenA - 1 + shift`),
+      // no single concrete sequence in the pool can pair base `pos` with itself as a homodimer;
+      // pairing occurs only as a cross-species heterodimer (`symDivisor = 4`) between two distinct
+      // sub-species diluted across the degenerate pool (`ctMolar / selfPairDegeneracy`).
+      let blkSymDivisor = symDivisor;
+      let blkCtMolar = ctMolar;
+      if (kind === "self_dimer") {
+        const doubleSelfPos = lenA - 1 + shift;
+        if (doubleSelfPos % 2 === 0) {
+          const selfPos = doubleSelfPos / 2;
+          if (selfPos >= blk.aStart && selfPos < blk.aEnd) {
+            const degenCount = IUPAC_EXPANSION[seqA[selfPos]]?.length ?? 1;
+            if (degenCount > 1) {
+              blkSymDivisor = 4;
+              blkCtMolar = Math.max(1e-15, ctMolar / degenCount);
+            }
+          }
+        }
+      }
+      const denom = effDS + GAS_CONSTANT_CAL * Math.log(blkCtMolar / blkSymDivisor);
       const tmC = denom < 0 ? (blk.dH * 1000) / denom - KELVIN_OFFSET : 0;
 
       // Check polymerase-extendable 3' end involvement:

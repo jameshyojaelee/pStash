@@ -224,9 +224,9 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 58 tools, vault resources, and prebuilt prompts", async () => {
+  it("registers all 59 tools, vault resources, and prebuilt prompts", async () => {
     expect(getServerInfo().toolCount).toBe(ALL_TOOL_NAMES.length);
-    expect(ALL_TOOL_NAMES.length).toBe(58);
+    expect(ALL_TOOL_NAMES.length).toBe(59);
     expect(mcpInstance.sync.connectTimeoutMs).toBe(5000);
 
     const toolsRes = await client.listTools();
@@ -237,6 +237,7 @@ describe("@pstash/mcp-server E2E", () => {
     expect(names).toContain("crispr_design_base_editing");
     expect(names).toContain("construct_find_primer_binding_sites");
     expect(names).toContain("chromatogram_qc");
+    expect(names).toContain("construct_recommend_diagnostic_digest");
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();

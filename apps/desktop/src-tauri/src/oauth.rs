@@ -537,6 +537,10 @@ pub async fn oauth_pkce_login(
         "Did not receive a valid /oauth/callback request before connection limit".to_string()
     })?;
 
+    // Re-check Strict Offline immediately before outbound token exchange to close any
+    // race where Strict Offline was enabled right as `/oauth/callback` arrived.
+    offline_state.require_online("oauth_pkce_token_exchange")?;
+
     let client = http_state.client();
 
     let resp = if provider == "google" {

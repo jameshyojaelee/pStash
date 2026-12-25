@@ -5,6 +5,7 @@ import { checkForAppUpdates, openReleaseDownload } from "./update-checker";
 import {
   OFFLINE_KEY,
   OFFLINE_MESSAGE,
+  hydrateNativeStrictOffline,
   isStrictOffline,
   setStrictOffline,
   syncOfflinePreference,
@@ -104,5 +105,25 @@ describe("strict offline mode", () => {
       }),
     ).rejects.toThrow(OFFLINE_MESSAGE);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("P0-PS-2: hydrateNativeStrictOffline preserves persisted native strict-offline=true without wiping it on empty localStorage", async () => {
+    const localStorage = { getItem: vi.fn(() => null), setItem: vi.fn() };
+    vi.stubGlobal("window", { localStorage });
+    setStrictOffline(false);
+    localStorage.setItem.mockClear();
+
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "get_strict_offline") return true;
+      return true;
+    });
+
+    const merged = await hydrateNativeStrictOffline(invoke);
+    expect(merged).toBe(true);
+    expect(isStrictOffline()).toBe(true);
+    expect(localStorage.setItem).toHaveBeenCalledWith(OFFLINE_KEY, "true");
+    // Must NEVER invoke set_strict_offline({ enabled: false })!
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("get_strict_offline");
   });
 });

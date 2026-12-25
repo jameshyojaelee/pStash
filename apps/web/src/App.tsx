@@ -41,7 +41,12 @@ import {
 import { SplitNotebookView } from "./components/eln";
 import { ReadOnlyEmbedViewer } from "./components/embed";
 import { GuideBookModal } from "./guide/GuideBookModal";
-import { isStrictOffline, syncOfflinePreference, useStrictOffline } from "./lib/offline";
+import {
+  hydrateNativeStrictOffline,
+  isStrictOffline,
+  syncOfflinePreference,
+  useStrictOffline,
+} from "./lib/offline";
 import { buildUiContextSnapshot } from "./lib/ai-client";
 import { applyPStashDeepLink } from "./lib/deep-link-nav";
 import { pickMobileFiles } from "./lib/file-export";
@@ -86,6 +91,9 @@ function decodeBase64ToBytes(base64: string): Uint8Array {
 
 export function App() {
   const offline = useStrictOffline();
+  const offlineHydratedRef = useRef(false);
+  const lastSyncedOfflineRef = useRef<boolean | null>(null);
+
   useEffect(() => {
     window.addEventListener("storage", syncOfflinePreference);
     return () => window.removeEventListener("storage", syncOfflinePreference);
@@ -93,7 +101,33 @@ export function App() {
 
   useEffect(() => {
     const invoke = getTauriInvoke();
+    if (!invoke) {
+      offlineHydratedRef.current = true;
+      return;
+    }
+    let cancelled = false;
+    void hydrateNativeStrictOffline(invoke).then((merged) => {
+      if (cancelled) return;
+      lastSyncedOfflineRef.current = merged;
+      offlineHydratedRef.current = true;
+      const latest = isStrictOffline();
+      if (latest !== merged) {
+        lastSyncedOfflineRef.current = latest;
+        void invoke("set_strict_offline", { enabled: latest }).catch(() => {});
+        if (latest) void invoke("oauth_pkce_cancel").catch(() => {});
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!offlineHydratedRef.current) return;
+    if (lastSyncedOfflineRef.current === offline) return;
+    const invoke = getTauriInvoke();
     if (!invoke) return;
+    lastSyncedOfflineRef.current = offline;
     void invoke("set_strict_offline", { enabled: offline }).catch(() => {});
     if (offline) void invoke("oauth_pkce_cancel").catch(() => {});
   }, [offline]);

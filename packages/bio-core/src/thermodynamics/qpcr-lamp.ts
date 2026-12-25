@@ -84,6 +84,21 @@ function remapCircularOligoSpec(
   return { ...spec, start, end };
 }
 
+function validateTargetCoordinate(
+  val: number | undefined,
+  name: string,
+  seqLen: number,
+  allowSeqLen: boolean,
+): void {
+  if (val === undefined) return;
+  const maxAllowed = allowSeqLen ? seqLen : Math.max(0, seqLen - 1);
+  if (!Number.isInteger(val) || val < 0 || val > maxAllowed) {
+    throw new RangeError(
+      `Invalid ${name} (${String(val)}): expected integer in [0, ${maxAllowed}]`,
+    );
+  }
+}
+
 /**
  * Design ranked qPCR / TaqMan primer + hydrolysis probe assays (70-150 bp amplicons,
  * probe Tm 8-10°C above primers, avoiding 5'-G fluorescence quenching, optional exon-junction spanning).
@@ -93,6 +108,12 @@ export function designQpcrAssays(
   options: QpcrAssayOptions = {},
 ): QpcrTaqManAssay[] {
   const fullSeq = construct.sequence.toUpperCase().replace(/U/g, "T");
+  validateTargetCoordinate(options.targetStart, "targetStart", fullSeq.length, true);
+  validateTargetCoordinate(options.targetEnd, "targetEnd", fullSeq.length, true);
+  if (fullSeq.length > 0) {
+    validateTargetCoordinate(options.spanExonJunctionBp, "spanExonJunctionBp", fullSeq.length, false);
+  }
+
   if (
     construct.topology === "circular" &&
     fullSeq.length > 0 &&
@@ -101,8 +122,11 @@ export function designQpcrAssays(
     options.targetStart > options.targetEnd
   ) {
     const seqLen = fullSeq.length;
-    const originOffset = Math.max(0, Math.min(seqLen - 1, options.targetStart));
-    const headEnd = Math.max(0, Math.min(originOffset, options.targetEnd));
+    if (options.targetStart >= seqLen) {
+      throw new RangeError(`Invalid circular wrap targetStart (${options.targetStart}) >= sequence length (${seqLen})`);
+    }
+    const originOffset = options.targetStart;
+    const headEnd = Math.min(originOffset, options.targetEnd);
     const tailLen = seqLen - originOffset;
     const unwrappedSeq = fullSeq.slice(originOffset) + fullSeq.slice(0, headEnd);
     let mappedJunc: number | undefined;
@@ -135,10 +159,61 @@ export function designQpcrAssays(
       };
     });
   }
-  const startBound = Math.max(0, options.targetStart ?? 0);
-  const endBound = Math.min(fullSeq.length, options.targetEnd ?? fullSeq.length);
+
   const minAmp = Math.max(60, options.minAmpliconBp ?? 75);
   const maxAmp = Math.max(minAmp, options.maxAmpliconBp ?? 150);
+
+  // Full-plasmid circular scan (no explicit sub-window): append wrap-around overhang so amplicons
+  // crossing origin 0 (including `spanExonJunctionBp: 0`) are discovered seamlessly.
+  if (
+    construct.topology === "circular" &&
+    fullSeq.length >= minAmp &&
+    options.targetStart === undefined &&
+    options.targetEnd === undefined
+  ) {
+    const seqLen = fullSeq.length;
+    const wrapPad = Math.min(seqLen, maxAmp);
+    const wrappedSeq = fullSeq + fullSeq.slice(0, wrapPad);
+    const mappedJunc =
+      options.spanExonJunctionBp === 0 ? seqLen : options.spanExonJunctionBp;
+    const rawAssays = designQpcrAssays(
+      { ...construct, topology: "linear", sequence: wrappedSeq },
+      {
+        ...options,
+        targetStart: 0,
+        targetEnd: wrappedSeq.length,
+        spanExonJunctionBp: mappedJunc,
+        maxAssays: (options.maxAssays ?? 5) * 3,
+      },
+    );
+    const maxOut = options.maxAssays ?? 5;
+    const deduped: QpcrTaqManAssay[] = [];
+    for (const a of rawAssays) {
+      if (a.forward.start >= seqLen) continue;
+      const forward = remapCircularOligoSpec(a.forward, 0, seqLen);
+      const reverse = remapCircularOligoSpec(a.reverse, 0, seqLen);
+      const probe = remapCircularOligoSpec(a.probe, 0, seqLen);
+      const tooClose = deduped.some(
+        (s) =>
+          Math.abs(s.forward.start - forward.start) < 6 &&
+          Math.abs(s.reverse.end - reverse.end) < 6,
+      );
+      if (!tooClose) {
+        deduped.push({
+          ...a,
+          id: `qpcr-${forward.start}-${reverse.end}`,
+          forward,
+          reverse,
+          probe,
+        });
+        if (deduped.length >= maxOut) break;
+      }
+    }
+    return deduped;
+  }
+
+  const startBound = Math.max(0, options.targetStart ?? 0);
+  const endBound = Math.min(fullSeq.length, options.targetEnd ?? fullSeq.length);
   const targetPrimerTm = options.targetPrimerTm ?? 60;
   const targetProbeTm = targetPrimerTm + 9;
   const maxAssays = options.maxAssays ?? 5;
@@ -389,24 +464,30 @@ function pickLampOligo(
   let best: QpcrOligoSpec | null = null;
   let bestCost = Infinity;
 
-  for (let len = minLen; len <= maxLen; len++) {
-    const start = fromStart ? anchor : anchor - len;
-    const end = fromStart ? anchor + len : anchor;
-    if (start < minBound || end > maxBound) continue;
-    const raw = fullSeq.slice(start, end);
-    if (raw.length < len || raw.includes("N") || !/^[ACGT]+$/.test(raw)) continue;
-    const seq = strand === 1 ? raw : reverseComplement(raw);
-    const spec = makeOligoSpec(seq, start, end, strand);
-    const gcPen =
-      spec.gcPercent < 35
-        ? (35 - spec.gcPercent) * 0.4
-        : spec.gcPercent > 65
-          ? (spec.gcPercent - 65) * 0.4
-          : 0;
-    const cost = Math.abs(spec.tm - targetTm) + gcPen;
-    if (cost < bestCost) {
-      bestCost = cost;
-      best = spec;
+  for (let shift = 0; shift <= 4; shift++) {
+    const effAnchor = fromStart ? anchor + shift : anchor - shift;
+    for (let len = minLen; len <= maxLen; len++) {
+      const start = fromStart ? effAnchor : effAnchor - len;
+      const end = fromStart ? effAnchor + len : effAnchor;
+      if (start < minBound || end > maxBound) continue;
+      const raw = fullSeq.slice(start, end);
+      if (raw.length < len || raw.includes("N") || !/^[ACGT]+$/.test(raw)) continue;
+      const seq = strand === 1 ? raw : reverseComplement(raw);
+      if (/(A{6,}|C{6,}|G{6,}|T{6,})/.test(seq)) continue;
+      const spec = makeOligoSpec(seq, start, end, strand);
+      if (spec.gcPercent < 22 || spec.gcPercent > 78) continue;
+      if (Math.abs(spec.tm - targetTm) > 9.0) continue;
+      const gcPen =
+        spec.gcPercent < 35
+          ? (35 - spec.gcPercent) * 0.4
+          : spec.gcPercent > 65
+            ? (spec.gcPercent - 65) * 0.4
+            : 0;
+      const cost = Math.abs(spec.tm - targetTm) + gcPen + shift * 0.25;
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = spec;
+      }
     }
   }
   return best;
@@ -422,6 +503,9 @@ export function designLampPrimers(
   options: { targetStart?: number; targetEnd?: number; maxSets?: number } = {},
 ): LampPrimerSet[] {
   const fullSeq = construct.sequence.toUpperCase().replace(/U/g, "T");
+  validateTargetCoordinate(options.targetStart, "targetStart", fullSeq.length, true);
+  validateTargetCoordinate(options.targetEnd, "targetEnd", fullSeq.length, true);
+
   if (
     construct.topology === "circular" &&
     fullSeq.length > 0 &&
@@ -430,8 +514,11 @@ export function designLampPrimers(
     options.targetStart > options.targetEnd
   ) {
     const seqLen = fullSeq.length;
-    const originOffset = Math.max(0, Math.min(seqLen - 1, options.targetStart));
-    const headEnd = Math.max(0, Math.min(originOffset, options.targetEnd));
+    if (options.targetStart >= seqLen) {
+      throw new RangeError(`Invalid circular wrap targetStart (${options.targetStart}) >= sequence length (${seqLen})`);
+    }
+    const originOffset = options.targetStart;
+    const headEnd = Math.min(originOffset, options.targetEnd);
     const unwrappedSeq = fullSeq.slice(originOffset) + fullSeq.slice(0, headEnd);
     const unwrappedSets = designLampPrimers(
       { ...construct, topology: "linear", sequence: unwrappedSeq },
@@ -459,6 +546,51 @@ export function designLampPrimers(
         ...(loopB ? { loopB } : {}),
       };
     });
+  }
+
+  if (
+    construct.topology === "circular" &&
+    fullSeq.length >= 190 &&
+    options.targetStart === undefined &&
+    options.targetEnd === undefined
+  ) {
+    const seqLen = fullSeq.length;
+    const wrapPad = Math.min(seqLen, 260);
+    const wrappedSeq = fullSeq + fullSeq.slice(0, wrapPad);
+    const rawSets = designLampPrimers(
+      { ...construct, topology: "linear", sequence: wrappedSeq },
+      { targetStart: 0, targetEnd: wrappedSeq.length, maxSets: (options.maxSets ?? 3) * 3 },
+    );
+    const maxOut = options.maxSets ?? 3;
+    const remapped: LampPrimerSet[] = [];
+    for (const s of rawSets) {
+      if (s.f3.start >= seqLen) continue;
+      const f3 = remapCircularOligoSpec(s.f3, 0, seqLen);
+      const b3 = remapCircularOligoSpec(s.b3, 0, seqLen);
+      const f2 = remapCircularOligoSpec(s.f2, 0, seqLen);
+      const f1c = remapCircularOligoSpec(s.f1c, 0, seqLen);
+      const b2 = remapCircularOligoSpec(s.b2, 0, seqLen);
+      const b1c = remapCircularOligoSpec(s.b1c, 0, seqLen);
+      const loopF = s.loopF ? remapCircularOligoSpec(s.loopF, 0, seqLen) : undefined;
+      const loopB = s.loopB ? remapCircularOligoSpec(s.loopB, 0, seqLen) : undefined;
+      const overlaps = remapped.some((prev) => Math.abs(prev.f3.start - f3.start) < 20);
+      if (!overlaps) {
+        remapped.push({
+          ...s,
+          id: `lamp-${f3.start}`,
+          f3,
+          b3,
+          f2,
+          f1c,
+          b2,
+          b1c,
+          ...(loopF ? { loopF } : {}),
+          ...(loopB ? { loopB } : {}),
+        });
+        if (remapped.length >= maxOut) break;
+      }
+    }
+    return remapped;
   }
   const start = Math.max(0, options.targetStart ?? 0);
   const end = Math.min(fullSeq.length, options.targetEnd ?? fullSeq.length);
@@ -576,6 +708,8 @@ export function designLampPrimers(
       winEnd,
     );
     if (!b3) continue;
+    // Reject LAMP amplicons spanning ambiguous 'N' bases anywhere in the [F3..B3] dumbbell template
+    if (!/^[ACGT]+$/.test(fullSeq.slice(f3.start, b3.end))) continue;
 
     const fipSequence = `${f1c.sequence}${f2.sequence}`;
     const bipSequence = `${b1c.sequence}${b2.sequence}`;

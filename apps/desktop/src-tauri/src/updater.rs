@@ -219,6 +219,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 async fn fetch_release_payload_from_url(
     client: &reqwest::Client,
+    offline_state: &crate::StrictOfflineState,
     endpoint_url: &str,
     user_agent: &str,
     timeout_secs: u64,
@@ -228,6 +229,7 @@ async fn fetch_release_payload_from_url(
 
     let mut resp = None;
     for hop in 0..=MAX_REDIRECT_HOPS {
+        offline_state.require_online("check_for_updates")?;
         let candidate = client
             .get(current_url.as_str())
             .header(reqwest::header::USER_AGENT, user_agent)
@@ -322,10 +324,11 @@ pub async fn check_for_updates(
     let user_agent = format!("pStash/{}", current_version);
 
     let osi_url = build_osi_update_check_url(&current_version, &platform, arch);
-    let payload = match fetch_release_payload_from_url(client, &osi_url, &user_agent, 5).await {
+    let payload = match fetch_release_payload_from_url(client, &offline_state, &osi_url, &user_agent, 5).await {
         Ok(p) => p,
         Err(_) => {
-            fetch_release_payload_from_url(client, GITHUB_LATEST_RELEASE_URL, &user_agent, 12)
+            offline_state.require_online("check_for_updates")?;
+            fetch_release_payload_from_url(client, &offline_state, GITHUB_LATEST_RELEASE_URL, &user_agent, 12)
                 .await?
         }
     };

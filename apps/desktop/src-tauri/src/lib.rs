@@ -17,10 +17,12 @@ use mcp_bridge::{BridgeState, DEFAULT_WS_BRIDGE_PORT};
 use migration_probe::ApprovedReadScope;
 use pty_terminal::PtyManager;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static STRICT_OFFLINE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -67,12 +69,40 @@ impl StrictOfflineState {
     }
 
     fn read_persisted(path: &Path) -> Option<bool> {
+        if let Some(parent) = path.parent() {
+            let pmeta = fs::symlink_metadata(parent).ok()?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return None;
+            }
+        }
         let meta = fs::symlink_metadata(path).ok()?;
-        if meta.is_dir() || meta.file_type().is_symlink() || meta.len() > 4096 {
+        if !meta.file_type().is_file() || meta.file_type().is_symlink() || meta.len() > 4096 {
             return None;
         }
-        let raw = fs::read_to_string(path).ok()?;
-        let parsed: PersistedStrictOffline = serde_json::from_str(&raw).ok()?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
+            opts.custom_flags(0x20000 | 0x0800);
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            opts.custom_flags(0x8000 | 0x0800);
+        }
+        let f = opts.open(path).ok()?;
+        let fmeta = f.metadata().ok()?;
+        if !fmeta.is_file() || fmeta.len() > 4096 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        f.take(4097).read_to_end(&mut buf).ok()?;
+        if buf.len() > 4096 {
+            return None;
+        }
+        let raw = std::str::from_utf8(&buf).ok()?;
+        let parsed: PersistedStrictOffline = serde_json::from_str(raw).ok()?;
         Some(parsed.enabled)
     }
 
@@ -88,7 +118,7 @@ impl StrictOfflineState {
         self.set(enabled);
         if let Some(ref path) = self.persist_path {
             if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.is_dir() || meta.file_type().is_symlink() {
+                if !meta.file_type().is_file() || meta.file_type().is_symlink() {
                     return Err(format!(
                         "Refusing to overwrite non-regular strict-offline state file {}",
                         path.display()
@@ -97,9 +127,9 @@ impl StrictOfflineState {
             }
             if let Some(parent) = path.parent() {
                 if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                    if pmeta.file_type().is_symlink() {
+                    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
                         return Err(format!(
-                            "Refusing to write strict-offline state inside symlinked directory {}",
+                            "Refusing to write strict-offline state inside symlinked or non-directory parent {}",
                             parent.display()
                         ));
                     }
@@ -120,9 +150,11 @@ impl StrictOfflineState {
                         })?;
                     }
                 }
+                let seq = STRICT_OFFLINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = parent.join(format!(
-                    ".strict-offline.json.tmp.{}",
-                    std::process::id()
+                    ".strict-offline.json.tmp.{}.{}",
+                    std::process::id(),
+                    seq
                 ));
                 let payload = format!(
                     "{}\n",
@@ -130,19 +162,14 @@ impl StrictOfflineState {
                         .unwrap_or_else(|_| format!("{{\"enabled\":{}}}", enabled))
                 );
                 let write_res: Result<(), String> = (|| {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
                     #[cfg(unix)]
-                    let mut f = {
+                    {
                         use std::os::unix::fs::OpenOptionsExt;
-                        fs::OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .mode(0o600)
-                            .open(&tmp)
-                            .map_err(|e| e.to_string())?
-                    };
-                    #[cfg(not(unix))]
-                    let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+                        opts.mode(0o600);
+                    }
+                    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
                     f.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
                     f.sync_all().map_err(|e| e.to_string())?;
                     Ok(())
@@ -520,4 +547,75 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod loop10_strict_offline_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempTestDir(PathBuf);
+    impl TempTestDir {
+        fn new() -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pstash-loop10-offline-test-{}-{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn strict_offline_state_persists_atomically_and_rejects_symlink_parent_or_non_regular_file() {
+        let tmp = TempTestDir::new();
+        let cfg_dir = tmp.path().join(".pstash");
+        let cfg_path = cfg_dir.join("strict-offline.json");
+
+        let state = StrictOfflineState::with_persist_path(cfg_path.clone());
+        assert!(!state.is_enabled());
+        state.set_and_persist(true).unwrap();
+        assert!(state.is_enabled());
+
+        let reloaded = StrictOfflineState::with_persist_path(cfg_path.clone());
+        assert!(reloaded.is_enabled());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let dir_mode = fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+
+            // Symlinked parent directory must be refused on both read and write
+            let outside = TempTestDir::new();
+            fs::write(outside.path().join("strict-offline.json"), "{\"enabled\":true}\n").unwrap();
+            let sym_parent = tmp.path().join(".pstash-sym");
+            symlink(outside.path(), &sym_parent).unwrap();
+            let sym_state = StrictOfflineState::with_persist_path(sym_parent.join("strict-offline.json"));
+            assert!(!sym_state.is_enabled());
+            assert!(sym_state.set_and_persist(true).is_err());
+
+            // Directory masquerading as strict-offline.json must be refused
+            let dir_as_file = tmp.path().join(".pstash-dirfile").join("strict-offline.json");
+            fs::create_dir_all(&dir_as_file).unwrap();
+            let bad_state = StrictOfflineState::with_persist_path(dir_as_file);
+            assert!(!bad_state.is_enabled());
+            assert!(bad_state.set_and_persist(true).is_err());
+        }
+    }
 }

@@ -158,26 +158,32 @@ function computeQuantileSorted(sorted: readonly number[], q: number): number {
 }
 
 /**
- * Estimate a robust baseline fluorescence noise floor (RFU, floored at `1.0`) for a single dye channel
- * using the lower-half inter-peak sample distribution (`median(lowHalf) + 1.4826 * MAD(lowHalf)`,
- * falling back to `max(1.0, p25)` on constant synthetic baselines).
+ * Estimate per-channel DC baseline offset (`med`) and baseline noise scatter (`noiseSigma`, floored at `1.0`)
+ * from the lower 60% inter-peak sample distribution so raw/DC-offset chromatograms never conflate
+ * baseline offset with random noise or secondary-peak heights.
  */
-function estimateChannelNoiseFloor(samples: readonly number[]): number {
-  if (!samples || samples.length === 0) return 1.0;
+function estimateChannelBaselineAndNoise(samples: readonly number[]): {
+  baseline: number;
+  noiseSigma: number;
+} {
+  if (!samples || samples.length === 0) return { baseline: 0, noiseSigma: 1.0 };
   const stride = samples.length > 8192 ? Math.ceil(samples.length / 4096) : 1;
   const sub: number[] = [];
   for (let i = 0; i < samples.length; i += stride) {
     const v = samples[i];
     if (Number.isFinite(v)) sub.push(Math.max(0, v));
   }
-  if (sub.length === 0) return 1.0;
+  if (sub.length === 0) return { baseline: 0, noiseSigma: 1.0 };
   sub.sort((a, b) => a - b);
   const lowerHalf = sub.slice(0, Math.max(1, Math.ceil(sub.length * 0.6)));
   const med = computeQuantileSorted(lowerHalf, 0.5);
   const absDevs = lowerHalf.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
   const madSigma = 1.4826 * computeQuantileSorted(absDevs, 0.5);
-  // Combine baseline level and MAD scatter so both realistic Gaussian noise and synthetic constant-baseline traces yield physical SNR
-  return Math.max(1.0, med + madSigma);
+  const iqrSigma =
+    (computeQuantileSorted(lowerHalf, 0.75) - computeQuantileSorted(lowerHalf, 0.25)) /
+    1.34898;
+  const noiseSigma = Math.max(1.0, madSigma > 0 ? madSigma : iqrSigma);
+  return { baseline: med, noiseSigma };
 }
 
 /**
@@ -233,11 +239,23 @@ export function analyzeChromatogramQc(
     maxTraceSamples > 0 &&
     trace.peakLocations.length >= rawLength;
 
+  const channelStats: Record<BaseChannel, { baseline: number; noiseSigma: number }> = {
+    A: estimateChannelBaselineAndNoise(trace.traces.A ?? []),
+    C: estimateChannelBaselineAndNoise(trace.traces.C ?? []),
+    G: estimateChannelBaselineAndNoise(trace.traces.G ?? []),
+    T: estimateChannelBaselineAndNoise(trace.traces.T ?? []),
+  };
+  const channelBaseline: Record<BaseChannel, number> = {
+    A: channelStats.A.baseline,
+    C: channelStats.C.baseline,
+    G: channelStats.G.baseline,
+    T: channelStats.T.baseline,
+  };
   const channelNoiseFloor: Record<BaseChannel, number> = {
-    A: roundMetric(estimateChannelNoiseFloor(trace.traces.A ?? []), 2),
-    C: roundMetric(estimateChannelNoiseFloor(trace.traces.C ?? []), 2),
-    G: roundMetric(estimateChannelNoiseFloor(trace.traces.G ?? []), 2),
-    T: roundMetric(estimateChannelNoiseFloor(trace.traces.T ?? []), 2),
+    A: roundMetric(channelStats.A.noiseSigma, 2),
+    C: roundMetric(channelStats.C.noiseSigma, 2),
+    G: roundMetric(channelStats.G.noiseSigma, 2),
+    T: roundMetric(channelStats.T.noiseSigma, 2),
   };
 
   const perBaseSnr = new Array<number>(rawLength).fill(0);
@@ -252,25 +270,30 @@ export function analyzeChromatogramQc(
 
   if (hasWaveforms) {
     for (let i = 0; i < rawLength; i++) {
-      const p = trace.peakLocations[i];
-      const lo = Math.max(0, p - 2);
-      const hi = Math.min(maxTraceSamples - 1, p + 2);
+      const rawP = trace.peakLocations[i];
+      const pValid = typeof rawP === "number" && Number.isFinite(rawP) && rawP >= 0;
+      const p = pValid ? Math.trunc(rawP) : -1;
       const heights: Array<{ ch: BaseChannel; h: number }> = [];
       for (const ch of BASE_CHANNELS) {
         const arr = trace.traces[ch];
-        let maxH = 0;
-        if (arr && arr.length > 0) {
-          const clampHi = Math.min(arr.length - 1, hi);
-          for (let s = Math.min(lo, clampHi); s <= clampHi; s++) {
+        let adjH = 0;
+        if (pValid && arr && arr.length > 0 && p < arr.length) {
+          const lo = Math.max(0, p - 2);
+          const hi = Math.min(arr.length - 1, p + 2);
+          let maxH = Number.NEGATIVE_INFINITY;
+          for (let s = lo; s <= hi; s++) {
             if (arr[s] > maxH) maxH = arr[s];
           }
+          if (Number.isFinite(maxH)) {
+            adjH = Math.max(0, maxH - channelBaseline[ch]);
+          }
         }
-        heights.push({ ch, h: Math.max(0, maxH) });
+        heights.push({ ch, h: adjH });
       }
       heights.sort((a, b) => b.h - a.h);
       const primary = heights[0];
       const tertiary = heights[2];
-      const noise = channelNoiseFloor[primary.ch] || 1.0;
+      const noise = channelStats[primary.ch].noiseSigma || 1.0;
       const snr = primary.h / noise;
       const tertiaryRatio = primary.h > 0 ? tertiary.h / primary.h : 1;
 
@@ -280,7 +303,7 @@ export function analyzeChromatogramQc(
       const calledCh = seq[i] as BaseChannel;
       if (calledCh === "A" || calledCh === "C" || calledCh === "G" || calledCh === "T") {
         const calledEntry = heights.find((x) => x.ch === calledCh) ?? primary;
-        const calledSnr = calledEntry.h / (channelNoiseFloor[calledCh] || 1.0);
+        const calledSnr = calledEntry.h / (channelStats[calledCh].noiseSigma || 1.0);
         perChannelSnrLists[calledCh].push(calledSnr);
       }
 
@@ -407,8 +430,11 @@ export function analyzeChromatogramQc(
     hasWaveforms && rawLength > 0 ? roundMetric(lowSnrBaseCount / rawLength, 4) : 0;
 
   // Secondary-peak mixed-base diagnostics across the full trace + HQ classification
+  // Pass `effectiveQualities` so `minMixedPeakPhred` works identically on native-Phred and SNR-estimated traces.
+  const effectiveTrace: Ab1TraceData =
+    qualitySource === "unscored" ? trace : { ...trace, qualities: effectiveQualities };
   const fullMixed = hasWaveforms
-    ? detectMixedPeaks(trace, {
+    ? detectMixedPeaks(effectiveTrace, {
         secondaryRatioThreshold,
         minPhred: options.minMixedPeakPhred ?? 0,
         trimStart: 0,
@@ -650,18 +676,48 @@ export function detectMixedPeaks(
     };
   }
 
-  // Estimate signal scale if minPrimaryHeight not explicitly set so both standard ABIF (500-4000)
-  // and normalized synthetic traces work accurately without calling baseline noise.
+  const rawChannelMedians: Record<BaseChannel, number> = {
+    A: estimateChannelBaselineAndNoise(trace.traces.A ?? []).baseline,
+    C: estimateChannelBaselineAndNoise(trace.traces.C ?? []).baseline,
+    G: estimateChannelBaselineAndNoise(trace.traces.G ?? []).baseline,
+    T: estimateChannelBaselineAndNoise(trace.traces.T ?? []).baseline,
+  };
+  let maxRawSignal = 0;
+  for (const ch of BASE_CHANNELS) {
+    const arr = trace.traces[ch];
+    if (!arr) continue;
+    for (let i = evalStart; i < evalEnd; i++) {
+      const loc = trace.peakLocations[i];
+      if (typeof loc === "number" && Number.isFinite(loc) && loc >= 0 && loc < arr.length) {
+        const v = arr[Math.trunc(loc)];
+        if (v > maxRawSignal) maxRawSignal = v;
+      }
+    }
+  }
+  // Subtract non-trivial DC baseline pedestals (>= 25 RFU or >= 2.5% of peak signal scale) while
+  // leaving already baseline-zeroed ABIF DATA9..12 traces (< 25 RFU & < 2.5% of peak scale) unshifted.
+  const dcFloorCutoff = Math.min(25, maxRawSignal * 0.025);
+  const mixedBaseline: Record<BaseChannel, number> = {
+    A: rawChannelMedians.A >= dcFloorCutoff && (rawChannelMedians.A >= 25 || rawChannelMedians.A >= maxRawSignal * 0.025) ? rawChannelMedians.A : 0,
+    C: rawChannelMedians.C >= dcFloorCutoff && (rawChannelMedians.C >= 25 || rawChannelMedians.C >= maxRawSignal * 0.025) ? rawChannelMedians.C : 0,
+    G: rawChannelMedians.G >= dcFloorCutoff && (rawChannelMedians.G >= 25 || rawChannelMedians.G >= maxRawSignal * 0.025) ? rawChannelMedians.G : 0,
+    T: rawChannelMedians.T >= dcFloorCutoff && (rawChannelMedians.T >= 25 || rawChannelMedians.T >= maxRawSignal * 0.025) ? rawChannelMedians.T : 0,
+  };
+
+  // Estimate baseline-subtracted signal scale if minPrimaryHeight not explicitly set so both standard
+  // ABIF (500-4000), DC-offset raw traces, and normalized synthetic traces work without calling baseline noise.
   let minPrimaryHeight = options.minPrimaryHeight;
   if (minPrimaryHeight === undefined) {
     let maxSignal = 0;
     for (const ch of BASE_CHANNELS) {
       const arr = trace.traces[ch];
       if (!arr) continue;
+      const chBase = mixedBaseline[ch];
       for (let i = evalStart; i < evalEnd; i++) {
         const loc = trace.peakLocations[i];
-        if (loc >= 0 && loc < arr.length && arr[loc] > maxSignal) {
-          maxSignal = arr[loc];
+        if (typeof loc === "number" && Number.isFinite(loc) && loc >= 0 && loc < arr.length) {
+          const adj = Math.max(0, arr[Math.trunc(loc)] - chBase);
+          if (adj > maxSignal) maxSignal = adj;
         }
       }
     }
@@ -675,11 +731,17 @@ export function detectMixedPeaks(
     const phred = i < trace.qualities.length ? trace.qualities[i] : undefined;
     if (phred !== undefined && phred < minPhred) continue;
 
-    const sampleIndex = trace.peakLocations[i];
-    if (sampleIndex === undefined || sampleIndex < 0) continue;
+    const rawSampleIndex = trace.peakLocations[i];
+    if (
+      rawSampleIndex === undefined ||
+      !Number.isFinite(rawSampleIndex) ||
+      rawSampleIndex < 0
+    ) {
+      continue;
+    }
+    const sampleIndex = Math.trunc(rawSampleIndex);
 
-    evaluatedBases++;
-
+    let anyInBounds = false;
     let primaryBase: BaseChannel = "A";
     let primaryHeight = -1;
     let secondaryBase: BaseChannel = "C";
@@ -687,25 +749,32 @@ export function detectMixedPeaks(
 
     for (const ch of BASE_CHANNELS) {
       const channelData = trace.traces[ch];
-      if (!channelData || channelData.length === 0) continue;
+      if (!channelData || channelData.length === 0 || sampleIndex >= channelData.length) {
+        continue;
+      }
+      anyInBounds = true;
 
       const lo = Math.max(0, sampleIndex - windowHalfWidth);
       const hi = Math.min(channelData.length - 1, sampleIndex + windowHalfWidth);
-      let maxVal = 0;
+      let maxVal = Number.NEGATIVE_INFINITY;
       for (let s = lo; s <= hi; s++) {
         if (channelData[s] > maxVal) maxVal = channelData[s];
       }
+      const adjVal = Number.isFinite(maxVal) ? Math.max(0, maxVal - mixedBaseline[ch]) : 0;
 
-      if (maxVal > primaryHeight) {
+      if (adjVal > primaryHeight) {
         secondaryBase = primaryBase;
         secondaryHeight = primaryHeight;
         primaryBase = ch;
-        primaryHeight = maxVal;
-      } else if (maxVal > secondaryHeight) {
+        primaryHeight = adjVal;
+      } else if (adjVal > secondaryHeight) {
         secondaryBase = ch;
-        secondaryHeight = maxVal;
+        secondaryHeight = adjVal;
       }
     }
+
+    if (!anyInBounds) continue;
+    evaluatedBases++;
 
     if (primaryHeight < minPrimaryHeight || primaryHeight <= 0 || secondaryHeight <= 0) {
       continue;

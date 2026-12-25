@@ -87,6 +87,20 @@ export interface OsiCreateHandoffInput {
   fileName?: string;
   filename?: string;
   bytesBase64: string;
+  payloadContract?: string;
+  cleanSha256?: string;
+  sourceSha256?: string;
+  rawInputSha256s?: string[];
+  recipeSha256?: string;
+  reproScriptSha256?: string;
+  runId?: string;
+  designRef?: string;
+  calibration?: Record<string, unknown>;
+  styleContract?: Record<string, unknown>;
+  sourceUri?: string;
+  sourceRev?: string;
+  appVersion?: string;
+  attachedFiles?: string[];
   metadata?: Record<string, unknown>;
 }
 
@@ -332,6 +346,22 @@ export const osiPlatform = {
         label: input.label,
         fileName,
         bytesBase64: input.bytesBase64,
+        ...(input.payloadContract !== undefined ? { payloadContract: input.payloadContract } : {}),
+        ...(input.cleanSha256 !== undefined ? { cleanSha256: input.cleanSha256 } : {}),
+        ...(input.sourceSha256 !== undefined ? { sourceSha256: input.sourceSha256 } : {}),
+        ...(input.rawInputSha256s !== undefined ? { rawInputSha256s: input.rawInputSha256s } : {}),
+        ...(input.recipeSha256 !== undefined ? { recipeSha256: input.recipeSha256 } : {}),
+        ...(input.reproScriptSha256 !== undefined
+          ? { reproScriptSha256: input.reproScriptSha256 }
+          : {}),
+        ...(input.runId !== undefined ? { runId: input.runId } : {}),
+        ...(input.designRef !== undefined ? { designRef: input.designRef } : {}),
+        ...(input.calibration !== undefined ? { calibration: input.calibration } : {}),
+        ...(input.styleContract !== undefined ? { styleContract: input.styleContract } : {}),
+        ...(input.sourceUri !== undefined ? { sourceUri: input.sourceUri } : {}),
+        ...(input.sourceRev !== undefined ? { sourceRev: input.sourceRev } : {}),
+        ...(input.appVersion !== undefined ? { appVersion: input.appVersion } : {}),
+        ...(input.attachedFiles !== undefined ? { attachedFiles: input.attachedFiles } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       },
     });

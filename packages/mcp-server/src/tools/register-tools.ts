@@ -87,6 +87,7 @@ import {
   optimizeCodons,
   parsePlateTable,
   predictSecondaryStructure,
+  recommendDiagnosticDigests,
   redactSecrets,
   replaceRange,
   resolveEnzymes,
@@ -209,6 +210,7 @@ export const ALL_TOOL_NAMES = [
   "crispr_design_base_editing",
   "construct_find_primer_binding_sites",
   "chromatogram_qc",
+  "construct_recommend_diagnostic_digest",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -325,6 +327,7 @@ export const TOOL_ANNOTATIONS: Record<PStashToolName, ToolAnnotations> = {
   crispr_design_base_editing: READ_ONLY_LOCAL,
   construct_find_primer_binding_sites: READ_ONLY_LOCAL,
   chromatogram_qc: READ_ONLY_LOCAL,
+  construct_recommend_diagnostic_digest: READ_ONLY_LOCAL,
 };
 
 function levenshteinDistance(a: string, b: string): number {
@@ -5265,6 +5268,103 @@ export function registerAllTools(
             tracesWithMixedBases,
           },
           reports,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 59. construct_recommend_diagnostic_digest
+  server.registerTool(
+    "construct_recommend_diagnostic_digest",
+    {
+      title: "Recommend Diagnostic Restriction Digests",
+      description:
+        "Rank candidate 1-enzyme and 2-enzyme diagnostic restriction digests by agarose gel fragment resolution (log10 band-spacing score, Ferguson mobility separation, doublet avoidance, single-tube buffer compatibility) and optional variant or forward-vs-reverse insert orientation discrimination.",
+      inputSchema: {
+        construct: z.string().min(1).describe("Target construct name, ID, or path"),
+        comparisonConstruct: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional parental/variant construct name, ID, or path to discriminate against"),
+        insertStart: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Optional 0-indexed start of cloned insert for forward-vs-reverse orientation discrimination"),
+        insertEnd: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("Optional 0-indexed end of cloned insert (supports circular wrap when insertStart > insertEnd)"),
+        candidateEnzymes: z
+          .array(z.string().min(1))
+          .min(1)
+          .max(200)
+          .optional()
+          .describe("Optional candidate enzyme subset (defaults to commercial >=6-bp REBASE cutters)"),
+        maxEnzymesPerDigest: z
+          .union([z.literal(1), z.literal(2)])
+          .optional()
+          .default(2)
+          .describe("Evaluate single digests only (1) or single + double digests (2, default)"),
+        minBands: z.number().int().min(1).max(12).optional().default(2),
+        maxBands: z.number().int().min(1).max(15).optional().default(6),
+        minResolvableBp: z.number().int().min(25).max(5000).optional().default(150),
+        maxResolvableBp: z.number().int().min(500).max(100000).optional().default(15000),
+        minLog10Spacing: z.number().gt(0).max(1).optional().default(0.075),
+        requireSingleTubeBuffer: z.boolean().optional().default(true),
+        maxRecommendations: z.number().int().min(1).max(25).optional().default(8),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        assertDnaConstruct(construct, "construct_recommend_diagnostic_digest");
+        if (args.candidateEnzymes && args.candidateEnzymes.length > 0) {
+          assertKnownEnzymes(args.candidateEnzymes);
+        }
+        if ((args.insertStart !== undefined) !== (args.insertEnd !== undefined)) {
+          throw new Error(
+            "construct_recommend_diagnostic_digest requires both insertStart and insertEnd when specifying an insert range",
+          );
+        }
+        if (args.minBands > args.maxBands) {
+          throw new RangeError(
+            `minBands (${args.minBands}) cannot exceed maxBands (${args.maxBands})`,
+          );
+        }
+        let compConstruct: Construct | undefined;
+        if (args.comparisonConstruct) {
+          const loadedComp = vault.loadConstruct(args.comparisonConstruct);
+          assertDnaConstruct(loadedComp.construct, "construct_recommend_diagnostic_digest");
+          compConstruct = loadedComp.construct;
+        }
+
+        const report = recommendDiagnosticDigests(construct, {
+          comparisonConstruct: compConstruct,
+          insertRange:
+            args.insertStart !== undefined && args.insertEnd !== undefined
+              ? { start: args.insertStart, end: args.insertEnd }
+              : undefined,
+          enzymeNames: args.candidateEnzymes,
+          maxEnzymesPerDigest: args.maxEnzymesPerDigest,
+          minBands: args.minBands,
+          maxBands: args.maxBands,
+          minResolvableBp: args.minResolvableBp,
+          maxResolvableBp: args.maxResolvableBp,
+          minLog10Spacing: args.minLog10Spacing,
+          requireSingleTubeBuffer: args.requireSingleTubeBuffer,
+          maxRecommendations: args.maxRecommendations,
+        });
+
+        return okResult({
+          ok: true,
+          ...report,
         });
       } catch (err) {
         return errResult(err);

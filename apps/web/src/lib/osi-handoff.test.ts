@@ -154,8 +154,12 @@ describe("osi-handoff", () => {
     expect(payload.design.schemaVersion).toBe("design.v1");
     expect(payload.design.experimentalUnit).toBe("construct_feature");
     expect(payload.design.unitVsCondition).toBe("nested");
-    expect(payload.design.source).toBe("user_confirmed");
+    expect(payload.design.source).toBe("inferred_from_filename");
     expect(payload.design.samples).toHaveLength(expectedRows);
+    expect(payload.design.samples.map((s) => s.sampleId)).toEqual(payload.table.rowTitles);
+    expect(payload.wirePayload.sampleMetadata.map((s) => s.sampleId)).toEqual(
+      payload.table.rowTitles,
+    );
     for (const sample of payload.design.samples) {
       expect(sample.role).toBe("test");
       expect(sample.sampleId.length).toBeGreaterThan(0);
@@ -296,6 +300,11 @@ describe("osi-handoff", () => {
           fromStudio: "pstash",
           toStudio: "sigcurve",
           mimeType: "application/json",
+          payloadContract: "osi.table/1",
+          sourceSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+          rawInputSha256s: [expect.stringMatching(/^[0-9a-f]{64}$/)],
+          styleContract: { paletteId: "okabe-ito", fontFloorPt: 7 },
+          appVersion: BIO_CORE_VERSION,
           metadata: expect.objectContaining({
             schemaVersion: "osi-handoff-v2",
             compatProtocol: "sigcurve-handoff-v1",
@@ -311,6 +320,21 @@ describe("osi-handoff", () => {
     expect(figRes.status).toBe("sent");
     expect(figRes.mode).toBe("osi-host");
     expect(figRes.handoffId).toBe("ho-fig-456");
+    expect(tauriInvokeMock).toHaveBeenLastCalledWith(
+      "plugin:osi-platform|create_handoff",
+      expect.objectContaining({
+        input: expect.objectContaining({
+          fromStudio: "pstash",
+          toStudio: "figsmith",
+          mimeType: "image/svg+xml",
+          payloadContract: "osi.panel.svg/1",
+          cleanSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+          sourceSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+          rawInputSha256s: [expect.stringMatching(/^[0-9a-f]{64}$/)],
+          styleContract: { paletteId: "okabe-ito", fontFloorPt: 7 },
+        }),
+      }),
+    );
     expect(openStudio).toHaveBeenCalledWith("figsmith", { handoffId: "ho-fig-456" });
   });
 
@@ -416,5 +440,56 @@ describe("osi-handoff", () => {
     const repPayload = await buildSigCurveHandoffPayload(replicatedConstruct);
     expect(repPayload.designEligible).toBe(true);
     expect(repPayload.wirePayload.design?.schemaVersion).toBe("design.v1");
+    expect(repPayload.wirePayload.design?.source).toBe("inferred_from_filename");
+    expect(repPayload.wirePayload.design?.samples.map((s) => s.sampleId)).toEqual(
+      repPayload.table.rowTitles,
+    );
+  });
+
+  it("P1-PS-4: resolves custom XML namespace prefixes (<s:svg>), rejects XML 1.0 illegal entities (&#0;) and trailing </svg><script>, and verifies PNG CRC32", () => {
+    // 1. Custom namespace prefix bound to http://www.w3.org/2000/svg canonicalizes identically to unprefixed <svg>
+    const prefixed =
+      '<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect width="10" height="10"/></s:svg>';
+    expect(sanitizeSvgForHandoff(prefixed)).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><rect width="10" height="10"></rect></svg>',
+    );
+
+    // Wrong namespace URI or undeclared prefix must throw
+    expect(() =>
+      sanitizeSvgForHandoff(
+        '<s:svg xmlns:s="http://evil.example/ns"><s:rect width="10" height="10"/></s:svg>',
+      ),
+    ).toThrow();
+    expect(() => sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"><u:rect/></svg>')).toThrow();
+
+    // 2. XML 1.0 illegal NUL / C0 numeric entities and raw NUL bytes must throw
+    expect(() =>
+      sanitizeSvgForHandoff(
+        '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="1">hi&#0;there</text></svg>',
+      ),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff(
+        '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="1">hi&#x00;there</text></svg>',
+      ),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff(
+        '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="1">hi&#x07;there</text></svg>',
+      ),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"><text>\u0000</text></svg>'),
+    ).toThrow();
+
+    // 3. Trailing markup after </svg> or self-closing <svg/> must throw
+    expect(() =>
+      sanitizeSvgForHandoff(
+        '<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg><script>alert(1)</script>',
+      ),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"/><script>alert(1)</script>'),
+    ).toThrow();
   });
 });
