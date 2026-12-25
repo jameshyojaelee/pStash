@@ -68,6 +68,8 @@ export interface CutSite {
   bottomCut: number;
   /** Strand on which the asymmetric recognition motif matched (1 or -1; 1 for palindromes). */
   strand: 1 | -1;
+  /** True when the recognition motif or cleavage overhang wraps across circular origin 0. */
+  wrapsOrigin: boolean;
   overhang: OverhangInfo;
   /** Whether cleavage is blocked by the construct's active methylation state. */
   methylationBlocked: boolean;

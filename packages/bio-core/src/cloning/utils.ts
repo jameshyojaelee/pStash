@@ -296,6 +296,9 @@ export function remapFeaturesFromSpan(
 
 /**
  * Remap primers whose full annealing region falls within a parent span into the child construct.
+ * Supports circular origin-spanning primers (`start > end`): merges contiguous pieces when
+ * unwrapped into a linear span, and re-wraps `[tail..spanLen] + [0..head]` into `{ start: tail, end: head }`
+ * when projecting onto a circular construct at `childOffset === 0`.
  */
 export function remapPrimersFromSpan(
   parent: Construct,
@@ -307,12 +310,24 @@ export function remapPrimersFromSpan(
   childOffset: number,
   idSuffix = "",
   flipOptions?: RemapFlipOptions,
+  isCircular?: boolean,
 ): Primer[] {
   const parentLen = parent.sequence.length;
   const remapped: Primer[] = [];
+  const circularChild =
+    isCircular ??
+    flipOptions?.isCircular ??
+    (parent.topology === "circular" &&
+      !wrapsOrigin &&
+      spanStart === 0 &&
+      spanEnd === parentLen &&
+      spanLen === parentLen &&
+      childOffset === 0);
 
   for (const p of parent.primers) {
     const origLen = p.start <= p.end ? p.end - p.start : parentLen - p.start + p.end;
+    if (origLen <= 0) continue;
+
     const projected = projectSegment(
       { start: p.start, end: p.end },
       parentLen,
@@ -327,13 +342,34 @@ export function remapPrimersFromSpan(
 
     const mappedLen = projected.reduce((acc, s) => acc + (s.end - s.start), 0);
     // Keep primer only if its annealing region is completely intact
-    if (projected.length !== 1 || mappedLen !== origLen) continue;
+    if (mappedLen !== origLen) continue;
+
+    let finalStart: number | undefined;
+    let finalEnd: number | undefined;
+
+    if (projected.length === 1) {
+      finalStart = projected[0].start;
+      finalEnd = projected[0].end;
+    } else if (
+      circularChild &&
+      childOffset === 0 &&
+      projected.length === 2 &&
+      projected[0].start <= projected[0].end &&
+      projected[1].start <= projected[1].end &&
+      projected[0].end === spanLen &&
+      projected[1].start === 0
+    ) {
+      finalStart = projected[0].start;
+      finalEnd = projected[1].end;
+    }
+
+    if (finalStart === undefined || finalEnd === undefined) continue;
 
     remapped.push({
       ...p,
       id: idSuffix ? `${p.id}-${idSuffix}` : p.id,
-      start: projected[0].start,
-      end: projected[0].end,
+      start: finalStart,
+      end: finalEnd,
       strand: reversed ? (p.strand === 1 ? -1 : 1) : p.strand,
     });
   }

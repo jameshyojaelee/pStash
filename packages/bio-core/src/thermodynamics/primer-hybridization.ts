@@ -212,7 +212,11 @@ export function findPrimerBindingSites(
       const rawStart = extendsLeft ? seedStart - extra : seedStart;
       const start = isCircular ? mod(rawStart, seqLen) : rawStart;
       const wrapsOrigin = start + annealLen > seqLen;
-      const end = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
+      const rawEnd = wrapsOrigin ? mod(start + annealLen, seqLen) : start + annealLen;
+      const end =
+        wrapsOrigin && rawEnd === start && annealLen === seqLen
+          ? start + seqLen
+          : rawEnd;
       const { mismatchOffsets, mismatchConstructBps } = computeMismatchDetails(
         seq, isCircular, annealingSequence, start, seedStrand,
       );

@@ -15,29 +15,54 @@ import {
 } from "./utils";
 import { gunzip } from "./zip";
 
+export interface ParseFastaOptions {
+  /** Reject records containing digits, corrupt non-sequence symbols, or empty sequence bodies. */
+  strict?: boolean;
+}
+
+function assertNoBinaryBytes(bytes: Uint8Array): void {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0x00 || (b < 0x09) || (b > 0x0d && b < 0x20)) {
+      throw new Error("Invalid FASTA input: binary data detected");
+    }
+  }
+}
+
 /** Parse a single- or multi-record FASTA file into `Construct[]`. */
 export function parseFasta(
   input: Uint8Array | ArrayBuffer | string,
-  filename?: string
+  filenameOrOptions?: string | ParseFastaOptions,
+  maybeOptions?: ParseFastaOptions
 ): Construct[] {
+  const filename = typeof filenameOrOptions === "string" ? filenameOrOptions : undefined;
+  const options: ParseFastaOptions =
+    (typeof filenameOrOptions === "object" && filenameOrOptions !== null
+      ? filenameOrOptions
+      : maybeOptions) ?? {};
+  const strict = Boolean(options.strict);
+
   let effectiveFilename = filename;
   let text: string;
   if (typeof input === "string") {
+    for (let i = 0; i < input.length; i++) {
+      const code = input.charCodeAt(i);
+      if (code === 0 || code < 0x09 || (code > 0x0d && code < 0x20)) {
+        throw new Error("Invalid FASTA input: binary data detected");
+      }
+    }
     text = input;
   } else {
     const bytes = toUint8Array(input);
     if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
       // Auto-gunzip compressed FASTA (.fa.gz, .fna.gz, .faa.gz, .bgz)
-      text = toText(gunzip(bytes));
+      const decompressed = gunzip(bytes);
+      assertNoBinaryBytes(decompressed);
+      text = toText(decompressed);
       effectiveFilename = filename?.replace(/\.(?:gz|bgz|bgzf)$/i, "");
     } else {
-      // Guard against non-text binary streams (ZIP/SnapGene/ABIF/NUL bytes)
-      const checkLen = Math.min(bytes.length, 512);
-      for (let i = 0; i < checkLen; i++) {
-        if (bytes[i] === 0x00) {
-          throw new Error("Invalid FASTA input: binary data detected");
-        }
-      }
+      // Guard full buffer against non-text binary streams (ZIP/SnapGene/ABIF/NUL/control bytes)
+      assertNoBinaryBytes(bytes);
       text = toText(bytes);
     }
   }
@@ -74,10 +99,63 @@ export function parseFasta(
       seqParts = [];
       return;
     }
-    const sequence = seqParts.join("").replace(/[^A-Za-z*]/g, "").toUpperCase();
-    if (!currentName && !sequence) return;
+    const rawJoined = seqParts.join("");
+    const nonWhitespace = rawJoined.replace(/\s+/g, "");
     const name =
       currentName || fileStem(effectiveFilename) || `Sequence_${constructs.length + 1}`;
+
+    let gapCount = 0;
+    let digitCount = 0;
+    const corruptChars: string[] = [];
+    for (let i = 0; i < nonWhitespace.length; i++) {
+      const ch = nonWhitespace[i];
+      if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch === "*") {
+        continue;
+      }
+      if (ch === "-" || ch === ".") {
+        gapCount++;
+      } else if (ch >= "0" && ch <= "9") {
+        digitCount++;
+      } else {
+        if (corruptChars.length < 16) corruptChars.push(ch);
+      }
+    }
+
+    const sequence = nonWhitespace.replace(/[^A-Za-z*]/g, "").toUpperCase();
+    const parseWarnings: string[] = [];
+
+    if (corruptChars.length > 0 || digitCount > 0) {
+      const details: string[] = [];
+      if (digitCount > 0) details.push(`${digitCount} digit(s)`);
+      if (corruptChars.length > 0) {
+        details.push(
+          `invalid symbol(s) "${Array.from(new Set(corruptChars)).join("")}"`
+        );
+      }
+      const msg = `Stripped ${details.join(" and ")} from FASTA record "${name}".`;
+      if (strict) {
+        throw new Error(`Invalid FASTA sequence in record "${name}": ${msg}`);
+      }
+      parseWarnings.push(msg);
+    }
+
+    if (gapCount > 0) {
+      parseWarnings.push(
+        `Stripped ${gapCount} alignment gap character(s) ('-'/'.') from FASTA record "${name}".`
+      );
+    }
+
+    if (nonWhitespace.length > 0 && sequence.length === 0 && gapCount === 0) {
+      throw new Error(
+        `Invalid FASTA sequence in record "${name}": sequence contains no valid residues.`
+      );
+    }
+    if (strict && sequence.length === 0) {
+      throw new Error(`Invalid FASTA record "${name}": empty sequence.`);
+    }
+
+    if (!currentName && !sequence) return;
+
     const { mol: headerMol, cleanedDesc } = extractHeaderMolType(currentDesc);
     const mol =
       headerMol ?? (ext === ".faa" ? "protein" : detectMoleculeType(sequence));
@@ -90,17 +168,19 @@ export function parseFasta(
       }
     }
     usedIds.add(id);
-    constructs.push(
-      createBaseConstruct({
-        id,
-        name,
-        description: cleanedDesc,
-        sequence,
-        topology: "linear",
-        moleculeType: mol,
-        sourceFormat: "fasta",
-      })
-    );
+    const created = createBaseConstruct({
+      id,
+      name,
+      description: cleanedDesc,
+      sequence,
+      topology: "linear",
+      moleculeType: mol,
+      sourceFormat: "fasta",
+    });
+    if (parseWarnings.length > 0) {
+      created.metadata.parseWarnings = parseWarnings;
+    }
+    constructs.push(created);
     currentName = "";
     currentDesc = undefined;
     seqParts = [];

@@ -224,16 +224,18 @@ describe("@pstash/mcp-server E2E", () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("registers all 56 tools, vault resources, and prebuilt prompts", async () => {
-    expect(getServerInfo().toolCount).toBe(56);
+  it("registers all 57 tools, vault resources, and prebuilt prompts", async () => {
+    expect(getServerInfo().toolCount).toBe(ALL_TOOL_NAMES.length);
+    expect(ALL_TOOL_NAMES.length).toBe(57);
     expect(mcpInstance.sync.connectTimeoutMs).toBe(5000);
 
     const toolsRes = await client.listTools();
     const names = toolsRes.tools.map((t) => t.name).sort();
-    expect(names).toHaveLength(56);
+    expect(names).toHaveLength(ALL_TOOL_NAMES.length);
     expect(names).toContain("notion_sync_database");
     expect(names).toContain("crispr_design_hdr");
     expect(names).toContain("crispr_design_base_editing");
+    expect(names).toContain("construct_find_primer_binding_sites");
     expect(names).toEqual([...ALL_TOOL_NAMES].sort());
 
     const resourcesRes = await client.listResources();

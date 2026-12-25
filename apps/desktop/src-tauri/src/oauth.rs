@@ -21,6 +21,168 @@ const OAUTH_TIMEOUT_SECS: u64 = 180;
 static OAUTH_GENERATION: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_OAUTH_CANCEL: Mutex<Option<(u64, watch::Sender<bool>)>> = Mutex::new(None);
 
+pub(crate) fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+
+    fn is_token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/' | '=')
+    }
+
+    fn redact_prefixed_tokens(
+        text: &str,
+        prefix: &str,
+        min_tail_len: usize,
+        keep_prefix: bool,
+    ) -> String {
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let pbytes = prefix.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let matches_ci = if keep_prefix {
+                i + pbytes.len() <= bytes.len()
+                    && bytes[i..i + pbytes.len()].eq_ignore_ascii_case(pbytes)
+                    && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            } else if prefix == "sk-" {
+                i + pbytes.len() <= bytes.len()
+                    && &bytes[i..i + pbytes.len()] == pbytes
+                    && (i == 0 || !(bytes[i - 1] as char).is_ascii_alphanumeric())
+            } else {
+                i + pbytes.len() <= bytes.len() && &bytes[i..i + pbytes.len()] == pbytes
+            };
+
+            if matches_ci {
+                let mut j = i + pbytes.len();
+                if keep_prefix {
+                    while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                        j += 1;
+                    }
+                }
+                let tok_start = j;
+                while j < bytes.len() && is_token_char(bytes[j] as char) {
+                    j += 1;
+                }
+                if j - tok_start >= min_tail_len {
+                    if keep_prefix {
+                        out.push_str(&text[i..i + pbytes.len()]);
+                        out.push_str(" [REDACTED]");
+                    } else {
+                        out.push_str("[REDACTED]");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn redact_kv_secrets(text: &str) -> String {
+        let mut out = text.to_string();
+        for key in [
+            "api_key",
+            "apikey",
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "token",
+            "key",
+        ] {
+            let mut rebuilt = String::with_capacity(out.len());
+            let lower = out.to_ascii_lowercase();
+            let needle = format!("{}=", key);
+            let mut pos = 0;
+            while let Some(rel) = lower[pos..].find(&needle) {
+                let idx = pos + rel;
+                let valid_boundary = if key == "key" || key == "token" {
+                    idx > 0 && matches!(out.as_bytes()[idx - 1], b'?' | b'&')
+                } else {
+                    idx == 0 || !(out.as_bytes()[idx - 1] as char).is_ascii_alphanumeric()
+                };
+                if !valid_boundary {
+                    rebuilt.push_str(&out[pos..idx + needle.len()]);
+                    pos = idx + needle.len();
+                    continue;
+                }
+                rebuilt.push_str(&out[pos..idx + needle.len()]);
+                let val_start = idx + needle.len();
+                let mut val_end = val_start;
+                let ob = out.as_bytes();
+                while val_end < ob.len()
+                    && !matches!(
+                        ob[val_end],
+                        b'&' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b'<' | b'>'
+                    )
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    rebuilt.push_str("[REDACTED]");
+                    pos = val_end;
+                } else {
+                    pos = val_start;
+                }
+            }
+            rebuilt.push_str(&out[pos..]);
+            out = rebuilt;
+        }
+
+        for json_key in [
+            "access_token",
+            "refresh_token",
+            "client_secret",
+            "api_key",
+            "apiKey",
+        ] {
+            let pat = format!("\"{}\"", json_key);
+            let mut rebuilt = String::with_capacity(out.len());
+            let mut pos = 0;
+            while let Some(rel) = out[pos..].find(&pat) {
+                let idx = pos + rel;
+                let after_key = idx + pat.len();
+                let rest = &out[after_key..];
+                let trimmed = rest.trim_start();
+                if let Some(after_colon) = trimmed.strip_prefix(':') {
+                    let after_colon_ws = after_colon.trim_start();
+                    if let Some(after_open_quote) = after_colon_ws.strip_prefix('"') {
+                        if let Some(close_rel) = after_open_quote.find('"') {
+                            let prefix_len = out.len() - after_open_quote.len();
+                            rebuilt.push_str(&out[pos..prefix_len]);
+                            rebuilt.push_str("[REDACTED]\"");
+                            pos = prefix_len + close_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+                rebuilt.push_str(&out[pos..after_key]);
+                pos = after_key;
+            }
+            rebuilt.push_str(&out[pos..]);
+            out = rebuilt;
+        }
+
+        out
+    }
+
+    let mut s = input.to_string();
+    s = redact_prefixed_tokens(&s, "Bearer", 6, true);
+    s = redact_prefixed_tokens(&s, "Basic", 6, true);
+    s = redact_prefixed_tokens(&s, "sk-ant-", 8, false);
+    s = redact_prefixed_tokens(&s, "sk-", 12, false);
+    s = redact_prefixed_tokens(&s, "AIza", 16, false);
+    s = redact_prefixed_tokens(&s, "ntn_", 8, false);
+    s = redact_prefixed_tokens(&s, "secret_", 8, false);
+    s = redact_prefixed_tokens(&s, "ya29.", 8, false);
+    s = redact_prefixed_tokens(&s, "1//", 16, false);
+    s = redact_kv_secrets(&s);
+    s
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthPkceStartRequest {
@@ -397,7 +559,7 @@ pub async fn oauth_pkce_login(
             .body(encoded_form)
             .send()
             .await
-            .map_err(|e| format!("Google token exchange failed: {}", e))?
+            .map_err(|e| format!("Google token exchange failed: {}", redact_secrets(&e.to_string())))?
     } else {
         let secret = req
             .client_secret
@@ -419,17 +581,26 @@ pub async fn oauth_pkce_login(
             )
             .send()
             .await
-            .map_err(|e| format!("Notion token exchange failed: {}", e))?
+            .map_err(|e| format!("Notion token exchange failed: {}", redact_secrets(&e.to_string())))?
     };
 
     let status = resp.status();
-    let body_text = resp.text().await.map_err(|e| e.to_string())?;
+    let body_text = resp
+        .text()
+        .await
+        .map_err(|e| redact_secrets(&e.to_string()))?;
     if !status.is_success() {
-        return Err(format!("OAuth token exchange HTTP {}: {}", status.as_u16(), body_text));
+        let redacted_body = redact_secrets(&body_text);
+        let snippet: String = redacted_body.chars().take(300).collect();
+        return Err(format!(
+            "OAuth token exchange HTTP {}: {}",
+            status.as_u16(),
+            snippet
+        ));
     }
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body_text).map_err(|e| format!("Invalid token JSON: {}", e))?;
+    let parsed: serde_json::Value = serde_json::from_str(&body_text)
+        .map_err(|e| format!("Invalid token JSON: {}", redact_secrets(&e.to_string())))?;
     let access_token = parsed
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -524,5 +695,25 @@ mod tests {
         assert!(!*rx2.borrow());
         assert!(oauth_pkce_cancel());
         assert!(*rx2.borrow());
+    }
+
+    #[test]
+    fn redacts_api_keys_bearer_tokens_and_query_params_in_errors() {
+        let raw = concat!(
+            "HTTP 401: {\"error\":\"Invalid sk-ant-api03-SECRETKEY1234567890abcdef, ",
+            "Bearer ntn_SECRETTOKEN987654321, Basic dXNlcjpzZWNyZXRwYXNz, ",
+            "AIzaSySECRETKEY1234567890, ya29.a0AfH6SMBxSECRETTOKEN999, ",
+            "url=https://generativelanguage.googleapis.com/v1?key=AIzaSyURLSECRET12345678&access_token=tok_abc123\", ",
+            "\"client_secret\": \"GOCSPX-supersecret999\"}"
+        );
+        let redacted = redact_secrets(raw);
+        assert!(!redacted.contains("SECRETKEY"));
+        assert!(!redacted.contains("SECRETTOKEN"));
+        assert!(!redacted.contains("dXNlcjpzZWNyZXRwYXNz"));
+        assert!(!redacted.contains("AIzaSy"));
+        assert!(!redacted.contains("ya29.a0"));
+        assert!(!redacted.contains("tok_abc123"));
+        assert!(!redacted.contains("GOCSPX-supersecret999"));
+        assert!(redacted.contains("[REDACTED]"));
     }
 }

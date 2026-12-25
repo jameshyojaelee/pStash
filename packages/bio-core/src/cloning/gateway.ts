@@ -481,8 +481,22 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
     },
   ];
 
+  const wrappingDonorPrimers: Primer[] = [];
+  if (donorVector.topology === "circular") {
+    for (const p of donorVector.primers) {
+      if (p.start > p.end && p.start >= rightCut && p.end <= leftCut) {
+        wrappingDonorPrimers.push({
+          ...p,
+          id: `${p.id}-donor`,
+          start: afterOffset + (p.start - rightCut),
+          end: p.end,
+        });
+      }
+    }
+  }
+
   const primers: Primer[] = [
-    ...remapPrimersFromSpan(donorVector, 0, leftCut, leftCut, false, false, 0, "donor1"),
+    ...remapPrimersFromSpan(donorVector, 0, leftCut, leftCut, false, false, 0, "donor1", undefined, false),
     ...remapPrimersFromSpan(
       donorVector,
       rightCut,
@@ -492,7 +506,10 @@ export function simulateGatewayBP(options: GatewayBpOptions): GatewayCloningResu
       false,
       afterOffset,
       "donor2",
+      undefined,
+      false,
     ),
+    ...wrappingDonorPrimers,
   ];
 
   const sourceSpans: HistorySourceSpan[] = [
@@ -879,8 +896,22 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
     sourceSpans,
   });
 
+  const wrappingDestPrimers: Primer[] = [];
+  if (destinationVector.topology === "circular") {
+    for (const p of destinationVector.primers) {
+      if (p.start > p.end && p.start >= rightCut && p.end <= leftCut) {
+        wrappingDestPrimers.push({
+          ...p,
+          id: `${p.id}-dest`,
+          start: afterOffset + (p.start - rightCut),
+          end: p.end,
+        });
+      }
+    }
+  }
+
   const primers: Primer[] = [
-    ...remapPrimersFromSpan(destinationVector, 0, leftCut, leftCut, false, false, 0, "dest1"),
+    ...remapPrimersFromSpan(destinationVector, 0, leftCut, leftCut, false, false, 0, "dest1", undefined, false),
     ...remapPrimersFromSpan(
       destinationVector,
       rightCut,
@@ -890,7 +921,10 @@ export function simulateGatewayLR(options: GatewayLrOptions): GatewayCloningResu
       false,
       afterOffset,
       "dest2",
+      undefined,
+      false,
     ),
+    ...wrappingDestPrimers,
   ];
   const construct = buildAssembledConstruct({
     name: outputName,

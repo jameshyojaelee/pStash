@@ -73,6 +73,7 @@ import {
   fetchNcbiGenBank,
   fetchUniProtEntry,
   findOrfs,
+  findPrimerBindingSites,
   findRestrictionSites,
   fitDoseResponse4PL,
   foldRnaMfe,
@@ -85,6 +86,7 @@ import {
   optimizeCodons,
   parsePlateTable,
   predictSecondaryStructure,
+  redactSecrets,
   replaceRange,
   resolveEnzymes,
   rotateOrigin,
@@ -204,6 +206,7 @@ export const ALL_TOOL_NAMES = [
   "order_plan_experiment",
   "crispr_design_hdr",
   "crispr_design_base_editing",
+  "construct_find_primer_binding_sites",
 ] as const;
 
 export type PStashToolName = (typeof ALL_TOOL_NAMES)[number];
@@ -318,6 +321,7 @@ export const TOOL_ANNOTATIONS: Record<PStashToolName, ToolAnnotations> = {
   order_plan_experiment: WRITE_ADDITIVE_LOCAL,
   crispr_design_hdr: READ_ONLY_LOCAL,
   crispr_design_base_editing: READ_ONLY_LOCAL,
+  construct_find_primer_binding_sites: READ_ONLY_LOCAL,
 };
 
 function levenshteinDistance(a: string, b: string): number {
@@ -340,6 +344,14 @@ function levenshteinDistance(a: string, b: string): number {
   return prev[n];
 }
 
+function isOrderedSubsequence(needle: string, haystack: string): boolean {
+  let ni = 0;
+  for (let hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+    if (haystack[hi] === needle[ni]) ni++;
+  }
+  return ni === needle.length;
+}
+
 function findClosestKey(
   unknownKey: string,
   declaredKeys: readonly string[],
@@ -355,7 +367,46 @@ function findClosestKey(
       bestKey = key;
     }
   }
-  return bestDist <= maxDistance ? bestKey : undefined;
+  if (bestDist <= maxDistance) {
+    return bestKey;
+  }
+
+  // Fallback for common camelCase abbreviations (e.g. `reverseComp` / `revComp` -> `reverseComplement`)
+  if (lowerUnknown.length >= 4) {
+    let prefixCandidate: string | undefined;
+    let prefixLenDiff = Number.POSITIVE_INFINITY;
+    for (const key of declaredKeys) {
+      const lk = key.toLowerCase();
+      if (lk.startsWith(lowerUnknown) || (lk.length >= 4 && lowerUnknown.startsWith(lk))) {
+        const diff = Math.abs(lk.length - lowerUnknown.length);
+        if (diff < prefixLenDiff) {
+          prefixLenDiff = diff;
+          prefixCandidate = key;
+        }
+      }
+    }
+    if (prefixCandidate) return prefixCandidate;
+
+    let subseqCandidate: string | undefined;
+    let subseqLenDiff = Number.POSITIVE_INFINITY;
+    for (const key of declaredKeys) {
+      const lk = key.toLowerCase();
+      if (
+        lk.length > lowerUnknown.length &&
+        lk.slice(0, 3) === lowerUnknown.slice(0, 3) &&
+        isOrderedSubsequence(lowerUnknown, lk)
+      ) {
+        const diff = lk.length - lowerUnknown.length;
+        if (diff < subseqLenDiff) {
+          subseqLenDiff = diff;
+          subseqCandidate = key;
+        }
+      }
+    }
+    if (subseqCandidate) return subseqCandidate;
+  }
+
+  return undefined;
 }
 
 interface UntrustedTextRef {
@@ -590,13 +641,15 @@ function assertNucleicConstruct(construct: Construct, toolName: string): void {
   }
 }
 
-const CloningPartInputSchema = z.object({
-  construct: z.string().describe("Construct name, ID, or path inside the vault"),
-  start: z.number().int().min(0).optional().describe("Optional 0-indexed start coordinate"),
-  end: z.number().int().min(0).optional().describe("Optional 0-indexed exclusive end coordinate"),
-  reverseComplement: z.boolean().optional().describe("Reverse-complement this part"),
-  label: z.string().optional().describe("Optional display label for provenance/primers"),
-});
+const CloningPartInputSchema = z
+  .object({
+    construct: z.string().describe("Construct name, ID, or path inside the vault"),
+    start: z.number().int().min(0).optional().describe("Optional 0-indexed start coordinate"),
+    end: z.number().int().min(0).optional().describe("Optional 0-indexed exclusive end coordinate"),
+    reverseComplement: z.boolean().optional().describe("Reverse-complement this part"),
+    label: z.string().optional().describe("Optional display label for provenance/primers"),
+  })
+  .strict();
 
 function okResult(payload: unknown) {
   return {
@@ -610,7 +663,8 @@ function okResult(payload: unknown) {
 }
 
 function errResult(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const message = redactSecrets(rawMessage);
   return {
     isError: true as const,
     content: [
@@ -758,10 +812,90 @@ export function registerAllTools(
     }
   };
 
-  const declaredKeysByTool = new Map<string, string[]>();
+  const strictSchemasByTool = new Map<string, z.ZodTypeAny>();
   const origRegisterTool = server.registerTool.bind(server);
 
-  // Enforce closed-schema validation (additionalProperties: false) & MCP safety annotations on all 56 tools
+  function makeZodSchemaDeepStrict(schema: z.ZodTypeAny): z.ZodTypeAny {
+    if (schema instanceof z.ZodObject) {
+      const nextShape: Record<string, z.ZodTypeAny> = {};
+      for (const [k, v] of Object.entries(schema.shape as Record<string, z.ZodTypeAny>)) {
+        nextShape[k] = makeZodSchemaDeepStrict(v);
+      }
+      return z.object(nextShape).strict();
+    }
+    if (schema instanceof z.ZodArray) {
+      return z.array(makeZodSchemaDeepStrict(schema.element));
+    }
+    if (schema instanceof z.ZodOptional) {
+      return makeZodSchemaDeepStrict(schema.unwrap()).optional();
+    }
+    if (schema instanceof z.ZodNullable) {
+      return makeZodSchemaDeepStrict(schema.unwrap()).nullable();
+    }
+    if (schema instanceof z.ZodDefault) {
+      const inner = makeZodSchemaDeepStrict(schema._def.innerType);
+      return inner.default(schema._def.defaultValue());
+    }
+    return schema;
+  }
+
+  interface UnknownArgHit {
+    path: string;
+    closest?: string;
+  }
+
+  function unwrapZodSchema(schema: z.ZodTypeAny): z.ZodTypeAny {
+    let cur: z.ZodTypeAny = schema;
+    while (true) {
+      if (cur instanceof z.ZodOptional || cur instanceof z.ZodNullable) {
+        cur = cur.unwrap();
+      } else if (cur instanceof z.ZodDefault) {
+        cur = cur._def.innerType;
+      } else if (cur instanceof z.ZodEffects) {
+        cur = cur._def.schema;
+      } else if (cur instanceof z.ZodReadonly) {
+        cur = cur._def.innerType;
+      } else {
+        return cur;
+      }
+    }
+  }
+
+  function collectUnknownSchemaArguments(
+    rawSchema: z.ZodTypeAny,
+    value: unknown,
+    pathPrefix: string,
+    out: UnknownArgHit[],
+  ): void {
+    if (value === undefined || value === null) return;
+    const schema = unwrapZodSchema(rawSchema);
+    if (schema instanceof z.ZodObject) {
+      if (typeof value !== "object" || Array.isArray(value)) return;
+      const shape = schema.shape as Record<string, z.ZodTypeAny>;
+      const declaredKeys = Object.keys(shape);
+      const declaredSet = new Set(declaredKeys);
+      for (const [key, childVal] of Object.entries(value as Record<string, unknown>)) {
+        const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+        if (!declaredSet.has(key)) {
+          out.push({
+            path: fullPath,
+            closest: findClosestKey(key, declaredKeys, 3),
+          });
+        } else {
+          collectUnknownSchemaArguments(shape[key], childVal, fullPath, out);
+        }
+      }
+      return;
+    }
+    if (schema instanceof z.ZodArray && Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const elemPath = `${pathPrefix}[${i}]`;
+        collectUnknownSchemaArguments(schema.element, value[i], elemPath, out);
+      }
+    }
+  }
+
+  // Enforce closed-schema validation (additionalProperties: false) & MCP safety annotations on all tools
   (server as unknown as { registerTool: typeof server.registerTool }).registerTool = ((
     name: string,
     config: {
@@ -782,13 +916,16 @@ export function registerAllTools(
       !(rawInputSchema instanceof z.ZodType)
     ) {
       const shape = rawInputSchema as z.ZodRawShape;
-      declaredKeysByTool.set(name, Object.keys(shape));
-      strictInputSchema = z.object(shape).strict();
+      const strictObj = makeZodSchemaDeepStrict(z.object(shape));
+      strictSchemasByTool.set(name, strictObj);
+      strictInputSchema = strictObj;
     } else if (rawInputSchema instanceof z.ZodObject) {
-      declaredKeysByTool.set(name, Object.keys(rawInputSchema.shape));
-      strictInputSchema = rawInputSchema.strict();
+      const strictObj = makeZodSchemaDeepStrict(rawInputSchema);
+      strictSchemasByTool.set(name, strictObj);
+      strictInputSchema = strictObj;
     } else {
-      declaredKeysByTool.set(name, []);
+      const emptyStrict = z.object({}).strict();
+      strictSchemasByTool.set(name, emptyStrict);
     }
 
     const annotations = config.annotations ?? TOOL_ANNOTATIONS[name as PStashToolName];
@@ -803,7 +940,7 @@ export function registerAllTools(
     );
   }) as typeof server.registerTool;
 
-  // Intercept unknown/misspelled arguments before tool execution to return structured error.v1 with did_you_mean
+  // Intercept top-level and nested unknown/misspelled arguments before tool execution to return structured error.v1
   const serverInternal = server as unknown as {
     validateToolInput: (tool: unknown, args: unknown, toolName: string) => Promise<unknown>;
   };
@@ -813,24 +950,22 @@ export function registerAllTools(
     args: unknown,
     toolName: string,
   ): Promise<unknown> => {
-    const declaredKeys = declaredKeysByTool.get(toolName);
+    const toolSchema = strictSchemasByTool.get(toolName);
     if (
-      declaredKeys &&
+      toolSchema &&
       args !== undefined &&
       args !== null &&
       typeof args === "object" &&
       !Array.isArray(args)
     ) {
-      const declaredSet = new Set(declaredKeys);
-      const unknownArguments = Object.keys(args as Record<string, unknown>).filter(
-        (key) => !declaredSet.has(key),
-      );
-      if (unknownArguments.length > 0) {
+      const hits: UnknownArgHit[] = [];
+      collectUnknownSchemaArguments(toolSchema, args, "", hits);
+      if (hits.length > 0) {
+        const unknownArguments = hits.map((h) => h.path);
         const did_you_mean: Record<string, string> = {};
-        for (const unknownKey of unknownArguments) {
-          const closest = findClosestKey(unknownKey, declaredKeys, 3);
-          if (closest) {
-            did_you_mean[unknownKey] = closest;
+        for (const h of hits) {
+          if (h.closest) {
+            did_you_mean[h.path] = h.closest;
           }
         }
         throw new Error(
@@ -843,6 +978,7 @@ export function registerAllTools(
               tool: toolName,
               unknownArguments,
               did_you_mean,
+              didYouMean: did_you_mean,
               error: `Unknown argument(s) for tool "${toolName}": ${unknownArguments.join(", ")}.`,
             },
             null,
@@ -1565,14 +1701,16 @@ export function registerAllTools(
       inputSchema: {
         lanes: z
           .array(
-            z.object({
-              label: z.string(),
-              construct: z.string().describe("Construct name, ID, or path"),
-              enzymes: z
-                .array(z.string())
-                .optional()
-                .describe("Enzyme names to digest with; omit for undigested supercoiled/nicked lane"),
-            }),
+            z
+              .object({
+                label: z.string(),
+                construct: z.string().describe("Construct name, ID, or path"),
+                enzymes: z
+                  .array(z.string())
+                  .optional()
+                  .describe("Enzyme names to digest with; omit for undigested supercoiled/nicked lane"),
+              })
+              .strict(),
           )
           .min(1),
         agarosePercent: z.number().min(0.5).max(3.0).optional().default(1.0),
@@ -2101,10 +2239,12 @@ export function registerAllTools(
         backbone: CloningPartInputSchema,
         slots: z
           .array(
-            z.object({
-              slotName: z.string(),
-              parts: z.array(CloningPartInputSchema).min(1),
-            }),
+            z
+              .object({
+                slotName: z.string(),
+                parts: z.array(CloningPartInputSchema).min(1),
+              })
+              .strict(),
           )
           .min(1),
         goldenGateEnzyme: GoldenGateEnzymeEnum.optional().default("BsaI"),
@@ -2290,11 +2430,13 @@ export function registerAllTools(
         minCoveragePercent: z.number().min(0).max(100).optional(),
         targetIntervals: z
           .array(
-            z.object({
-              start: z.number().int().min(0),
-              end: z.number().int().min(1),
-              label: z.string().optional(),
-            }),
+            z
+              .object({
+                start: z.number().int().min(0),
+                end: z.number().int().min(1),
+                label: z.string().optional(),
+              })
+              .strict(),
           )
           .optional()
           .describe("Optional required target intervals [start, end) that must be covered for verification"),
@@ -2374,11 +2516,13 @@ export function registerAllTools(
         readPaths: z.array(z.string()).optional().describe("Paths to .fastq, .fastq.gz, or .fasta read files"),
         inlineReads: z
           .array(
-            z.object({
-              id: z.string(),
-              sequence: z.string(),
-              qualities: z.array(z.number()).optional(),
-            }),
+            z
+              .object({
+                id: z.string(),
+                sequence: z.string(),
+                qualities: z.array(z.number()).optional(),
+              })
+              .strict(),
           )
           .optional()
           .describe("Optional inline read records"),
@@ -3119,15 +3263,17 @@ export function registerAllTools(
         robotType: z.enum(["OT-2", "Flex"]).optional().default("OT-2"),
         tasks: z
           .array(
-            z.object({
-              sourcePlateName: z.string().optional(),
-              sourceWell: z.string(),
-              destinationPlateName: z.string().optional(),
-              destinationWell: z.string(),
-              volumeUl: z.number().positive(),
-              sampleName: z.string().optional(),
-              registryId: z.string().optional(),
-            }),
+            z
+              .object({
+                sourcePlateName: z.string().optional(),
+                sourceWell: z.string(),
+                destinationPlateName: z.string().optional(),
+                destinationWell: z.string(),
+                volumeUl: z.number().positive(),
+                sampleName: z.string().optional(),
+                registryId: z.string().optional(),
+              })
+              .strict(),
           )
           .optional()
           .default([]),
@@ -3928,19 +4074,21 @@ export function registerAllTools(
         plateText: z.string().optional(),
         qpcrSamples: z
           .array(
-            z.object({
-              sampleName: z.string(),
-              isControl: z.boolean().optional(),
-              targetCt: z.array(z.number()),
-              referenceCt: z.array(z.number()),
-            }),
+            z
+              .object({
+                sampleName: z.string(),
+                isControl: z.boolean().optional(),
+                targetCt: z.array(z.number()),
+                referenceCt: z.array(z.number()),
+              })
+              .strict(),
           )
           .optional(),
         dosePoints: z
-          .array(z.object({ concentration: z.number().positive(), response: z.number() }))
+          .array(z.object({ concentration: z.number().positive(), response: z.number() }).strict())
           .optional(),
         growthPoints: z
-          .array(z.object({ timeHours: z.number(), od600: z.number().positive() }))
+          .array(z.object({ timeHours: z.number(), od600: z.number().positive() }).strict())
           .optional(),
       },
     },
@@ -4265,17 +4413,19 @@ export function registerAllTools(
         ]),
         items: z
           .array(
-            z.object({
-              name: z.string(),
-              sequence: z.string(),
-              kind: z.enum(["oligo", "fragment", "construct"]).optional(),
-              scale: z.enum(["25nm", "100nm", "250nm", "1um"]).optional(),
-              purification: z.enum(["STD", "PAGE", "HPLC"]).optional(),
-              vector: z.string().optional(),
-              insertionSite: z.string().optional(),
-              notes: z.string().optional(),
-              usedIn: z.array(z.string()).optional(),
-            }),
+            z
+              .object({
+                name: z.string(),
+                sequence: z.string(),
+                kind: z.enum(["oligo", "fragment", "construct"]).optional(),
+                scale: z.enum(["25nm", "100nm", "250nm", "1um"]).optional(),
+                purification: z.enum(["STD", "PAGE", "HPLC"]).optional(),
+                vector: z.string().optional(),
+                insertionSite: z.string().optional(),
+                notes: z.string().optional(),
+                usedIn: z.array(z.string()).optional(),
+              })
+              .strict(),
           )
           .min(1),
         poolName: z.string().optional().describe("Required for idt_opools_csv"),
@@ -4285,14 +4435,16 @@ export function registerAllTools(
         checkVaultInventory: z.boolean().optional().default(true),
         inventorySnapshotItems: z
           .array(
-            z.object({
-              id: z.string(),
-              name: z.string(),
-              sequence: z.string(),
-              kind: z.enum(["oligo", "fragment", "construct"]),
-              source: z.string(),
-              location: z.string().optional(),
-            }),
+            z
+              .object({
+                id: z.string(),
+                name: z.string(),
+                sequence: z.string(),
+                kind: z.enum(["oligo", "fragment", "construct"]),
+                source: z.string(),
+                location: z.string().optional(),
+              })
+              .strict(),
           )
           .optional()
           .describe("Inventory passed in by the caller (e.g. parsed past order sheets); the server reads no files outside the vault"),
@@ -4426,31 +4578,41 @@ export function registerAllTools(
       inputSchema: {
         constructs: z
           .array(
-            z.object({
-              id: z.string(),
-              strategy: z.enum(EXPERIMENT_STRATEGIES),
-              backbone: z.string().optional().describe("Vector/template: vault construct (optionally `name:start-end:rc`) or raw DNA"),
-              insert: z.string().optional().describe("Insert: raw DNA or vault construct (optionally sliced); several joined with `|`. For pcr_amplicon without primers: a 0-indexed `start-end` target range"),
-              insertName: z.string().optional().describe("Name for the synthesized insert fragment (default <id>_insert)"),
-              enzymes: z.array(z.string()).optional(),
-              insertEnzymes: z.array(z.string()).optional(),
-              fwdPrimer: z.string().optional(),
-              revPrimer: z.string().optional(),
-              fwdName: z.string().optional(),
-              revName: z.string().optional(),
-              mutation: z.string().optional().describe("sdm: protein-level change, e.g. Y66H"),
-              cdsFeature: z.string().optional(),
-              vendor: z.enum(VENDOR_BUCKETS).optional(),
-              verifyEnzymes: z.array(z.string()).optional(),
-              vector: z.string().optional(),
-              insertionSite: z.string().optional(),
-              notes: z.string().optional(),
-            }),
+            z
+              .object({
+                id: z.string(),
+                strategy: z.enum(EXPERIMENT_STRATEGIES),
+                backbone: z.string().optional().describe("Vector/template: vault construct (optionally `name:start-end:rc`) or raw DNA"),
+                insert: z.string().optional().describe("Insert: raw DNA or vault construct (optionally sliced); several joined with `|`. For pcr_amplicon without primers: a 0-indexed `start-end` target range"),
+                insertName: z.string().optional().describe("Name for the synthesized insert fragment (default <id>_insert)"),
+                enzymes: z.array(z.string()).optional(),
+                insertEnzymes: z.array(z.string()).optional(),
+                fwdPrimer: z.string().optional(),
+                revPrimer: z.string().optional(),
+                fwdName: z.string().optional(),
+                revName: z.string().optional(),
+                mutation: z.string().optional().describe("sdm: protein-level change, e.g. Y66H"),
+                cdsFeature: z.string().optional(),
+                vendor: z.enum(VENDOR_BUCKETS).optional(),
+                verifyEnzymes: z.array(z.string()).optional(),
+                vector: z.string().optional(),
+                insertionSite: z.string().optional(),
+                notes: z.string().optional(),
+              })
+              .strict(),
           )
           .optional(),
         constructsTable: z.string().optional().describe("CSV/TSV text with a header row; alternative to `constructs`"),
         inventorySheets: z
-          .array(z.object({ name: z.string(), content: z.string(), kind: z.enum(["oligo", "fragment", "construct"]).optional() }))
+          .array(
+            z
+              .object({
+                name: z.string(),
+                content: z.string(),
+                kind: z.enum(["oligo", "fragment", "construct"]).optional(),
+              })
+              .strict(),
+          )
           .optional()
           .describe("Past IDT/Twist order sheets or inventory tables (CSV/TSV/FASTA text) whose items count as already owned"),
         checkVaultInventory: z.boolean().optional().default(true),
@@ -4666,6 +4828,93 @@ export function registerAllTools(
           maxDesigns: args.maxDesigns,
         });
         return okResult({ ok: true, ...result });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  // 57. construct_find_primer_binding_sites
+  server.registerTool(
+    "construct_find_primer_binding_sites",
+    {
+      title: "Find Primer Binding Sites (3'/5' Hybridization & Circular Origin Wrap)",
+      description:
+        "Discover all productive 3'-anchored and optional secondary 5'-only primer binding sites on a linear or circular DNA/RNA construct, supporting 5' non-annealing tails, single isolated internal mismatches, SantaLucia+Owczarzy Tm filtering, and circular origin wrap-around.",
+      inputSchema: {
+        construct: z.string().describe("Construct name, ID, or path"),
+        primerSequence: z
+          .string()
+          .min(6)
+          .describe("5'->3' primer / oligonucleotide sequence (min 6 nt, IUPAC supported)"),
+        min3PrimeMatch: z
+          .number()
+          .int()
+          .min(6)
+          .max(60)
+          .optional()
+          .default(10)
+          .describe("Minimum matching bases required at the 3' end of the primer (default: 10)"),
+        allowSingleIsolatedMismatch: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Allow up to 1 isolated internal mismatch within the annealed region (default: true)"),
+        minTmC: z
+          .number()
+          .min(0)
+          .max(100)
+          .optional()
+          .default(40)
+          .describe("Minimum mismatch-adjusted annealing Tm (°C) required (default: 40)"),
+        show5PrimeBindingSites: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Include non-productive 5'-only binding sites that lack a 3' match (default: true)"),
+        min5PrimeMatch: z
+          .number()
+          .int()
+          .min(6)
+          .max(60)
+          .optional()
+          .default(15)
+          .describe("Minimum matching bases at the 5' end for secondary 5'-only sites (default: 15)"),
+        polymerase: PolymeraseEnum.optional().default("q5"),
+        strand: z
+          .enum(["both", "forward", "reverse"])
+          .optional()
+          .default("both")
+          .describe("Strand filter: both, forward (+1), or reverse (-1)"),
+      },
+    },
+    async (args) => {
+      try {
+        const { construct } = vault.loadConstruct(args.construct);
+        assertNucleicConstruct(construct, "construct_find_primer_binding_sites");
+        const cleanedPrimer = assertValidOligoSequence(args.primerSequence, "primerSequence");
+        if (cleanedPrimer.length < 6) {
+          throw new Error("primerSequence must contain at least 6 valid nucleotide bases.");
+        }
+        const strandOpt: "both" | 1 | -1 =
+          args.strand === "forward" ? 1 : args.strand === "reverse" ? -1 : "both";
+        const sites = findPrimerBindingSites(construct, cleanedPrimer, {
+          min3PrimeMatch: args.min3PrimeMatch,
+          allowSingleIsolatedMismatch: args.allowSingleIsolatedMismatch,
+          minTmC: args.minTmC,
+          show5PrimeBindingSites: args.show5PrimeBindingSites,
+          min5PrimeMatch: args.min5PrimeMatch,
+          polymerase: args.polymerase as PolymeraseId,
+          strand: strandOpt,
+        });
+        return okResult({
+          ok: true,
+          constructName: construct.name,
+          topology: construct.topology,
+          primerSequence: cleanedPrimer,
+          siteCount: sites.length,
+          sites,
+        });
       } catch (err) {
         return errResult(err);
       }

@@ -308,6 +308,8 @@ export function cloneGibsonAssembly(options: ExtendedGibsonOptions): CloningResu
         ep.reversed,
         offset,
         `p${i + 1}`,
+        undefined,
+        numParts === 1,
       ),
     );
     sourceSpans.push({

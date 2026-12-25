@@ -8,3 +8,8 @@ export * from "./gateway";
 export * from "./topo-ta";
 export * from "./in-fusion";
 export * from "./diff";
+export {
+  remapFeaturesFromSpan,
+  remapPrimersFromSpan,
+  type RemapFlipOptions,
+} from "./utils";

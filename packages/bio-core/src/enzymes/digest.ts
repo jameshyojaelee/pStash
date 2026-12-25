@@ -137,11 +137,13 @@ function findPatternPositions(searchStr: string, pattern: string, maxStart: numb
  */
 export function findRestrictionSites(
   construct: Pick<Construct, "sequence" | "topology"> & {
+    moleculeType?: Construct["moleculeType"];
     metadata?: { methylation?: MethylationState };
   },
   options: FindRestrictionSitesOptions = {},
 ): CutSite[] {
-  const seq = construct.sequence.toUpperCase();
+  if (construct.moleculeType === "protein") return [];
+  const seq = construct.sequence.replace(/\s+/g, "").toUpperCase();
   const len = seq.length;
   if (len === 0) return [];
 
@@ -230,6 +232,15 @@ export function findRestrictionSites(
       const bottomCut = topology === "circular" ? mod(rawBottomCut, len) : rawBottomCut;
       const recEnd =
         topology === "circular" && recEndRaw > len ? mod(recEndRaw, len) : recEndRaw;
+      const wrapsOrigin =
+        topology === "circular" &&
+        (recEndRaw > len ||
+          rawTopCut < 0 ||
+          rawTopCut >= len ||
+          rawBottomCut < 0 ||
+          rawBottomCut >= len ||
+          (rawTopCut < rawBottomCut && topCut > bottomCut) ||
+          (rawBottomCut < rawTopCut && bottomCut > topCut));
 
       let overhang: OverhangInfo;
       if (enzyme.overhangType === "blunt" || rawTopCut === rawBottomCut) {
@@ -275,6 +286,7 @@ export function findRestrictionSites(
         topCut,
         bottomCut,
         strand,
+        wrapsOrigin,
         overhang,
         methylationBlocked: meth.blocked,
         methylationWarnings: meth.warnings,
@@ -460,12 +472,14 @@ interface MergedDigestCut {
  */
 export function simulateDigest(
   construct: Pick<Construct, "sequence" | "topology"> & {
+    moleculeType?: Construct["moleculeType"];
     metadata?: { methylation?: MethylationState };
   },
   enzymeNames: readonly string[],
   options: SimulateDigestOptions = {},
 ): DigestFragment[] {
-  const seq = construct.sequence.toUpperCase();
+  if (construct.moleculeType === "protein") return [];
+  const seq = construct.sequence.replace(/\s+/g, "").toUpperCase();
   const len = seq.length;
   if (len === 0) return [];
 
@@ -543,6 +557,7 @@ export function simulateDigest(
   if (construct.topology === "circular") {
     if (cutGroups.length === 1) {
       const group = cutGroups[0];
+      const groupMerged = group.leftFragRightCut !== group.rightFragLeftCut;
       const fragSeq = seq.slice(group.topCut) + seq.slice(0, group.topCut);
       fragments.push({
         index: 0,
@@ -559,6 +574,7 @@ export function simulateDigest(
           bottomCuts,
           fragSeq.length,
           typeIISEnzymes.has(group.rightFragLeftCut.enzymeName),
+          !groupMerged,
         ),
         rightEnd: makeFragmentEnd(
           group.leftFragRightCut,
@@ -568,6 +584,7 @@ export function simulateDigest(
           bottomCuts,
           fragSeq.length,
           typeIISEnzymes.has(group.leftFragRightCut.enzymeName),
+          !groupMerged,
         ),
         leftEnzyme: group.rightFragLeftCut.enzymeName,
         rightEnzyme: group.leftFragRightCut.enzymeName,
@@ -579,6 +596,8 @@ export function simulateDigest(
     for (let i = 0; i < cutGroups.length; i++) {
       const leftGroup = cutGroups[i];
       const rightGroup = cutGroups[(i + 1) % cutGroups.length];
+      const leftGroupMerged = leftGroup.leftFragRightCut !== leftGroup.rightFragLeftCut;
+      const rightGroupMerged = rightGroup.leftFragRightCut !== rightGroup.rightFragLeftCut;
       const start = leftGroup.topCut;
       const rawEnd = rightGroup.topCut;
       const isLast = i === cutGroups.length - 1;
@@ -601,6 +620,7 @@ export function simulateDigest(
           bottomCuts,
           fragSeq.length,
           typeIISEnzymes.has(leftGroup.rightFragLeftCut.enzymeName),
+          !leftGroupMerged,
         ),
         rightEnd: makeFragmentEnd(
           rightGroup.leftFragRightCut,
@@ -610,6 +630,7 @@ export function simulateDigest(
           bottomCuts,
           fragSeq.length,
           typeIISEnzymes.has(rightGroup.leftFragRightCut.enzymeName),
+          !rightGroupMerged,
         ),
         leftEnzyme: leftGroup.rightFragLeftCut.enzymeName,
         rightEnzyme: rightGroup.leftFragRightCut.enzymeName,

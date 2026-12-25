@@ -103,8 +103,13 @@ impl IntegrationHttpClient {
 
 fn is_allowed_proxy_url(raw_url: &str) -> Result<url::Url, String> {
     let trimmed = raw_url.trim();
-    let parsed = url::Url::parse(trimmed)
-        .map_err(|e| format!("Invalid proxy URL '{}': {}", trimmed, e))?;
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        format!(
+            "Invalid proxy URL '{}': {}",
+            crate::oauth::redact_secrets(trimmed),
+            crate::oauth::redact_secrets(&e.to_string())
+        )
+    })?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Proxy URL must not contain embedded credentials".to_string());
@@ -306,7 +311,12 @@ pub async fn api_proxy_request(
         let candidate = builder
             .send()
             .await
-            .map_err(|e| format!("Integration request failed: {}", e))?;
+            .map_err(|e| {
+                format!(
+                    "Integration request failed: {}",
+                    crate::oauth::redact_secrets(&e.to_string())
+                )
+            })?;
 
         let status = candidate.status();
         if status.is_redirection() {
@@ -323,9 +333,13 @@ pub async fn api_proxy_request(
             let loc_str = loc_header
                 .to_str()
                 .map_err(|_| "Redirect Location header is not valid ASCII".to_string())?;
-            let next_url = current_url
-                .join(loc_str)
-                .map_err(|e| format!("Invalid redirect Location '{}': {}", loc_str, e))?;
+            let next_url = current_url.join(loc_str).map_err(|e| {
+                format!(
+                    "Invalid redirect Location '{}': {}",
+                    crate::oauth::redact_secrets(loc_str),
+                    crate::oauth::redact_secrets(&e.to_string())
+                )
+            })?;
             let same_origin = validate_redirect_hop(&current_url, &next_url)?;
 
             if !same_origin {
@@ -372,11 +386,12 @@ pub async fn api_proxy_request(
     }
 
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed reading response body: {}", e))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        format!(
+            "Failed reading response body: {}",
+            crate::oauth::redact_secrets(&e.to_string())
+        )
+    })? {
         if bytes.len().saturating_add(chunk.len()) > MAX_PROXY_RESPONSE_BYTES {
             return Err(format!(
                 "Response stream exceeded {} byte proxy cap",

@@ -309,8 +309,22 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
     });
   }
 
+  const wrappingVectorPrimers: Primer[] = [];
+  if (vector.topology === "circular") {
+    for (const p of vector.primers) {
+      if (p.start > p.end && p.start >= insSite && p.end <= insSite) {
+        wrappingVectorPrimers.push({
+          ...p,
+          id: `${p.id}-vec`,
+          start: afterOffset + (p.start - insSite),
+          end: p.end,
+        });
+      }
+    }
+  }
+
   const remappedVectorPrimers: Primer[] = [
-    ...remapPrimersFromSpan(vector, 0, insSite, insSite, false, false, 0, "vec1"),
+    ...remapPrimersFromSpan(vector, 0, insSite, insSite, false, false, 0, "vec1", undefined, false),
     ...remapPrimersFromSpan(
       vector,
       insSite,
@@ -320,7 +334,10 @@ export function simulateTopoTaCloning(options: TopoTaOptions): TopoTaResult {
       false,
       afterOffset,
       "vec2",
+      undefined,
+      false,
     ),
+    ...wrappingVectorPrimers,
   ];
   const primers: Primer[] = [...remappedVectorPrimers, ...designedPrimers];
 

@@ -195,6 +195,28 @@ pub fn write_export_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
             parent.display()
         ));
     }
+    if let Ok(parent_meta) = fs::symlink_metadata(parent) {
+        if parent_meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to write export inside symlinked directory: {}",
+                parent.display()
+            ));
+        }
+    }
+    if let Ok(target_meta) = fs::symlink_metadata(target) {
+        if target_meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink at export path: {}",
+                target.display()
+            ));
+        }
+        if !target_meta.file_type().is_file() {
+            return Err(format!(
+                "Refusing to overwrite non-regular file at export path: {}",
+                target.display()
+            ));
+        }
+    }
 
     let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".pstash-export-{}-{}.tmp", std::process::id(), seq));
@@ -209,6 +231,20 @@ pub fn write_export_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("Failed writing export file: {}", e))?;
         let _ = file.sync_all();
         drop(file);
+        if let Ok(pre_rename_meta) = fs::symlink_metadata(target) {
+            if pre_rename_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to overwrite symlink at export path: {}",
+                    target.display()
+                ));
+            }
+            if !pre_rename_meta.file_type().is_file() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular file at export path: {}",
+                    target.display()
+                ));
+            }
+        }
         fs::rename(&tmp_path, target)
             .map_err(|e| format!("Failed saving export to \"{}\": {}", target.display(), e))?;
         Ok(())
@@ -472,6 +508,17 @@ mod tests {
 
         let missing = dir.join("does-not-exist");
         assert!(resolve_default_export_target(&missing, "plot.svg").is_err());
+
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"keep-safe").unwrap();
+            let sym = dir.join("evil-link.svg");
+            std::os::unix::fs::symlink(&victim, &sym).unwrap();
+            let err = write_export_atomic(&sym, b"overwritten").unwrap_err();
+            assert!(err.contains("symlink"));
+            assert_eq!(fs::read(&victim).unwrap(), b"keep-safe");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

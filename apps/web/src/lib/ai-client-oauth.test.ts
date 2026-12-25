@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearGoogleOAuthSession,
   createGoogleWorkspaceClient,
+  formatLlmError,
   loadGoogleOAuthSession,
   saveGoogleOAuthSession,
 } from "./ai-client";
@@ -180,5 +181,35 @@ describe("M5.3: Google OAuth sessionStorage secrets & auto-refresh client", () =
       React.createElement(CloningCampaignBoard, { isOpen: true, onClose: () => {} }),
     );
     expect(boardHtml).toContain("Create or append campaign rows directly in Google Sheets");
+  });
+
+  it("PS-P1-4: formatLlmError redacts Anthropic, OpenAI, Gemini, Notion, and Bearer secrets including across 240-char truncation boundaries", () => {
+    const leaked = JSON.stringify({
+      error: {
+        message:
+          "Invalid API key provided: sk-ant-api03-SECRETKEY1234567890abcdef and Bearer ntn_SECRETTOKEN987654321 and AIzaSySECRETKEY1234567890",
+      },
+    });
+    const out = formatLlmError("Anthropic API", {
+      status: 401,
+      ok: false,
+      text: leaked,
+      headers: {},
+    });
+    expect(out).not.toContain("sk-ant-");
+    expect(out).not.toContain("SECRETKEY");
+    expect(out).not.toContain("SECRETTOKEN");
+    expect(out).not.toContain("AIzaSy");
+    expect(out).toContain("[REDACTED]");
+
+    const boundary = `${"a".repeat(234)}sk-ant-api03-BOUNDARYSECRET1234567890`;
+    const boundaryOut = formatLlmError("Anthropic API", {
+      status: 401,
+      ok: false,
+      text: boundary,
+      headers: {},
+    });
+    expect(boundaryOut).not.toContain("sk-ant");
+    expect(boundaryOut).not.toContain("BOUNDARYSECRET");
   });
 });

@@ -77,8 +77,36 @@ function looksLikeHtml(text: string): boolean {
   );
 }
 
+/**
+ * Scrub API keys, OAuth tokens, Authorization credentials, and sensitive query parameters
+ * from upstream error bodies and log messages before surfacing them to UI/CLI/MCP callers.
+ */
+export function redactSecrets(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [REDACTED]")
+    .replace(/sk-ant-[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/sk-(?:proj-|live-|test-|svcacct-)[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "[REDACTED]")
+    .replace(/AIza[0-9A-Za-z_-]{16,}/g, "[REDACTED]")
+    .replace(/ntn_[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/secret_[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
+    .replace(/ya29\.[A-Za-z0-9._-]{8,}/g, "[REDACTED]")
+    .replace(/1\/\/[0-9A-Za-z_-]{16,}/g, "[REDACTED]")
+    .replace(/(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g, "[REDACTED]")
+    .replace(
+      /([?&](?:key|api_key|apikey|token|access_token|refresh_token|client_secret)=)[^&\s"'<>]+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /("(?:access_token|refresh_token|client_secret|api_key|apiKey)"\s*:\s*")[^"]+(")/g,
+      "$1[REDACTED]$2",
+    )
+    .replace(/\b(client_secret=)[^&\s"'<>]+/gi, "$1[REDACTED]");
+}
+
 export function formatHttpApiError(prefix: string, res: HttpTransportResponse): string {
-  const trimmed = (res.text ?? "").trim();
+  const trimmed = redactSecrets((res.text ?? "").trim());
   if (!trimmed) {
     return `${prefix} (HTTP ${res.status}: empty response body)`;
   }
@@ -96,9 +124,10 @@ export function parseJsonResponse<T>(providerLabel: string, res: HttpTransportRe
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    const detail = looksLikeHtml(trimmed)
-      ? `non-JSON HTML response (${stripHtmlForError(trimmed)})`
-      : `invalid JSON (${trimmed.slice(0, 180)})`;
+    const safeTrimmed = redactSecrets(trimmed);
+    const detail = looksLikeHtml(safeTrimmed)
+      ? `non-JSON HTML response (${stripHtmlForError(safeTrimmed)})`
+      : `invalid JSON (${safeTrimmed.slice(0, 180)})`;
     throw new Error(`${providerLabel} HTTP ${res.status}: ${detail}`);
   }
 }

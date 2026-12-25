@@ -70,9 +70,15 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     }>(["install-agent", "claude-code", "--config-dir", configDir, "--vault", vaultDir, "--json"]);
 
     expect(ccRes.ok).toBe(true);
-    expect(ccRes.results[0].backupPath).toBe(`${claudeCodePath}.bak`);
+    expect(ccRes.results[0].backupPath).toMatch(
+      new RegExp(`^${claudeCodePath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.bak\\.\\d+`),
+    );
     expect(ccRes.results[0].preservedServers).toEqual(["existing-postgres"]);
-    expect(fs.readFileSync(`${claudeCodePath}.bak`, "utf8")).toBe(originalClaudeCode);
+    expect(fs.readFileSync(ccRes.results[0].backupPath, "utf8")).toBe(originalClaudeCode);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(claudeCodePath).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(ccRes.results[0].backupPath).mode & 0o777).toBe(0o600);
+    }
 
     const mergedClaude = JSON.parse(fs.readFileSync(claudeCodePath, "utf8")) as {
       theme: string;
@@ -100,7 +106,8 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     }>(["install-agent", "claude-cowork", "--config-dir", configDir, "--vault", vaultDir, "--json"]);
     expect(coworkRes.ok).toBe(true);
     expect(coworkRes.results[0].preservedServers).toEqual(["filesystem"]);
-    expect(fs.existsSync(`${desktopPath}.bak`)).toBe(true);
+    expect(coworkRes.results[0].backupPath).toMatch(/\.bak\.\d+/);
+    expect(fs.existsSync(coworkRes.results[0].backupPath)).toBe(true);
 
     const mergedDesktop = JSON.parse(fs.readFileSync(desktopPath, "utf8")) as {
       mcpServers: Record<string, unknown>;
@@ -108,13 +115,18 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     expect(mergedDesktop.mcpServers.filesystem).toBeDefined();
     expect(mergedDesktop.mcpServers.pstash).toBeDefined();
 
-    // Test antigravity creating a brand-new mcp_config.json when absent
+    // Test antigravity creating a brand-new mcp_config.json and private 0700 parent dir when absent
+    const freshAgDir = path.join(tmpDir, "fresh-ag-private", "antigravity");
     const agRes = runCliJson<{
       ok: boolean;
       results: Array<{ target: string; configPath: string; backupPath?: string }>;
-    }>(["install-agent", "antigravity", "--config-dir", configDir, "--vault", vaultDir, "--json"]);
+    }>(["install-agent", "antigravity", "--config-dir", freshAgDir, "--vault", vaultDir, "--json"]);
     expect(agRes.ok).toBe(true);
     expect(agRes.results[0].backupPath).toBeUndefined();
+    if (process.platform !== "win32") {
+      expect(fs.statSync(agRes.results[0].configPath).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(freshAgDir).mode & 0o777).toBe(0o700);
+    }
     const agConfig = JSON.parse(fs.readFileSync(agRes.results[0].configPath, "utf8")) as {
       mcpServers: Record<string, { command: string; args: string[] }>;
     };
@@ -146,9 +158,15 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     }>(["install-agent", "codex", "--config-dir", configDir, "--vault", vaultDir, "--json"]);
 
     expect(first.ok).toBe(true);
-    expect(first.results[0].backupPath).toBe(`${codexPath}.bak`);
+    expect(first.results[0].backupPath).toMatch(
+      new RegExp(`^${codexPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.bak\\.\\d+`),
+    );
     expect(first.results[0].preservedServers).toEqual(["github"]);
-    expect(fs.readFileSync(`${codexPath}.bak`, "utf8")).toBe(originalToml);
+    expect(fs.readFileSync(first.results[0].backupPath, "utf8")).toBe(originalToml);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(codexPath).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(first.results[0].backupPath).mode & 0o777).toBe(0o600);
+    }
 
     const updated = fs.readFileSync(codexPath, "utf8");
     expect(updated).toContain("# User Codex configuration");
@@ -159,9 +177,15 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     expect(updated).toContain("[mcp_servers.pstash.env]");
     expect(updated).toContain(JSON.stringify(vaultDir));
 
-    // Second run with a new vault path replaces pstash section without duplicating it
+    // Second run with a new vault path replaces pstash section without duplicating it AND preserves original backup
     const vault2 = path.join(tmpDir, "lab-vault-2");
-    runCliJson(["install-agent", "codex", "--config-dir", configDir, "--vault", vault2, "--json"]);
+    const second = runCliJson<{
+      ok: boolean;
+      results: Array<{ backupPath: string }>;
+    }>(["install-agent", "codex", "--config-dir", configDir, "--vault", vault2, "--json"]);
+    expect(second.results[0].backupPath).not.toBe(first.results[0].backupPath);
+    expect(fs.readFileSync(first.results[0].backupPath, "utf8")).toBe(originalToml);
+    expect(fs.readFileSync(second.results[0].backupPath, "utf8")).toContain(JSON.stringify(vaultDir));
     const updatedTwice = fs.readFileSync(codexPath, "utf8");
     const pstashMatches = updatedTwice.match(/\[mcp_servers\.pstash\]/g) ?? [];
     expect(pstashMatches).toHaveLength(1);
@@ -278,5 +302,55 @@ describe("@pstash/cli install-agent & mcp --http", () => {
       child.kill("SIGTERM");
       await new Promise<void>((resolve) => child.once("exit", () => resolve()));
     }
+  });
+
+  it("PS-P0-2: refuses live symlinks, dangling symlinks, and symlinked parent directories without touching external victims", () => {
+    const symDir = path.join(tmpDir, "symlink-guard");
+    fs.mkdirSync(symDir, { recursive: true });
+
+    // 1. Live symlink pointing to external victim file
+    const victimPath = path.join(tmpDir, "victim-secrets.json");
+    const victimOriginal = '{"secret":"DO_NOT_OVERWRITE"}';
+    fs.writeFileSync(victimPath, victimOriginal, "utf8");
+    const claudeSymlink = path.join(symDir, ".claude.json");
+    fs.symlinkSync(victimPath, claudeSymlink);
+
+    const liveSymRes = spawnSync(
+      process.execPath,
+      [CLI_BIN, "install-agent", "claude-code", "--config-dir", symDir, "--vault", vaultDir, "--json"],
+      { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" } },
+    );
+    expect(liveSymRes.status).not.toBe(0);
+    expect(`${liveSymRes.stdout}\n${liveSymRes.stderr}`).toMatch(/symlink/i);
+    expect(fs.readFileSync(victimPath, "utf8")).toBe(victimOriginal);
+
+    // 2. Dangling symlink pointing to nonexistent external path
+    fs.unlinkSync(claudeSymlink);
+    const danglingTarget = path.join(tmpDir, "dangling-victim.json");
+    fs.symlinkSync(danglingTarget, claudeSymlink);
+
+    const danglingRes = spawnSync(
+      process.execPath,
+      [CLI_BIN, "install-agent", "claude-code", "--config-dir", symDir, "--vault", vaultDir, "--json"],
+      { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" } },
+    );
+    expect(danglingRes.status).not.toBe(0);
+    expect(`${danglingRes.stdout}\n${danglingRes.stderr}`).toMatch(/symlink/i);
+    expect(fs.existsSync(danglingTarget)).toBe(false);
+
+    // 3. Symlinked --config-dir itself is rejected
+    const linkedConfigDir = path.join(tmpDir, "linked-config-dir");
+    const realTargetDir = path.join(tmpDir, "real-target-dir");
+    fs.mkdirSync(realTargetDir, { recursive: true });
+    fs.symlinkSync(realTargetDir, linkedConfigDir);
+
+    const dirSymRes = spawnSync(
+      process.execPath,
+      [CLI_BIN, "install-agent", "codex", "--config-dir", linkedConfigDir, "--vault", vaultDir, "--json"],
+      { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", PSTASH_DISABLE_SYNC: "1" } },
+    );
+    expect(dirSymRes.status).not.toBe(0);
+    expect(`${dirSymRes.stdout}\n${dirSymRes.stderr}`).toMatch(/symlink/i);
+    expect(fs.existsSync(path.join(realTargetDir, "config.toml"))).toBe(false);
   });
 });

@@ -25,6 +25,7 @@ import {
   decodeUtf8,
   diagnoseConstruct,
   executeSelectionIntent,
+  redactSecrets,
   refreshGoogleAccessToken,
   sliceCircular,
   translateDna,
@@ -663,10 +664,11 @@ function parseRetryAfterMs(headers?: Record<string, string>): number | undefined
 }
 
 export function formatLlmError(provider: string, res: HttpTransportResponse): string {
-  const trimmed = (res.text ?? "").trim();
-  if (!trimmed) {
+  const rawTrimmed = (res.text ?? "").trim();
+  if (!rawTrimmed) {
     return `${provider} HTTP ${res.status}: empty response body`;
   }
+  const trimmed = redactSecrets(rawTrimmed);
   if (/^\s*(<!doctype|<html|<head|<body)/i.test(trimmed)) {
     const clean = trimmed.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 220);
     return `${provider} HTTP ${res.status}: non-JSON HTML error (${clean})`;
@@ -674,7 +676,7 @@ export function formatLlmError(provider: string, res: HttpTransportResponse): st
   const base = `${provider} ${res.status}: ${trimmed.slice(0, 240)}`;
   if (
     provider === "Anthropic API" &&
-    /(?:safeguard|\[bio\]|content safety|usage policy|aup)/i.test(trimmed)
+    /(?:safeguard|\[bio\]|content safety|usage policy|aup)/i.test(rawTrimmed)
   ) {
     return `${base} — Tip: Claude 5.6/4.6 models often false-flag routine biology queries. Switch to Claude 5.5, 5.2, or 4.5 series in the Model picker.`;
   }
@@ -689,7 +691,8 @@ function parseLlmJson<T>(provider: string, res: HttpTransportResponse): T {
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    throw new Error(`${provider} returned non-JSON response (HTTP ${res.status}): ${trimmed.slice(0, 200)}`);
+    const safeTrimmed = redactSecrets(trimmed);
+    throw new Error(`${provider} returned non-JSON response (HTTP ${res.status}): ${safeTrimmed.slice(0, 200)}`);
   }
 }
 

@@ -3,7 +3,6 @@ import {
   type CutSite,
   reverseComplement,
   searchMotif,
-  translateDna,
 } from "@pstash/bio-core";
 
 export type FindMode = "dna" | "protein" | "feature";
@@ -134,7 +133,7 @@ export function searchConstructMatches(
           hits.push({
             start: s.recognitionStart,
             end: s.recognitionEnd,
-            wrapsOrigin: s.recognitionStart > s.recognitionEnd,
+            wrapsOrigin: s.wrapsOrigin ?? s.recognitionStart > s.recognitionEnd,
             label: `${s.enzymeName} @ bp ${s.topCut + 1}`,
           });
         }
@@ -144,42 +143,63 @@ export function searchConstructMatches(
   }
 
   if (mode === "protein") {
-    const peptide = q.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWY*]/g, "");
+    const peptide = q.toUpperCase().replace(/[^ACDEFGHIKLMNPQRSTVWYX*]/g, "");
     if (peptide.length < 2) return [];
-    const upperSeq = construct.sequence.toUpperCase();
-    // Forward frames 0, 1, 2
-    for (let frame = 0; frame < 3; frame++) {
-      const aa = translateDna(upperSeq, { frame: frame as 0 | 1 | 2 });
-      let idx = aa.indexOf(peptide);
-      while (idx !== -1 && hits.length < 150) {
-        const start = frame + idx * 3;
-        const end = Math.min(seqLen, start + peptide.length * 3);
-        const key = `+${start}:${end}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          hits.push({ start, end, wrapsOrigin: false, label: `Frame +${frame + 1}` });
-        }
-        idx = aa.indexOf(peptide, idx + 1);
-      }
-    }
-    // Reverse frames if RevComp enabled
-    if (includeRevComp) {
-      const rc = reverseComplement(upperSeq);
-      for (let frame = 0; frame < 3; frame++) {
-        const aa = translateDna(rc, { frame: frame as 0 | 1 | 2 });
-        let idx = aa.indexOf(peptide);
-        while (idx !== -1 && hits.length < 150) {
-          const rcStart = frame + idx * 3;
-          const rcEnd = rcStart + peptide.length * 3;
-          const start = Math.max(0, seqLen - rcEnd);
-          const end = Math.min(seqLen, seqLen - rcStart);
-          const key = `-${start}:${end}`;
-          if (!seenKeys.has(key)) {
-            seenKeys.add(key);
-            hits.push({ start, end, wrapsOrigin: false, label: `Frame -${frame + 1}` });
+    const cleanSeq = construct.sequence.replace(/\s+/g, "").toUpperCase();
+    if (cleanSeq.length === 0) return [];
+
+    if (construct.moleculeType === "protein") {
+      const pLen = peptide.length;
+      if (pLen > cleanSeq.length) return [];
+      const ext =
+        construct.topology === "circular"
+          ? cleanSeq + cleanSeq.slice(0, pLen - 1)
+          : cleanSeq;
+      const maxStart =
+        construct.topology === "circular" ? cleanSeq.length : cleanSeq.length - pLen + 1;
+      for (let i = 0; i < maxStart && hits.length < 150; i++) {
+        let ok = true;
+        for (let j = 0; j < pLen; j++) {
+          if (peptide[j] !== "X" && peptide[j] !== ext[i + j]) {
+            ok = false;
+            break;
           }
-          idx = aa.indexOf(peptide, idx + 1);
         }
+        if (ok) {
+          const wrapsOrigin = i + pLen > cleanSeq.length;
+          const end = wrapsOrigin ? (i + pLen) % cleanSeq.length || cleanSeq.length : i + pLen;
+          hits.push({
+            start: i,
+            end,
+            wrapsOrigin,
+            label: `aa ${i + 1}`,
+          });
+        }
+      }
+      return hits;
+    }
+
+    const proteinMatches = searchMotif(
+      { sequence: cleanSeq, topology: construct.topology },
+      peptide,
+      {
+        mode: "protein",
+        strand: includeRevComp ? "both" : 1,
+      },
+    );
+    for (const m of proteinMatches) {
+      if (hits.length >= 150) break;
+      const frameNum = m.frame ?? (m.strand === 1 ? 1 : -1);
+      const label = frameNum > 0 ? `Frame +${frameNum}` : `Frame ${frameNum}`;
+      const key = `${frameNum}:${m.start}:${m.end}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        hits.push({
+          start: m.start,
+          end: m.end,
+          wrapsOrigin: m.wrapsOrigin,
+          label,
+        });
       }
     }
     return hits;

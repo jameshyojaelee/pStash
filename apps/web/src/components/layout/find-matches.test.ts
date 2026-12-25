@@ -92,4 +92,39 @@ describe("find-matches", () => {
     // Disabling IUPAC with ambiguity letters + mismatches returns []
     expect(searchConstructMatches(construct, [], "GAAWTC", "dna", true, false, 1)).toEqual([]);
   });
+
+  it("finds circular origin-spanning peptides in protein mode across forward and reverse frames", () => {
+    // GGCGAG (GE) at bases 24..30 + ATGGTG (MV) at bases 0..6 => GEMV wrapping across origin 0!
+    const pepConstruct = createBaseConstruct({
+      id: "circ-pep",
+      name: "CircPep",
+      sequence: "ATGGTG" + "CCCCCCCCCCCCCCCCCC" + "GGCGAG",
+      topology: "circular",
+      moleculeType: "dsDNA",
+    });
+
+    const fwdWrap = searchConstructMatches(pepConstruct, [], "GEMV", "protein", false, false, 0);
+    expect(fwdWrap).toHaveLength(1);
+    expect(fwdWrap[0]).toMatchObject({
+      start: 24,
+      end: 6,
+      wrapsOrigin: true,
+      label: "Frame +1",
+    });
+
+    // Reverse-strand origin-spanning peptide: RC of GGCGAG (24..30) + ATGGTG (0..6) is CACCAT + CTCGCC => HHLA
+    expect(searchConstructMatches(pepConstruct, [], "HHLA", "protein", false, false, 0)).toEqual([]);
+    const revWrap = searchConstructMatches(pepConstruct, [], "HHLA", "protein", true, false, 0);
+    expect(revWrap).toHaveLength(1);
+    expect(revWrap[0]).toMatchObject({
+      start: 24,
+      end: 6,
+      wrapsOrigin: true,
+      label: "Frame -1",
+    });
+
+    // Linear construct with same sequence must NOT wrap origin
+    const linPep = { ...pepConstruct, topology: "linear" as const };
+    expect(searchConstructMatches(linPep, [], "GEMV", "protein", true, false, 0)).toEqual([]);
+  });
 });

@@ -483,6 +483,142 @@ describe("P0 Hardening & OSI v2 Alignment (@pstash/mcp-server)", () => {
         did_you_mean: { foldr: "folder" },
       });
 
+      // PS-P0-1: Nested object typos in cloning, gel, Sanger, and combinatorial batch tools are rejected with nested paths + did_you_mean
+      const nestedGibsonRes = await callRawTool(client, "clone_gibson_assembly", {
+        parts: [
+          { construct: "pUC19" },
+          { construct: "pUC19", reverseComp: true, startBp: 50, endBp: 80 },
+        ],
+        save: false,
+      });
+      expect(nestedGibsonRes.isError).toBe(true);
+      expect(nestedGibsonRes.parsed).toMatchObject({
+        ok: false,
+        schemaVersion: "error.v1",
+        code: "UNKNOWN_ARGUMENT",
+        executed: false,
+        tool: "clone_gibson_assembly",
+        unknownArguments: [
+          "parts[1].reverseComp",
+          "parts[1].startBp",
+          "parts[1].endBp",
+        ],
+        did_you_mean: {
+          "parts[1].reverseComp": "reverseComplement",
+          "parts[1].startBp": "start",
+          "parts[1].endBp": "end",
+        },
+      });
+
+      const nestedGGRes = await callRawTool(client, "clone_golden_gate", {
+        backbone: { construct: "pUC19", labl: "vec" },
+        inserts: [{ construct: "pUC19" }],
+        save: false,
+      });
+      expect(nestedGGRes.isError).toBe(true);
+      expect(nestedGGRes.parsed).toMatchObject({
+        code: "UNKNOWN_ARGUMENT",
+        unknownArguments: ["backbone.labl"],
+        did_you_mean: { "backbone.labl": "label" },
+      });
+
+      const nestedRLRes = await callRawTool(client, "clone_restriction_ligation", {
+        vector: { construct: "pUC19" },
+        inserts: [{ construct: "pUC19", revComp: true }],
+        vectorEnzymes: ["EcoRI"],
+        save: false,
+      });
+      expect(nestedRLRes.isError).toBe(true);
+      expect(nestedRLRes.parsed).toMatchObject({
+        code: "UNKNOWN_ARGUMENT",
+        unknownArguments: ["inserts[0].revComp"],
+        did_you_mean: { "inserts[0].revComp": "reverseComplement" },
+      });
+
+      const nestedGelRes = await callRawTool(client, "construct_simulate_gel", {
+        lanes: [{ label: "L1", construct: "pUC19", enzyme: ["EcoRI"] }],
+      });
+      expect(nestedGelRes.isError).toBe(true);
+      expect(nestedGelRes.parsed).toMatchObject({
+        code: "UNKNOWN_ARGUMENT",
+        unknownArguments: ["lanes[0].enzyme"],
+        did_you_mean: { "lanes[0].enzyme": "enzymes" },
+      });
+
+      const nestedSangerRes = await callRawTool(client, "verify_sanger_ab1", {
+        reference: "pUC19",
+        tracePaths: ["trace.ab1"],
+        targetIntervals: [{ start: 0, end: 100, name: "amplicon" }],
+      });
+      expect(nestedSangerRes.isError).toBe(true);
+      expect(nestedSangerRes.parsed).toMatchObject({
+        code: "UNKNOWN_ARGUMENT",
+        unknownArguments: ["targetIntervals[0].name"],
+      });
+
+      const nestedBatchRes = await callRawTool(client, "clone_combinatorial_batch", {
+        method: "golden_gate",
+        backbone: { construct: "pUC19" },
+        slots: [
+          {
+            slotName: "Promoter",
+            parts: [{ construct: "pUC19", reverseComp: true }],
+          },
+        ],
+      });
+      expect(nestedBatchRes.isError).toBe(true);
+      expect(nestedBatchRes.parsed).toMatchObject({
+        code: "UNKNOWN_ARGUMENT",
+        unknownArguments: ["slots[0].parts[0].reverseComp"],
+        did_you_mean: { "slots[0].parts[0].reverseComp": "reverseComplement" },
+      });
+
+      // PS-P1-2: construct_find_primer_binding_sites finds circular origin-wrapping primers with wrapsOrigin: true
+      fs.writeFileSync(
+        path.join(vaultDir, "pUC19.pstash.json"),
+        writePstash(PUC19_CONSTRUCT),
+        "utf8",
+      );
+      const nonMatchingTail = PUC19_CONSTRUCT.sequence
+        .slice(-16, -10)
+        .split("")
+        .map((b) => (b === "A" ? "C" : "A"))
+        .join("");
+      const wrapPrimerOnPuc19 =
+        nonMatchingTail + // 6-bp guaranteed non-annealing 5' tail
+        PUC19_CONSTRUCT.sequence.slice(-10) +
+        PUC19_CONSTRUCT.sequence.slice(0, 12);
+      const primerSitesRes = await callRawTool(client, "construct_find_primer_binding_sites", {
+        construct: "pUC19",
+        primerSequence: wrapPrimerOnPuc19,
+        allowSingleIsolatedMismatch: false,
+        strand: "forward",
+      });
+      expect(primerSitesRes.isError).toBe(false);
+      const foundSites = primerSitesRes.parsed.sites as Array<{
+        start: number;
+        end: number;
+        wrapsOrigin: boolean;
+        tailLength: number;
+        bindingKind: string;
+      }>;
+      expect(foundSites.length).toBeGreaterThanOrEqual(1);
+      expect(foundSites[0]).toMatchObject({
+        start: PUC19_CONSTRUCT.sequence.length - 10,
+        end: 12,
+        wrapsOrigin: true,
+        tailLength: 6,
+        bindingKind: "3prime",
+      });
+
+      // PS-P1-4: MCP errResult redacts leaked secrets from error messages
+      const leakedErrRes = await callRawTool(client, "construct_get", {
+        construct: "missing_sk-ant-api03-MCPSECRET1234567890abcdef",
+      });
+      expect(leakedErrRes.isError).toBe(true);
+      expect(String(leakedErrRes.parsed.error)).not.toContain("MCPSECRET1234567890abcdef");
+      expect(String(leakedErrRes.parsed.error)).toContain("[REDACTED]");
+
       // ui_focus_range with no desktop listening returns ok: false, connected: false
       const focusNoDesktop = await callRawTool(client, "ui_focus_range", {
         constructId: "pUC19",

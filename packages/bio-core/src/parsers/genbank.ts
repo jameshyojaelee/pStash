@@ -135,20 +135,21 @@ export function parseGenBankLocation(
   };
 
   function parseExpr(expr: string, currentStrand: 1 | -1): void {
-    if (expr.startsWith("complement(") && expr.endsWith(")")) {
+    const lowerExpr = expr.toLowerCase();
+    if (lowerExpr.startsWith("complement(") && expr.endsWith(")")) {
       const inner = expr.slice("complement(".length, -1);
       parseExpr(inner, currentStrand === 1 ? -1 : 1);
       return;
     }
     if (
-      (expr.startsWith("join(") ||
-        expr.startsWith("order(") ||
-        expr.startsWith("bond(")) &&
+      (lowerExpr.startsWith("join(") ||
+        lowerExpr.startsWith("order(") ||
+        lowerExpr.startsWith("bond(")) &&
       expr.endsWith(")")
     ) {
       if (!outerOperator) {
-        if (expr.startsWith("order(")) outerOperator = "order";
-        else if (expr.startsWith("bond(")) outerOperator = "bond";
+        if (lowerExpr.startsWith("order(")) outerOperator = "order";
+        else if (lowerExpr.startsWith("bond(")) outerOperator = "bond";
       }
       const openIdx = expr.indexOf("(");
       const inner = expr.slice(openIdx + 1, -1);
@@ -158,7 +159,7 @@ export function parseGenBankLocation(
         currentStrand === 1 &&
         parts.length > 1 &&
         parts.every(
-          (p) => p.startsWith("complement(") && p.endsWith(")")
+          (p) => p.toLowerCase().startsWith("complement(") && p.endsWith(")")
         );
       for (const part of parts) {
         parseExpr(part, currentStrand);
@@ -575,10 +576,29 @@ export function parseFeatureTableLines(
     rawQualLines = [];
   };
 
+  const TOP_LEVEL_GENBANK_KEYWORDS = new Set([
+    "LOCUS",
+    "DEFINITION",
+    "ACCESSION",
+    "FEATURES",
+    "ORIGIN",
+    "CONTIG",
+  ]);
+
+  const looksLikeGenBankLocationStart = (loc: string): boolean =>
+    /^(?:complement\s*\(|join\s*\(|order\s*\(|bond\s*\(|one-of\s*\(|[<>]?\d|[<>]?\(\d|-\d|[A-Za-z0-9_]+(?:\.\d+)?:\s*[<>]?\d)/i.test(
+      loc.trim()
+    );
+
   for (const line of featureLines) {
-    // New feature header: 5 spaces + key (cols 5..20) + location (col 21+)
-    const featHeaderMatch = /^ {5}(\S+)\s+(.+)$/.exec(line);
-    if (featHeaderMatch && !featHeaderMatch[1].startsWith("/")) {
+    // New feature header: standard 5 spaces, tolerant of 2..8 leading spaces in malformed/hand-edited GenBank files
+    const featHeaderMatch = /^ {2,8}([A-Za-z0-9_-][A-Za-z0-9_'-]*)\s+(.+)$/.exec(line);
+    if (
+      featHeaderMatch &&
+      !featHeaderMatch[1].startsWith("/") &&
+      !TOP_LEVEL_GENBANK_KEYWORDS.has(featHeaderMatch[1].toUpperCase()) &&
+      looksLikeGenBankLocationStart(featHeaderMatch[2])
+    ) {
       flushFeature();
       currentKey = featHeaderMatch[1];
       currentLoc = featHeaderMatch[2].trim();
@@ -639,11 +659,14 @@ function parseSingleGenBankRecord(
     | "origin" = "header";
 
   for (const line of lines) {
-    // Once inside ORIGIN, ONLY exit on `//` (including indented `   //`);
+    // Once inside ORIGIN, exit on `//` or a new concatenated `LOCUS` record without `//`;
     // never let unindented uppercase sequence lines switch sections.
     if (section === "origin") {
-      if (/^\s*\/\/\s*$/.test(line)) break;
-      seqParts.push(line.replace(/[\d\s]/g, ""));
+      if (/^\s*\/\/\s*$/.test(line) || /^\s*LOCUS\b/i.test(line)) break;
+      const cleanedChunk = line.replace(/[\d\s]/g, "").replace(/[^A-Za-z*-]/g, "");
+      if (cleanedChunk.length > 0) {
+        seqParts.push(cleanedChunk);
+      }
       continue;
     }
 
@@ -653,26 +676,39 @@ function parseSingleGenBankRecord(
       break;
     }
 
-    if (line.startsWith("LOCUS")) {
+    if (/^\s*LOCUS\b/i.test(line)) {
       section = "header";
-      const tokens = line.trim().split(/\s+/);
-      if (tokens[1] && tokens[1] !== "Exported") {
-        name = tokens[1];
+      const afterLocus = line.replace(/^\s*LOCUS\b\s*/i, "").trim();
+      const lenUnitMatch = /(?:^|\s+)(\d+)\s+(bp|aa|nt|rc)\b/i.exec(afterLocus);
+      let locusMetaTail = afterLocus;
+      if (lenUnitMatch) {
+        declaredLength = parseInt(lenUnitMatch[1], 10);
+        const rawNamePart = afterLocus.slice(0, lenUnitMatch.index).trim();
+        if (rawNamePart && rawNamePart.toLowerCase() !== "exported") {
+          name = rawNamePart;
+        }
+        locusMetaTail = afterLocus.slice(lenUnitMatch.index);
+      } else {
+        const tokens = afterLocus.split(/\s+/).filter(Boolean);
+        const firstTok = tokens[0];
+        if (
+          firstTok &&
+          !/^\d+$/.test(firstTok) &&
+          !/^(?:exported|dna|rna|ss-?dna|ds-?dna|ms-?dna|protein|prt|circular|linear|bp|aa)$/i.test(
+            firstTok
+          )
+        ) {
+          name = firstTok;
+          locusMetaTail = afterLocus.slice(firstTok.length);
+        }
       }
-      // Strip `LOCUS <name>` before inspecting length units, molecule type, and topology
-      // so locus names like `AA`, `RNA`, or `circular_test` never trigger false classification.
-      const locusRest = line.replace(/^LOCUS\s+\S+/i, "");
-      const lowerRest = locusRest.toLowerCase();
-      const lenMatch = /\b(\d+)\s+(?:bp|aa)\b/i.exec(locusRest);
-      if (lenMatch) {
-        declaredLength = parseInt(lenMatch[1], 10);
-      }
-      if (lowerRest.includes("circular")) {
+      const lowerRest = locusMetaTail.toLowerCase();
+      if (/\bcircular\b/.test(lowerRest)) {
         topology = "circular";
-      } else if (lowerRest.includes("linear")) {
+      } else if (/\blinear\b/.test(lowerRest)) {
         topology = "linear";
       }
-      if (/\b\d+\s+aa\b/i.test(locusRest) || /\bprotein\b|\bprt\b/i.test(lowerRest)) {
+      if (/\b\d+\s+aa\b/i.test(locusMetaTail) || /\bprotein\b|\bprt\b/i.test(lowerRest)) {
         moleculeType = "protein";
       } else if (/\bss-?dna\b/i.test(lowerRest)) {
         moleculeType = "ssDNA";
@@ -684,66 +720,66 @@ function parseSingleGenBankRecord(
       continue;
     }
 
-    if (line.startsWith("DEFINITION")) {
+    if (/^DEFINITION\b/i.test(line)) {
       section = "definition";
       description = line.slice(10).trim();
       continue;
     }
 
-    if (line.startsWith("ACCESSION")) {
+    if (/^ACCESSION\b/i.test(line)) {
       section = "header";
       accession = line.slice(9).trim().split(/\s+/)[0] ?? "";
       continue;
     }
 
-    if (line.startsWith("VERSION")) {
+    if (/^VERSION\b/i.test(line)) {
       section = "header";
       version = line.slice(7).trim();
       continue;
     }
 
-    if (line.startsWith("KEYWORDS")) {
+    if (/^KEYWORDS\b/i.test(line)) {
       section = "keywords";
       keywordsLines.push(line.slice(8).trim());
       continue;
     }
 
-    if (line.startsWith("SOURCE")) {
+    if (/^SOURCE\b/i.test(line)) {
       section = "source";
       sourceLines.push(line.slice(6).trim());
       continue;
     }
 
-    if (/^\s{2}ORGANISM\b/.test(line)) {
+    if (/^\s{1,4}ORGANISM\b/i.test(line)) {
       section = "organism";
-      organismLines.push(line.replace(/^\s*ORGANISM\s*/, "").trim());
+      organismLines.push(line.replace(/^\s*ORGANISM\s*/i, "").trim());
       continue;
     }
 
-    if (line.startsWith("REFERENCE")) {
+    if (/^REFERENCE\b/i.test(line)) {
       section = "reference";
       referenceLines.push(line);
       continue;
     }
 
-    if (line.startsWith("COMMENT")) {
+    if (/^COMMENT\b/i.test(line)) {
       section = "comment";
       comments.push(line.slice(7).trim());
       continue;
     }
 
-    if (line.startsWith("CONTIG")) {
+    if (/^CONTIG\b/i.test(line)) {
       section = "contig";
       contigLines.push(line.slice(6).trim());
       continue;
     }
 
-    if (line.startsWith("FEATURES")) {
+    if (/^\s*FEATURES\b/i.test(line) && !/^\s{6,}FEATURES\b/i.test(line)) {
       section = "features";
       continue;
     }
 
-    if (line.startsWith("ORIGIN")) {
+    if (/^\s*ORIGIN\b/i.test(line) && !/^\s{6,}ORIGIN\b/i.test(line)) {
       section = "origin";
       continue;
     }
@@ -855,14 +891,29 @@ function splitGenBankRecords(text: string): string[] {
   const lines = text.split(/\r\n|\n|\r/);
   const records: string[] = [];
   let current: string[] = [];
+  let seenLocusInCurrent = false;
   let inFeatures = false;
   let inOrigin = false;
 
   for (const line of lines) {
+    // A new top-level LOCUS line starts a new record even if the preceding record omitted `//`
+    if (/^ {0,4}LOCUS\b/i.test(line)) {
+      if (seenLocusInCurrent && current.length > 0) {
+        records.push(current.join("\n"));
+        current = [];
+      }
+      seenLocusInCurrent = true;
+      inFeatures = false;
+      inOrigin = false;
+      current.push(line);
+      continue;
+    }
+
     if (inOrigin) {
       if (/^\s*\/\/\s*$/.test(line)) {
         records.push(current.join("\n"));
         current = [];
+        seenLocusInCurrent = false;
         inFeatures = false;
         inOrigin = false;
         continue;
@@ -876,17 +927,18 @@ function splitGenBankRecords(text: string): string[] {
         records.push(current.join("\n"));
         current = [];
       }
+      seenLocusInCurrent = false;
       inFeatures = false;
       inOrigin = false;
       continue;
     }
 
-    if (line.startsWith("FEATURES")) {
+    if (/^\s*FEATURES\b/i.test(line) && !/^\s{6,}FEATURES\b/i.test(line)) {
       inFeatures = true;
-    } else if (line.startsWith("ORIGIN")) {
+    } else if (/^\s*ORIGIN\b/i.test(line) && !/^\s{6,}ORIGIN\b/i.test(line)) {
       inFeatures = false;
       inOrigin = true;
-    } else if (/^[A-Z]{2,}\s/.test(line) && !line.startsWith(" ")) {
+    } else if (/^[A-Za-z]{2,}\s/.test(line) && !line.startsWith(" ")) {
       inFeatures = false;
     }
 
@@ -899,7 +951,7 @@ function splitGenBankRecords(text: string): string[] {
 
   return records
     .map((r) => r.trim())
-    .filter((r) => r.length > 0 && /^LOCUS\s+/m.test(r));
+    .filter((r) => r.length > 0 && /^\s*LOCUS\b/im.test(r));
 }
 
 /** Parse a GenBank or ApE text/buffer into a single `Construct`. */
@@ -922,7 +974,7 @@ export function parseGenBankMulti(
   const text = toText(input).replace(/\r\n|\r/g, "\n");
   const rawRecords = splitGenBankRecords(text);
 
-  if (rawRecords.length === 0 && /^LOCUS\s+/m.test(text)) {
+  if (rawRecords.length === 0 && /^\s*LOCUS\b/im.test(text)) {
     return [parseSingleGenBankRecord(text, filename)];
   }
   return rawRecords.map((rec) => parseSingleGenBankRecord(rec, filename));
@@ -1100,7 +1152,7 @@ function wrapGenBankQualifier(key: string, value: string): string[] {
     }
 
     let isFirstWrap = true;
-    const minPrefixSplit = isFirstLogical ? key.length + 3 : 1; // after `/key="`
+    const minPrefixSplit = isFirstLogical ? safeKey.length + 3 : 1; // after `/key="`
     while (remaining.length > maxWidth) {
       const searchStart = isFirstLogical && isFirstWrap ? minPrefixSplit : 1;
       let splitIdx = remaining.lastIndexOf(" ", maxWidth);

@@ -283,6 +283,8 @@ export interface ConstructMetadata {
   methylation: MethylationState;
   tags: string[];
   inventory?: ConstructInventory;
+  /** Structured parser diagnostics / stripped-character warnings emitted during import. */
+  parseWarnings?: string[];
   /** Preserved raw SnapGene TLV packets (base64) for unknown block lossless roundtrip. */
   preservedSnapGenePackets?: Array<{
     packetType: number;

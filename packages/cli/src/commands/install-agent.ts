@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -341,6 +342,203 @@ function buildChatGptInstructions(
   };
 }
 
+function assertNoSymlinkTargetOrConfigDirs(
+  configPath: string,
+  configDirOverride: string | undefined,
+): fs.Stats | null {
+  const baseRoot = configDirOverride ? path.resolve(configDirOverride) : os.homedir();
+  if (configDirOverride) {
+    try {
+      const rootStat = fs.lstatSync(baseRoot);
+      if (rootStat.isSymbolicLink()) {
+        throw new Error(
+          `Refusing to write agent config inside symlinked directory: ${baseRoot}`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
+  const parentDir = path.dirname(configPath);
+  const relParent = path.relative(baseRoot, parentDir);
+  if (!relParent.startsWith("..") && !path.isAbsolute(relParent) && relParent.length > 0) {
+    let cursor = baseRoot;
+    for (const part of relParent.split(path.sep).filter(Boolean)) {
+      cursor = path.join(cursor, part);
+      try {
+        const dirStat = fs.lstatSync(cursor);
+        if (dirStat.isSymbolicLink()) {
+          throw new Error(
+            `Refusing to write agent config through symlinked parent directory: ${cursor}`,
+          );
+        }
+        if (!dirStat.isDirectory()) {
+          throw new Error(
+            `Refusing to write agent config: parent path is not a directory: ${cursor}`,
+          );
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+    }
+  }
+
+  try {
+    const st = fs.lstatSync(configPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to read or overwrite symlinked agent config file: ${configPath}`,
+      );
+    }
+    if (!st.isFile()) {
+      throw new Error(
+        `Refusing to overwrite non-regular file at agent config path: ${configPath}`,
+      );
+    }
+    return st;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function ensurePrivateParentDirs(
+  configPath: string,
+  configDirOverride: string | undefined,
+): void {
+  const parentDir = path.dirname(configPath);
+  const baseRoot = configDirOverride ? path.resolve(configDirOverride) : os.homedir();
+
+  if (configDirOverride && !fs.existsSync(baseRoot)) {
+    fs.mkdirSync(baseRoot, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(baseRoot, 0o700);
+    }
+  }
+
+  const relParent = path.relative(baseRoot, parentDir);
+  if (!relParent.startsWith("..") && !path.isAbsolute(relParent)) {
+    let cursor = baseRoot;
+    for (const part of relParent.split(path.sep).filter(Boolean)) {
+      cursor = path.join(cursor, part);
+      try {
+        const st = fs.lstatSync(cursor);
+        if (st.isSymbolicLink()) {
+          throw new Error(
+            `Refusing to create agent config inside symlinked parent directory: ${cursor}`,
+          );
+        }
+        if (!st.isDirectory()) {
+          throw new Error(`Agent config parent path is not a directory: ${cursor}`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          fs.mkdirSync(cursor, { mode: 0o700 });
+          if (process.platform !== "win32") {
+            fs.chmodSync(cursor, 0o700);
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+  } else if (!fs.existsSync(parentDir)) {
+    fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(parentDir, 0o700);
+    }
+  }
+}
+
+function writeExclusiveTimestampedBackup0600(
+  configPath: string,
+  existingRaw: string,
+): string {
+  const ts = Date.now();
+  for (let attempt = 0; attempt < 10_000; attempt++) {
+    const candidate =
+      attempt === 0
+        ? `${configPath}.bak.${ts}`
+        : `${configPath}.bak.${ts}.${attempt}`;
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(candidate, "wx", 0o600);
+      fs.writeFileSync(fd, existingRaw, "utf8");
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+      if (process.platform !== "win32") {
+        fs.chmodSync(candidate, 0o600);
+      }
+      return candidate;
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Failed to allocate unique backup path for ${configPath}`);
+}
+
+function writeConfigFileAtomic0600(
+  configPath: string,
+  nextContent: string,
+  configDirOverride: string | undefined,
+): void {
+  const parentDir = path.dirname(configPath);
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmpPath = path.join(
+    parentDir,
+    `.${path.basename(configPath)}.pstash-tmp-${process.pid}-${Date.now()}-${nonce}`,
+  );
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmpPath, "wx", 0o600);
+    fs.writeFileSync(fd, nextContent, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    if (process.platform !== "win32") {
+      fs.chmodSync(tmpPath, 0o600);
+    }
+    // Re-verify target is not a symlink immediately before atomic rename
+    assertNoSymlinkTargetOrConfigDirs(configPath, configDirOverride);
+    fs.renameSync(tmpPath, configPath);
+    if (process.platform !== "win32") {
+      fs.chmodSync(configPath, 0o600);
+    }
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 function installSingleTarget(
   target: ConcreteInstallTarget,
   vaultDir: string,
@@ -353,9 +551,9 @@ function installSingleTarget(
   }
 
   const configPath = resolveAgentConfigPath(target, configDirOverride);
-  const existed = fs.existsSync(configPath);
+  const existingStat = assertNoSymlinkTargetOrConfigDirs(configPath, configDirOverride);
+  const existed = existingStat !== null;
   const existingRaw = existed ? fs.readFileSync(configPath, "utf8") : null;
-  const backupPath = existed ? `${configPath}.bak` : undefined;
 
   const isToml = target === "codex";
   const merged = isToml
@@ -365,12 +563,15 @@ function installSingleTarget(
   const nextContent = "mergedToml" in merged ? merged.mergedToml : merged.mergedJson;
   const changed = existingRaw !== nextContent;
 
+  let backupPath: string | undefined;
   if (!dryRun) {
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    if (existed && backupPath) {
-      fs.copyFileSync(configPath, backupPath);
+    ensurePrivateParentDirs(configPath, configDirOverride);
+    if (existed && existingRaw !== null) {
+      backupPath = writeExclusiveTimestampedBackup0600(configPath, existingRaw);
     }
-    fs.writeFileSync(configPath, nextContent, "utf8");
+    writeConfigFileAtomic0600(configPath, nextContent, configDirOverride);
+  } else if (existed) {
+    backupPath = `${configPath}.bak.${Date.now()}`;
   }
 
   const actionVerb = dryRun
