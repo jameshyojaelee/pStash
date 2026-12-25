@@ -821,20 +821,113 @@ export function registerAllTools(
       for (const [k, v] of Object.entries(schema.shape as Record<string, z.ZodTypeAny>)) {
         nextShape[k] = makeZodSchemaDeepStrict(v);
       }
-      return z.object(nextShape).strict();
+      return new z.ZodObject({
+        ...schema._def,
+        shape: () => nextShape,
+        unknownKeys: "strict",
+      });
     }
     if (schema instanceof z.ZodArray) {
-      return z.array(makeZodSchemaDeepStrict(schema.element));
+      return new z.ZodArray({
+        ...schema._def,
+        type: makeZodSchemaDeepStrict(schema.element),
+      });
     }
     if (schema instanceof z.ZodOptional) {
-      return makeZodSchemaDeepStrict(schema.unwrap()).optional();
+      return new z.ZodOptional({
+        ...schema._def,
+        innerType: makeZodSchemaDeepStrict(schema._def.innerType),
+      });
     }
     if (schema instanceof z.ZodNullable) {
-      return makeZodSchemaDeepStrict(schema.unwrap()).nullable();
+      return new z.ZodNullable({
+        ...schema._def,
+        innerType: makeZodSchemaDeepStrict(schema._def.innerType),
+      });
     }
     if (schema instanceof z.ZodDefault) {
-      const inner = makeZodSchemaDeepStrict(schema._def.innerType);
-      return inner.default(schema._def.defaultValue());
+      return new z.ZodDefault({
+        ...schema._def,
+        innerType: makeZodSchemaDeepStrict(schema._def.innerType),
+      });
+    }
+    if (schema instanceof z.ZodReadonly) {
+      return new z.ZodReadonly({
+        ...schema._def,
+        innerType: makeZodSchemaDeepStrict(schema._def.innerType),
+      });
+    }
+    if (schema instanceof z.ZodCatch) {
+      return new z.ZodCatch({
+        ...schema._def,
+        innerType: makeZodSchemaDeepStrict(schema._def.innerType),
+      });
+    }
+    if (schema instanceof z.ZodEffects) {
+      return new z.ZodEffects({
+        ...schema._def,
+        schema: makeZodSchemaDeepStrict(schema._def.schema),
+      });
+    }
+    if (schema instanceof z.ZodPipeline) {
+      return new z.ZodPipeline({
+        ...schema._def,
+        in: makeZodSchemaDeepStrict(schema._def.in),
+        out: makeZodSchemaDeepStrict(schema._def.out),
+      });
+    }
+    if (schema instanceof z.ZodRecord) {
+      return new z.ZodRecord({
+        ...schema._def,
+        valueType: makeZodSchemaDeepStrict(schema._def.valueType),
+      });
+    }
+    if (schema instanceof z.ZodTuple) {
+      return new z.ZodTuple({
+        ...schema._def,
+        items: (schema._def.items as z.ZodTypeAny[]).map((it) =>
+          makeZodSchemaDeepStrict(it),
+        ) as never,
+        rest: schema._def.rest ? makeZodSchemaDeepStrict(schema._def.rest) : null,
+      });
+    }
+    if (schema instanceof z.ZodUnion) {
+      return new z.ZodUnion({
+        ...schema._def,
+        options: (
+          schema._def.options as readonly [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]
+        ).map((opt) => makeZodSchemaDeepStrict(opt)) as unknown as [
+          z.ZodTypeAny,
+          z.ZodTypeAny,
+          ...z.ZodTypeAny[],
+        ],
+      });
+    }
+    if (schema instanceof z.ZodDiscriminatedUnion) {
+      const strictOptions = (schema.options as z.ZodObject<z.ZodRawShape>[]).map(
+        (opt) => makeZodSchemaDeepStrict(opt) as z.ZodObject<z.ZodRawShape>,
+      );
+      const optionsMap = new Map<unknown, z.ZodObject<z.ZodRawShape>>();
+      for (const opt of strictOptions) {
+        const discSchema = unwrapZodSchema(opt.shape[schema.discriminator]);
+        if (discSchema instanceof z.ZodLiteral) {
+          optionsMap.set(discSchema.value, opt);
+        } else if (discSchema instanceof z.ZodEnum) {
+          for (const v of discSchema.options) optionsMap.set(v, opt);
+        }
+      }
+      return new z.ZodDiscriminatedUnion({
+        ...schema._def,
+        options: strictOptions as never,
+        optionsMap: optionsMap as never,
+      });
+    }
+    if (schema instanceof z.ZodIntersection) {
+      return new z.ZodIntersection({
+        ...schema._def,
+        left: makeZodSchemaDeepStrict(schema._def.left),
+        right: makeZodSchemaDeepStrict(schema._def.right),
+      });
     }
     return schema;
   }
@@ -849,12 +942,18 @@ export function registerAllTools(
     while (true) {
       if (cur instanceof z.ZodOptional || cur instanceof z.ZodNullable) {
         cur = cur.unwrap();
-      } else if (cur instanceof z.ZodDefault) {
+      } else if (
+        cur instanceof z.ZodDefault ||
+        cur instanceof z.ZodReadonly ||
+        cur instanceof z.ZodCatch
+      ) {
         cur = cur._def.innerType;
       } else if (cur instanceof z.ZodEffects) {
         cur = cur._def.schema;
-      } else if (cur instanceof z.ZodReadonly) {
-        cur = cur._def.innerType;
+      } else if (cur instanceof z.ZodBranded) {
+        cur = cur._def.type;
+      } else if (cur instanceof z.ZodPipeline) {
+        cur = cur._def.in;
       } else {
         return cur;
       }
@@ -891,6 +990,68 @@ export function registerAllTools(
       for (let i = 0; i < value.length; i++) {
         const elemPath = `${pathPrefix}[${i}]`;
         collectUnknownSchemaArguments(schema.element, value[i], elemPath, out);
+      }
+      return;
+    }
+    if (schema instanceof z.ZodTuple && Array.isArray(value)) {
+      const items = schema._def.items as z.ZodTypeAny[];
+      const rest = schema._def.rest as z.ZodTypeAny | null;
+      for (let i = 0; i < value.length; i++) {
+        const elemSchema = i < items.length ? items[i] : rest;
+        if (elemSchema) {
+          collectUnknownSchemaArguments(elemSchema, value[i], `${pathPrefix}[${i}]`, out);
+        }
+      }
+      return;
+    }
+    if (schema instanceof z.ZodRecord) {
+      if (typeof value !== "object" || Array.isArray(value)) return;
+      for (const [key, childVal] of Object.entries(value as Record<string, unknown>)) {
+        const fullPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+        collectUnknownSchemaArguments(schema._def.valueType, childVal, fullPath, out);
+      }
+      return;
+    }
+    if (schema instanceof z.ZodDiscriminatedUnion) {
+      if (typeof value !== "object" || Array.isArray(value)) return;
+      const discVal = (value as Record<string, unknown>)[schema.discriminator];
+      const matchedOpt = schema.optionsMap.get(discVal as never) as z.ZodTypeAny | undefined;
+      if (matchedOpt) {
+        collectUnknownSchemaArguments(matchedOpt, value, pathPrefix, out);
+      }
+      return;
+    }
+    if (schema instanceof z.ZodUnion) {
+      if (typeof value !== "object" || Array.isArray(value)) return;
+      const options = (schema._def.options as z.ZodTypeAny[]).map(unwrapZodSchema);
+      if (options.length > 0 && options.every((opt) => opt instanceof z.ZodObject)) {
+        let bestHits: UnknownArgHit[] | undefined;
+        for (const opt of options) {
+          const candidateHits: UnknownArgHit[] = [];
+          collectUnknownSchemaArguments(opt, value, pathPrefix, candidateHits);
+          if (candidateHits.length === 0) return;
+          if (!bestHits || candidateHits.length < bestHits.length) {
+            bestHits = candidateHits;
+          }
+        }
+        if (bestHits) out.push(...bestHits);
+      }
+      return;
+    }
+    if (schema instanceof z.ZodIntersection) {
+      const left = unwrapZodSchema(schema._def.left);
+      const right = unwrapZodSchema(schema._def.right);
+      if (
+        left instanceof z.ZodObject &&
+        right instanceof z.ZodObject &&
+        typeof value === "object" &&
+        !Array.isArray(value)
+      ) {
+        const mergedShape: Record<string, z.ZodTypeAny> = {
+          ...(left.shape as Record<string, z.ZodTypeAny>),
+          ...(right.shape as Record<string, z.ZodTypeAny>),
+        };
+        collectUnknownSchemaArguments(z.object(mergedShape).strict(), value, pathPrefix, out);
       }
     }
   }

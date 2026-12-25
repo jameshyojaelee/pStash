@@ -461,7 +461,7 @@ describe("P0 Hardening & OSI v2 Alignment (@pstash/mcp-server)", () => {
     await Promise.all([instance.server.connect(st), client.connect(ct)]);
 
     try {
-      // Every single one of the 56 tools has defined readOnlyHint & destructiveHint annotations
+      // Every single tool has defined readOnlyHint & destructiveHint annotations AND preserves Zod constraints/descriptions in tools/list
       const toolsList = await client.listTools();
       expect(toolsList.tools).toHaveLength(ALL_TOOL_NAMES.length);
       for (const tool of toolsList.tools) {
@@ -469,7 +469,65 @@ describe("P0 Hardening & OSI v2 Alignment (@pstash/mcp-server)", () => {
         expect(typeof tool.annotations?.destructiveHint, `${tool.name}.destructiveHint`).toBe("boolean");
         expect(typeof tool.annotations?.idempotentHint, `${tool.name}.idempotentHint`).toBe("boolean");
         expect(typeof tool.annotations?.openWorldHint, `${tool.name}.openWorldHint`).toBe("boolean");
+        expect(tool.inputSchema.additionalProperties, `${tool.name}.additionalProperties`).toBe(
+          false,
+        );
       }
+
+      const gibsonToolSchema = toolsList.tools.find((t) => t.name === "clone_gibson_assembly")!
+        .inputSchema as {
+        additionalProperties?: boolean;
+        properties: Record<
+          string,
+          {
+            minItems?: number;
+            description?: string;
+            items?: {
+              additionalProperties?: boolean;
+              properties?: Record<string, { description?: string }>;
+            };
+          }
+        >;
+      };
+      expect(gibsonToolSchema.properties.parts.minItems).toBe(2);
+      expect(gibsonToolSchema.properties.parts.items?.additionalProperties).toBe(false);
+      expect(gibsonToolSchema.properties.parts.items?.properties?.start?.description).toMatch(
+        /0-indexed start/i,
+      );
+      expect(gibsonToolSchema.properties.parts.items?.properties?.end?.description).toMatch(
+        /0-indexed exclusive end/i,
+      );
+      expect(
+        gibsonToolSchema.properties.parts.items?.properties?.reverseComplement?.description,
+      ).toMatch(/Reverse-complement/i);
+      expect(gibsonToolSchema.properties.parts.items?.properties?.label?.description).toMatch(
+        /display label/i,
+      );
+
+      const digestToolSchema = toolsList.tools.find((t) => t.name === "construct_simulate_digest")!
+        .inputSchema as {
+        properties: Record<string, { minItems?: number; description?: string }>;
+      };
+      expect(digestToolSchema.properties.enzymes.minItems).toBe(1);
+      expect(digestToolSchema.properties.enzymes.description).toMatch(/Restriction enzyme names/i);
+
+      const primerToolSchema = toolsList.tools.find(
+        (t) => t.name === "construct_find_primer_binding_sites",
+      )!.inputSchema as {
+        properties: Record<string, { description?: string; minimum?: number; maximum?: number }>;
+      };
+      expect(primerToolSchema.properties.minTmC.description).toMatch(/annealing Tm/i);
+      expect(primerToolSchema.properties.min3PrimeMatch.minimum).toBe(6);
+
+      // Empty enzymes[] must be rejected by Zod min(1) validation BEFORE reaching vault.loadConstruct("nonexistent")
+      const emptyEnzymesRes = await client.callTool({
+        name: "construct_simulate_digest",
+        arguments: { construct: "nonexistent_should_not_load", enzymes: [] },
+      });
+      expect(emptyEnzymesRes.isError).toBe(true);
+      const emptyEnzymesText =
+        (emptyEnzymesRes.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+      expect(emptyEnzymesText).not.toContain("nonexistent_should_not_load");
 
       // Unknown / misspelled argument returns structured error.v1 with UNKNOWN_ARGUMENT, executed: false, did_you_mean
       const unknownArgRes = await callRawTool(client, "vault_list_constructs", { foldr: "x" });
