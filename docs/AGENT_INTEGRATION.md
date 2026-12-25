@@ -95,7 +95,7 @@ pstash-mcp --http --port 47822 --host 127.0.0.1 --vault ~/LabVault --token "$PST
 
 Endpoints exposed by the HTTP server:
 - `POST` / `GET` / `DELETE /mcp` — Official `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport` with `Mcp-Session-Id` session management (30-min idle TTL, 64 concurrent session cap), strict localhost-only `Origin` / `Host` validation (no wildcard `*` CORS), and Bearer token authentication (`401` on unauthorized calls; auto-generated and required automatically when binding non-loopback or passing `--auth`).
-- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "pstash-mcp", version: "0.2.2", transport: "streamable-http", tools: 54, mcpEndpoint: "/mcp" }`).
+- `GET /health` — Health & transport status JSON (`{ status: "ok", name: "pstash-mcp", version: "0.2.3", transport: "streamable-http", tools: 54, mcpEndpoint: "/mcp" }`).
 - `GET /openapi.json` — OpenAPI 3.1.0 schema documenting pStash's cloning, inspection, digest, and verification capabilities.
 
 2. **Expose an HTTPS URL** for ChatGPT Work / Web Connectors:

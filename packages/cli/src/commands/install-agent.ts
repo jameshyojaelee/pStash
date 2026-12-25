@@ -1151,18 +1151,23 @@ export function validateSafeVaultRoot(rawVaultDir: string): string {
   const tmpRaw = os.tmpdir();
   const tmpCanon = resolveRealOrLexicalPath(tmpRaw);
 
-  const exactForbidden = new Set<string>([
-    norm(homeRaw),
-    norm(homeCanon),
-    norm(tmpRaw),
-    norm(tmpCanon),
-    "/tmp",
-    "/private/tmp",
-    "/var",
-    "/private/var",
-    "/Users",
-    "/home",
-  ]);
+  const exactForbidden = new Set<string>(
+    [
+      homeRaw,
+      homeCanon,
+      tmpRaw,
+      tmpCanon,
+      "/tmp",
+      "/private/tmp",
+      "/var",
+      "/private/var",
+      "/Users",
+      "/home",
+      ...(process.platform === "win32"
+        ? [path.dirname(homeRaw), path.dirname(homeCanon), "C:\\Users"]
+        : []),
+    ].map(norm),
+  );
   if (exactForbidden.has(candNorm) || exactForbidden.has(rawNorm)) {
     throw new Error(
       `Refusing overly broad directory "${rawVaultDir}" ($HOME or system temp root) as vault directory. Specify a dedicated vault subdirectory (e.g. ~/OSI-Vault).`,
@@ -1179,6 +1184,14 @@ export function validateSafeVaultRoot(rawVaultDir: string): string {
     "/proc",
     "/sys",
     "/dev",
+    ...(process.platform === "win32"
+      ? [
+          process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows",
+          process.env.ProgramFiles ?? "C:\\Program Files",
+          process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+          process.env.ProgramData ?? "C:\\ProgramData",
+        ]
+      : []),
     path.join(homeCanon, ".ssh"),
     path.join(homeCanon, ".aws"),
     path.join(homeCanon, ".gnupg"),

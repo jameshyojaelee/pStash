@@ -559,22 +559,28 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
             reject(err);
           }
         });
-        const chunk = Buffer.alloc(1024 * 1024, "a");
+        const chunk = Buffer.alloc(256 * 1024, "a");
+        const totalChunks = 68; // 17 MiB > 16 MiB limit
         let sent = 0;
-        const pushChunks = () => {
-          while (!responseStarted && sent < 17) {
-            sent += 1;
-            const canContinue = req.write(chunk);
-            if (!canContinue) {
-              req.once("drain", pushChunks);
-              return;
-            }
+        const pushNext = () => {
+          if (settled || responseStarted || req.destroyed) {
+            return;
           }
-          if (!req.writableEnded) {
-            req.end();
+          if (sent >= totalChunks) {
+            if (!req.writableEnded) {
+              req.end();
+            }
+            return;
+          }
+          sent += 1;
+          const canContinue = req.write(chunk);
+          if (canContinue) {
+            setImmediate(pushNext);
+          } else {
+            req.once("drain", pushNext);
           }
         };
-        pushChunks();
+        pushNext();
       },
     );
     expect(streamedResult.status).toBe(413);

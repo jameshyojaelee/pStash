@@ -356,8 +356,17 @@ describe("@pstash/cli install-agent & mcp --http", () => {
   });
 
   it("Loop 8 (P0-XS-1..3, P1-XS-2): enforces forbidden-root refusal, 0444 read-only preservation, JSONC comments/trailing commas, and multiline/quoted-dot/inline Codex TOML safety", () => {
-    // 1. Forbidden vault roots refused (/ , $HOME, /tmp, /etc, ~/.ssh)
-    for (const badVault of ["/", os.homedir(), "/tmp", "/etc", path.join(os.homedir(), ".ssh")]) {
+    // 1. Forbidden vault roots refused (filesystem root, $HOME, temp root, system dirs, ~/.ssh)
+    const forbiddenRoots = [
+      path.parse(os.homedir()).root,
+      os.homedir(),
+      os.tmpdir(),
+      path.join(os.homedir(), ".ssh"),
+      ...(process.platform === "win32"
+        ? [process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows"]
+        : ["/", "/tmp", "/etc"]),
+    ];
+    for (const badVault of forbiddenRoots) {
       const badRes = spawnSync(
         process.execPath,
         [CLI_BIN, "install-agent", "claude-code", "--config-dir", path.join(tmpDir, "never-written"), "--vault", badVault, "--dry-run", "--json"],

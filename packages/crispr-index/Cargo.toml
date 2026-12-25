@@ -1,6 +1,6 @@
 [package]
 name = "pstash-crispr-index"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 description = "PAM-centric 2-bit packed CRISPR whole-genome off-target index and MIT/CFD scorer for pStash"

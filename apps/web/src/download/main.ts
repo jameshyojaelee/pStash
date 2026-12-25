@@ -59,7 +59,7 @@ const CONFIGS: Record<OsKey, OsConfig> = {
   mac: {
     detectedLabel: "Mac detected (Apple Silicon & Intel)",
     buttonLabel: "Download pStash for Mac",
-    file: "pStash_0.2.2_universal.dmg",
+    file: "pStash_0.2.3_universal.dmg",
     matcher: (n) => n === "pStash-macOS.dmg" || n.endsWith("_universal.dmg") || n.endsWith(".dmg"),
     meta: "Works on all Macs (Apple Silicon M1–M4 & Intel)",
     alts: [
@@ -109,13 +109,13 @@ const CONFIGS: Record<OsKey, OsConfig> = {
   windows: {
     detectedLabel: "Windows detected (64-bit)",
     buttonLabel: "Download pStash for Windows",
-    file: "pStash_0.2.2_x64-setup.exe",
+    file: "pStash_0.2.3_x64-setup.exe",
     matcher: (n) => n === "pStash-Windows-Setup.exe" || n.endsWith("_x64-setup.exe") || n.endsWith(".exe"),
     meta: "Standard Windows 10 / 11 64-bit installer (.exe)",
     alts: [
       {
         label: "MSI Installer (IT / Enterprise)",
-        file: "pStash_0.2.2_x64_en-US.msi",
+        file: "pStash_0.2.3_x64_en-US.msi",
         matcher: (n) => n === "pStash-Windows.msi" || n.endsWith(".msi"),
       },
     ],
@@ -160,19 +160,19 @@ const CONFIGS: Record<OsKey, OsConfig> = {
   linux: {
     detectedLabel: "Linux detected (x64)",
     buttonLabel: "Download for Ubuntu / Debian (.deb)",
-    file: "pStash_0.2.2_amd64.deb",
+    file: "pStash_0.2.3_amd64.deb",
     matcher: (n) => n === "pStash-Linux-x64.deb" || n.endsWith("_amd64.deb") || n.endsWith(".deb"),
     meta: "Debian / Ubuntu x86_64 package (use chip below for portable AppImage)",
     alts: [
       {
         label: "Portable AppImage (x64)",
-        file: "pStash_0.2.2_amd64.AppImage",
+        file: "pStash_0.2.3_amd64.AppImage",
         matcher: (n) => n === "pStash-Linux-x64.AppImage" || n.endsWith(".AppImage"),
       },
     ],
     stepsTitle: "How to run on Linux (3 quick steps)",
     buildSteps: ({ primaryName, altNames }) => {
-      const appImageName = altNames.get("Portable AppImage (x64)") ?? "pStash_0.2.2_amd64.AppImage";
+      const appImageName = altNames.get("Portable AppImage (x64)") ?? "pStash_0.2.3_amd64.AppImage";
       return [
         {
           title: "Ubuntu / Debian (.deb)",

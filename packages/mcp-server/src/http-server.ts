@@ -189,7 +189,7 @@ class PayloadTooLargeError extends Error {
 
 function drainBoundedOversizedBody(req: IncomingMessage): void {
   let discarded = 0;
-  const maxDiscardBytes = 512 * 1024;
+  const maxDiscardBytes = 2 * 1024 * 1024;
   const cleanup = () => {
     req.off("data", onDiscard);
     req.off("end", cleanup);
