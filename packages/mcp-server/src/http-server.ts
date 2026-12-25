@@ -805,7 +805,10 @@ export async function startPStashHttpMcpServer(
             parsedBody = await readJsonBody(req);
           } catch (err) {
             if (err instanceof PayloadTooLargeError) {
-              res.setHeader("Connection", "close");
+              // Flush HTTP 413 without triggering an immediate TCP RST while the client may still
+              // have bytes in flight (RFC 9112 §9.6 / Winsock ECONNRESET prevention), then close
+              // gracefully once the client finishes or after a short bounded grace window.
+              req.socket?.setNoDelay?.(true);
               sendJson(res, 413, {
                 jsonrpc: "2.0",
                 error: {
@@ -814,6 +817,23 @@ export async function startPStashHttpMcpServer(
                 },
                 id: null,
               });
+              const sock = req.socket;
+              if (sock && !sock.destroyed) {
+                const closeTimer = setTimeout(() => {
+                  if (!sock.destroyed) {
+                    sock.end();
+                  }
+                }, 250);
+                closeTimer.unref?.();
+                const cleanupTimer = () => clearTimeout(closeTimer);
+                sock.once("close", cleanupTimer);
+                req.once("end", () => {
+                  cleanupTimer();
+                  if (!sock.destroyed) {
+                    sock.end();
+                  }
+                });
+              }
               return;
             }
             sendJson(res, 400, {

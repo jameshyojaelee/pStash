@@ -4,7 +4,7 @@
  * sequencing verification, CRISPR, and export engine.
  */
 
-export const BIO_CORE_VERSION = "0.2.4" as const;
+export const BIO_CORE_VERSION = "0.2.5" as const;
 
 export * from "./types/index";
 export * from "./fixtures/starter-plasmids";

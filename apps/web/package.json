@@ -1,6 +1,6 @@
 {
   "name": "@pstash/web",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -17,10 +17,10 @@
     "@fontsource/ibm-plex-sans": "^5.3.1",
     "@fontsource/source-code-pro": "^5.3.2",
     "@fontsource/source-sans-3": "^5.3.2",
-    "@pstash/bio-core": "0.2.4",
-    "@pstash/bio-data": "0.2.4",
-    "@pstash/lims-core": "0.2.4",
-    "@pstash/sync-client": "0.2.4",
+    "@pstash/bio-core": "0.2.5",
+    "@pstash/bio-data": "0.2.5",
+    "@pstash/lims-core": "0.2.5",
+    "@pstash/sync-client": "0.2.5",
     "@tauri-apps/api": "^2.13.0",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",

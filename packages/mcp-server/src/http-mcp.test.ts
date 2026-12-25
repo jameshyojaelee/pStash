@@ -546,6 +546,7 @@ describe("@pstash/mcp-server Streamable HTTP MCP & OpenAPI", () => {
                   body: Buffer.concat(bodyChunks).toString("utf8"),
                 });
               }
+              req.destroy();
             });
           },
         );

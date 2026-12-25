@@ -1,42 +1,42 @@
 import { expect, test } from "@playwright/test";
 
 const MOCK_RELEASE = {
-  tag_name: "v0.2.4",
+  tag_name: "v0.2.5",
   assets: [
     {
-      name: "pStash_0.2.4_universal.dmg",
+      name: "pStash_0.2.5_universal.dmg",
       browser_download_url:
-        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.4/pStash_0.2.4_universal.dmg",
+        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.5/pStash_0.2.5_universal.dmg",
       size: 17111567,
     },
     {
       name: "pStash_universal.app.tar.gz",
       browser_download_url:
-        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.4/pStash_universal.app.tar.gz",
+        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.5/pStash_universal.app.tar.gz",
       size: 15760842,
     },
     {
-      name: "pStash_0.2.4_x64-setup.exe",
+      name: "pStash_0.2.5_x64-setup.exe",
       browser_download_url:
-        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.4/pStash_0.2.4_x64-setup.exe",
+        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.5/pStash_0.2.5_x64-setup.exe",
       size: 6310372,
     },
     {
-      name: "pStash_0.2.4_x64_en-US.msi",
+      name: "pStash_0.2.5_x64_en-US.msi",
       browser_download_url:
-        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.4/pStash_0.2.4_x64_en-US.msi",
+        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.5/pStash_0.2.5_x64_en-US.msi",
       size: 8105984,
     },
     {
-      name: "pStash_0.2.4_amd64.deb",
+      name: "pStash_0.2.5_amd64.deb",
       browser_download_url:
-        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.4/pStash_0.2.4_amd64.deb",
+        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.5/pStash_0.2.5_amd64.deb",
       size: 8399482,
     },
     {
-      name: "pStash_0.2.4_amd64.AppImage",
+      name: "pStash_0.2.5_amd64.AppImage",
       browser_download_url:
-        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.4/pStash_0.2.4_amd64.AppImage",
+        "https://github.com/jameshyojaelee/pStash/releases/download/v0.2.5/pStash_0.2.5_amd64.AppImage",
       size: 91609592,
     },
   ],
@@ -56,7 +56,7 @@ test.describe("pStash guided download portal", () => {
     await page.goto("/download/#mac");
     await expect(page.getByRole("heading", { name: "Download pStash" })).toBeVisible();
     await expect(page.locator("#detected-text")).toContainText("Mac detected");
-    await expect(page.locator("#detected-text")).toContainText("v0.2.4");
+    await expect(page.locator("#detected-text")).toContainText("v0.2.5");
 
     const macTab = page.getByRole("tab", { name: "Mac" });
     await expect(macTab).toHaveAttribute("aria-selected", "true");
@@ -64,7 +64,7 @@ test.describe("pStash guided download portal", () => {
       "href",
       /pStash_0\.2\.1_universal\.dmg$/,
     );
-    await expect(page.locator("#primary-meta")).toContainText("pStash_0.2.4_universal.dmg");
+    await expect(page.locator("#primary-meta")).toContainText("pStash_0.2.5_universal.dmg");
     await expect(page.locator(".cmd-row code").first()).toContainText("xattr -cr /Applications/pStash.app");
 
     // Verify pStash bundled IBM Plex Sans & IBM Plex Mono typography is active
@@ -100,7 +100,7 @@ test.describe("pStash guided download portal", () => {
       /pStash_0\.2\.1_amd64\.AppImage$/,
     );
     await expect(page.locator(".cmd-row code").first()).toContainText(
-      "sudo apt install ./pStash_0.2.4_amd64.deb",
+      "sudo apt install ./pStash_0.2.5_amd64.deb",
     );
 
     // Theme toggle switches Obsidian Dark <-> Lab Paper Light

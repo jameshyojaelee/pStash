@@ -1,6 +1,6 @@
 [package]
 name = "pstash-desktop"
-version = "0.2.4"
+version = "0.2.5"
 description = "pStash — Native Molecular Biology & Plasmid Cloning IDE"
 authors = ["pStash Contributors"]
 license = "MIT"

@@ -6,7 +6,7 @@
  * Zero runtime dependencies; structurally compatible with @pstash/bio-core types.
  */
 
-export const BIO_DATA_VERSION = "0.2.4" as const;
+export const BIO_DATA_VERSION = "0.2.5" as const;
 
 export * from "./rebase-enzymes";
 export * from "./common-features";
