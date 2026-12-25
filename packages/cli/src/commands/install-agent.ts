@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
 import { DEFAULT_HTTP_MCP_PORT } from "@pstash/mcp-server";
 import { ansi, printError, printJson } from "../formatters";
@@ -161,7 +162,8 @@ function resolvePStashMcpLaunchCommand(vaultDir: string): {
   if (process.argv[1]) {
     scriptCandidates.push(path.resolve(process.argv[1]));
   }
-  scriptCandidates.push(path.resolve(__dirname, "../index.js"));
+  const currentDir = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+  scriptCandidates.push(path.resolve(currentDir, "../index.js"));
 
   for (const script of scriptCandidates) {
     try {

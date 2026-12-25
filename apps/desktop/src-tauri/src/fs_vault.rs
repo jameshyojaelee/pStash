@@ -1081,9 +1081,12 @@ mod tests {
 
         // 6. Forbidden vault roots (/, $HOME, /tmp, /etc, ~/.ssh) are rejected by set_root
         let guard_scope = ApprovedVaultScope::new();
-        assert!(guard_scope.set_root(PathBuf::from("/")).is_err());
         assert!(guard_scope.set_root(std::env::temp_dir()).is_err());
-        assert!(guard_scope.set_root(PathBuf::from("/etc")).is_err());
+        #[cfg(unix)]
+        {
+            assert!(guard_scope.set_root(PathBuf::from("/")).is_err());
+            assert!(guard_scope.set_root(PathBuf::from("/etc")).is_err());
+        }
         if let Some(home) = dirs::home_dir() {
             assert!(guard_scope.set_root(home.clone()).is_err());
             assert!(guard_scope.set_root(home.join(".ssh")).is_err());
