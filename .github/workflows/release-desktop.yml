@@ -14,7 +14,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   iq-oq-pq-gate:
@@ -51,6 +51,8 @@ jobs:
     name: Build & Sign (${{ matrix.label }})
     needs: iq-oq-pq-gate
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -206,6 +208,8 @@ jobs:
     name: Attach IQ/OQ/PQ Evidence & Checksums
     needs: [iq-oq-pq-gate, build-signed-desktop]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download IQ/OQ/PQ validation artifacts
         uses: actions/download-artifact@v4

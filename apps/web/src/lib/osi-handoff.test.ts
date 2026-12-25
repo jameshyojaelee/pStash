@@ -157,9 +157,13 @@ describe("osi-handoff", () => {
     expect(payload.design.source).toBe("inferred_from_filename");
     expect(payload.design.samples).toHaveLength(expectedRows);
     expect(payload.design.samples.map((s) => s.sampleId)).toEqual(payload.table.rowTitles);
-    expect(payload.wirePayload.sampleMetadata.map((s) => s.sampleId)).toEqual(
-      payload.table.rowTitles,
-    );
+    if (payload.designEligible) {
+      expect(payload.wirePayload.sampleMetadata?.map((s) => s.sampleId)).toEqual(
+        payload.table.rowTitles,
+      );
+    } else {
+      expect(payload.wirePayload.sampleMetadata).toBeUndefined();
+    }
     for (const sample of payload.design.samples) {
       expect(sample.role).toBe("test");
       expect(sample.sampleId.length).toBeGreaterThan(0);
@@ -390,6 +394,7 @@ describe("osi-handoff", () => {
     // Both conditions ("promoter" and "primer") have n_bio = 1, so designEligible is false and wirePayload omits `design`
     expect(singleUnitPayload.designEligible).toBe(false);
     expect(singleUnitPayload.wirePayload.design).toBeUndefined();
+    expect(singleUnitPayload.wirePayload.sampleMetadata).toBeUndefined();
 
     // Verify wireCanonicalJson parses cleanly with exact SigCurve SuiteHandoffPayloadSchema keys and exact SHA-256
     const wireParsed = JSON.parse(singleUnitPayload.wireCanonicalJson) as Record<string, unknown>;
@@ -398,7 +403,6 @@ describe("osi-handoff", () => {
       "payloadContract",
       "protocol",
       "provenance",
-      "sampleMetadata",
       "sentAt",
       "sourceApp",
       "sourceVersion",
@@ -491,5 +495,98 @@ describe("osi-handoff", () => {
     expect(() =>
       sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"/><script>alert(1)</script>'),
     ).toThrow();
+  });
+
+  it("Loop 12 P1-PS-4, P2-PS-1 & Loop 13 P1-3: chained path prefixes, surrogate-safe truncation, strict XML 1.0 + <a> firewall, closed envelope validation, and >=7pt press geometry", async () => {
+    const base = STARTER_PLASMIDS[0];
+    // 1. Chained path prefixes ("/file:/etc/passwd") and emoji at UTF-16 index 511 must never throw
+    const { hasOsiAbsolutePathToken, validateOsiHandoffV2Envelope } = await import("./osi-handoff");
+    const chained = await buildFigSmithSvgHandoffPayload({
+      ...base,
+      name: "/file:/etc/passwd ~/C:/file:///tmp/secret",
+    });
+    expect(hasOsiAbsolutePathToken(chained.envelope)).toBe(false);
+    expect(chained.envelope.label).not.toMatch(/(?:^|\s)(?:\/|~\/|[A-Za-z]:\/|file:)/i);
+
+    const emojiBoundary = await buildFigSmithSvgHandoffPayload({
+      ...base,
+      name: `${"A".repeat(511)}🧬plasmid`,
+    });
+    expect(emojiBoundary.envelope.label.length).toBeLessThanOrEqual(512);
+    expect(emojiBoundary.envelopeCanonicalJson).toContain('"schemaVersion":"osi-handoff-v2"');
+
+    // 2. Strict XML 1.0 SVG firewall parity with osi-core
+    // CRLF normalized to LF
+    expect(
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"><text>A\r\nB\rC</text></svg>'),
+    ).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><text>A\nB\nC</text></svg>',
+    );
+    // Undeclared entities, bare &, unquoted/valueless/duplicate attrs, -- comments, and uppercase SVG tags rejected
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>'),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"><text>A & B</text></svg>'),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg" width=10><rect width="5" height="5"/></svg>'),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg" width="10" width="20"/>'),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<!-- a -- b --><svg xmlns="http://www.w3.org/2000/svg"/>'),
+    ).toThrow();
+    expect(() =>
+      sanitizeSvgForHandoff('<svg xmlns="http://www.w3.org/2000/svg"><RECT width="5" height="5"/></svg>'),
+    ).toThrow();
+    // Valid <a> unwraps to <g> outside text and <tspan> inside text (matching osi-core)
+    expect(
+      sanitizeSvgForHandoff(
+        '<svg xmlns="http://www.w3.org/2000/svg"><a href="#x"><rect width="5" height="5"/></a><text><a href="#y">hi</a></text></svg>',
+      ),
+    ).toBe(
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><g><rect width="5" height="5"></rect></g><text><tspan>hi</tspan></text></svg>',
+    );
+
+    // 3. P2-PS-1: validateOsiHandoffV2Envelope rejects unknown keys, bad sizeBytes/mimeType/createdAtIso/provenance
+    const validEnv = chained.envelope;
+    expect(validateOsiHandoffV2Envelope(validEnv)).toEqual(validEnv);
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...validEnv, extraEvil: true } as unknown as typeof validEnv),
+    ).toThrow(/additionalProperties/i);
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...validEnv, sizeBytes: -1 }),
+    ).toThrow(/sizeBytes/i);
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...validEnv, mimeType: "not a mime" }),
+    ).toThrow(/mimeType/i);
+    expect(() =>
+      validateOsiHandoffV2Envelope({ ...validEnv, createdAtIso: "yesterday" }),
+    ).toThrow(/createdAtIso/i);
+    expect(() =>
+      validateOsiHandoffV2Envelope({
+        ...validEnv,
+        provenance: { ...validEnv.provenance, sourceSha256: "bad" },
+      }),
+    ).toThrow(/sourceSha256/i);
+
+    // 4. Loop 13 P1-3: FigSmith SVG handoffs emit physical mm dimensions and meet >=7pt font & >=0.25pt stroke floors at 85mm
+    for (const mode of ["circular", "linear"] as const) {
+      const fig = await buildFigSmithSvgHandoffPayload(base, { mapMode: mode });
+      const vbMatch = /viewBox="0 0 ([0-9.]+) ([0-9.]+)"/.exec(fig.svg);
+      expect(vbMatch).not.toBeNull();
+      const vbW = Number(vbMatch![1]);
+      expect(fig.svg).toMatch(/width="[0-9.]+mm"/);
+      expect(fig.svg).toMatch(/height="[0-9.]+mm"/);
+      const ptPerUnitAt85mm = ((85 * 72) / 25.4) / vbW;
+      for (const m of fig.svg.matchAll(/font-size="([0-9.]+)"/g)) {
+        expect(Number(m[1]) * ptPerUnitAt85mm).toBeGreaterThanOrEqual(7.0 - 1e-6);
+      }
+      for (const m of fig.svg.matchAll(/stroke-width="([0-9.]+)"/g)) {
+        expect(Number(m[1]) * ptPerUnitAt85mm).toBeGreaterThanOrEqual(0.25 - 1e-6);
+      }
+    }
   });
 });

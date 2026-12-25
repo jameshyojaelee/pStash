@@ -115,7 +115,6 @@ impl StrictOfflineState {
     }
 
     pub fn set_and_persist(&self, enabled: bool) -> Result<bool, String> {
-        self.set(enabled);
         if let Some(ref path) = self.persist_path {
             if let Ok(meta) = fs::symlink_metadata(path) {
                 if !meta.file_type().is_file() || meta.file_type().is_symlink() {
@@ -181,6 +180,8 @@ impl StrictOfflineState {
                 fs_vault::atomic_replace_file(&tmp, path)?;
             }
         }
+        // Only mutate live in-memory strict-offline state AFTER persistence succeeds (P1-PS-5)
+        self.set(enabled);
         Ok(enabled)
     }
 
@@ -601,7 +602,7 @@ mod loop10_strict_offline_tests {
             assert_eq!(dir_mode, 0o700);
             assert_eq!(file_mode, 0o600);
 
-            // Symlinked parent directory must be refused on both read and write
+            // Symlinked parent directory must be refused on both read and write AND leave in-memory state unchanged
             let outside = TempTestDir::new();
             fs::write(outside.path().join("strict-offline.json"), "{\"enabled\":true}\n").unwrap();
             let sym_parent = tmp.path().join(".pstash-sym");
@@ -609,13 +610,25 @@ mod loop10_strict_offline_tests {
             let sym_state = StrictOfflineState::with_persist_path(sym_parent.join("strict-offline.json"));
             assert!(!sym_state.is_enabled());
             assert!(sym_state.set_and_persist(true).is_err());
+            assert!(!sym_state.is_enabled(), "failed set_and_persist(true) must not mutate in-memory state");
 
-            // Directory masquerading as strict-offline.json must be refused
+            // Directory masquerading as strict-offline.json must be refused AND not disable strict-offline in memory
             let dir_as_file = tmp.path().join(".pstash-dirfile").join("strict-offline.json");
             fs::create_dir_all(&dir_as_file).unwrap();
             let bad_state = StrictOfflineState::with_persist_path(dir_as_file);
-            assert!(!bad_state.is_enabled());
-            assert!(bad_state.set_and_persist(true).is_err());
+            bad_state.set(true);
+            assert!(bad_state.set_and_persist(false).is_err());
+            assert!(bad_state.is_enabled(), "failed set_and_persist(false) must not disable strict-offline in memory");
+
+            // P1-PS-5: write_local_drive_files_checked must be hard-blocked when StrictOfflineState is enabled
+            let blocked_res = integrations::write_local_drive_files_checked(
+                &bad_state,
+                tmp.path().display().to_string(),
+                None,
+                vec![],
+            );
+            assert!(blocked_res.is_err());
+            assert!(blocked_res.unwrap_err().contains("Strict offline mode is on"));
         }
     }
 }

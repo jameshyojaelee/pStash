@@ -630,13 +630,13 @@ fn write_bytes_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     crate::fs_vault::atomic_replace_file(&tmp_path, target)
 }
 
-/// Write exported construct / report files into a mounted Google Drive for Desktop subfolder.
-#[tauri::command]
-pub fn write_local_drive_files(
+pub(crate) fn write_local_drive_files_checked(
+    offline_state: &crate::StrictOfflineState,
     folder_path: String,
     subfolder_name: Option<String>,
     files: Vec<LocalDriveFilePayload>,
 ) -> Result<Vec<String>, String> {
+    offline_state.require_online("write_local_drive_files")?;
     let base = crate::fs_vault::expand_tilde(&folder_path);
     let canon_base = fs::canonicalize(&base)
         .map_err(|e| format!("Google Drive folder not accessible: {}", e))?;
@@ -717,6 +717,18 @@ pub fn write_local_drive_files(
     }
 
     Ok(written)
+}
+
+/// Write exported construct / report files into a mounted Google Drive for Desktop subfolder.
+/// Blocked when Strict Offline Mode is active because Google Drive for Desktop syncs to cloud storage.
+#[tauri::command]
+pub fn write_local_drive_files(
+    offline_state: tauri::State<'_, crate::StrictOfflineState>,
+    folder_path: String,
+    subfolder_name: Option<String>,
+    files: Vec<LocalDriveFilePayload>,
+) -> Result<Vec<String>, String> {
+    write_local_drive_files_checked(&offline_state, folder_path, subfolder_name, files)
 }
 
 /// Constant-time byte slice equality check for CSRF nonces, bearer tokens, and secrets.

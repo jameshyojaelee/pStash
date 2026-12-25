@@ -450,7 +450,7 @@ export function analyzeChromatogramQc(
 
   const hqMixedSummary =
     hasWaveforms && trimmedLength > 0
-      ? detectMixedPeaks(trace, {
+      ? detectMixedPeaks(effectiveTrace, {
           secondaryRatioThreshold,
           minPhred: options.minMixedPeakPhred ?? 0,
           trimStart: hqStart,

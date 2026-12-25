@@ -12,7 +12,7 @@ on:
         default: "v0.2.1"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   publish-tauri:
@@ -107,7 +107,8 @@ jobs:
       - name: Build Tauri desktop bundles
         env:
           NO_STRIP: "true"
-        run: npx --workspace=@pstash/desktop tauri build ${{ matrix.tauri_args }}
+          TAURI_ARGS: ${{ matrix.tauri_args }}
+        run: npx --workspace=@pstash/desktop tauri build $TAURI_ARGS
 
       - name: Verify Linux glibc compatibility ceiling
         if: runner.os == 'Linux'
@@ -125,15 +126,17 @@ jobs:
 
       - name: Collect release assets
         shell: bash
+        env:
+          CURRENT_RUNNER_OS: ${{ runner.os }}
         run: |
           mkdir -p release-assets
-          if [ "${{ runner.os }}" = "macOS" ]; then
+          if [ "$CURRENT_RUNNER_OS" = "macOS" ]; then
             cp apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg release-assets/
             for f in apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg; do
               [ -f "$f" ] && cp "$f" release-assets/pStash-macOS.dmg && break
             done
             tar -czf release-assets/pStash_universal.app.tar.gz -C apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos pStash.app
-          elif [ "${{ runner.os }}" = "Windows" ]; then
+          elif [ "$CURRENT_RUNNER_OS" = "Windows" ]; then
             cp apps/desktop/src-tauri/target/release/bundle/nsis/*.exe release-assets/
             cp apps/desktop/src-tauri/target/release/bundle/msi/*.msi release-assets/
             for f in apps/desktop/src-tauri/target/release/bundle/nsis/*.exe; do
@@ -165,6 +168,8 @@ jobs:
     name: Publish Atomic GitHub Release
     needs: publish-tauri
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

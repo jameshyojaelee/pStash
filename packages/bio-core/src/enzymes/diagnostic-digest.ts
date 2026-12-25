@@ -196,6 +196,11 @@ function computeLadderComparison(
   minLog10Spacing: number,
   mode: "comparison_construct" | "insert_orientation",
   comparisonName: string,
+  minResolvableBp: number,
+  maxResolvableBp: number,
+  topology: Construct["topology"],
+  cutsA?: number,
+  cutsB?: number,
 ): DiagnosticComparisonMetrics {
   const nearestShift = (src: readonly number[], dst: readonly number[]) => {
     let maxLog = 0;
@@ -219,13 +224,48 @@ function computeLadderComparison(
     return { maxLog, maxBp };
   };
 
-  const ab = nearestShift(sizesA, sizesB);
-  const ba = nearestShift(sizesB, sizesA);
-  const maxBandShiftLog10 = roundMetric(Math.max(ab.maxLog, ba.maxLog), 4);
-  const maxBandShiftBp = Math.round(Math.max(ab.maxBp, ba.maxBp));
+  // P1-PS-1: Only compare agarose-resolvable visible bands so invisible <50 bp stubs
+  // cannot falsely inflate Hausdorff shift or score as discriminating.
+  const isResolvable = (bp: number) => bp >= minResolvableBp && bp <= maxResolvableBp;
+  const visA = sizesA.filter(isResolvable);
+  const visB = sizesB.filter(isResolvable);
+
+  // On circular plasmids, 0 cuts (supercoiled uncut) vs >=1 cut (linearized/fragmented)
+  // migrates distinctly on agarose even when a single cut yields a [L] fragment identical in bp to uncut [L].
+  const circularUncutVsCut =
+    topology === "circular" &&
+    cutsA !== undefined &&
+    cutsB !== undefined &&
+    (cutsA === 0) !== (cutsB === 0);
+
+  let rawMaxLog = 0;
+  let rawMaxBp = 0;
+  if (visA.length > 0 && visB.length > 0) {
+    const ab = nearestShift(visA, visB);
+    const ba = nearestShift(visB, visA);
+    rawMaxLog = Math.max(ab.maxLog, ba.maxLog);
+    rawMaxBp = Math.max(ab.maxBp, ba.maxBp);
+  } else if (visA.length !== visB.length) {
+    rawMaxLog = 1.0;
+    rawMaxBp = Math.max(...visA, ...visB, 0);
+  }
+
+  let maxBandShiftLog10 = roundMetric(rawMaxLog, 4);
+  let maxBandShiftBp = Math.round(rawMaxBp);
+  if (circularUncutVsCut) {
+    // Supercoiled circular DNA migrates ~0.65-0.75x apparent linear size (~0.15 log10 shift)
+    maxBandShiftLog10 = Math.max(
+      maxBandShiftLog10,
+      roundMetric(Math.max(0.15, minLog10Spacing * 2), 4),
+    );
+    const refLen = Math.max(sizesA[0] ?? 0, sizesB[0] ?? 0);
+    maxBandShiftBp = Math.max(maxBandShiftBp, Math.round(refLen * 0.3));
+  }
+
   const discriminates =
+    circularUncutVsCut ||
     maxBandShiftLog10 >= minLog10Spacing ||
-    (sizesA.length !== sizesB.length && maxBandShiftLog10 >= minLog10Spacing * 0.6);
+    (visA.length !== visB.length && maxBandShiftLog10 >= minLog10Spacing * 0.6);
 
   return {
     mode,
@@ -261,11 +301,16 @@ export function recommendDiagnosticDigests(
     };
   }
 
-  const minBands = Math.max(1, Math.trunc(options.minBands ?? 2));
-  const maxBands = Math.max(minBands, Math.trunc(options.maxBands ?? 6));
-  if (!Number.isFinite(minBands) || !Number.isFinite(maxBands)) {
-    throw new RangeError("minBands and maxBands must be finite positive integers");
+  const rawMinBands = options.minBands ?? 2;
+  const rawMaxBands = options.maxBands ?? 6;
+  if (!Number.isInteger(rawMinBands) || rawMinBands < 1) {
+    throw new RangeError("minBands must be a finite positive integer");
   }
+  if (!Number.isInteger(rawMaxBands) || rawMaxBands < rawMinBands) {
+    throw new RangeError("maxBands must be a finite integer >= minBands");
+  }
+  const minBands = rawMinBands;
+  const maxBands = rawMaxBands;
   const minResolvableBp = options.minResolvableBp ?? 150;
   const maxResolvableBp = options.maxResolvableBp ?? 15000;
   if (
@@ -280,11 +325,27 @@ export function recommendDiagnosticDigests(
   if (!Number.isFinite(minLog10Spacing) || minLog10Spacing <= 0 || minLog10Spacing > 1) {
     throw new RangeError("minLog10Spacing must be a finite number in (0, 1]");
   }
-  const maxEnzymesPerDigest: 1 | 2 = options.maxEnzymesPerDigest ?? 2;
+  const rawMaxEnzymes = options.maxEnzymesPerDigest ?? 2;
+  if (rawMaxEnzymes !== 1 && rawMaxEnzymes !== 2) {
+    throw new RangeError("maxEnzymesPerDigest must be 1 or 2");
+  }
+  const maxEnzymesPerDigest: 1 | 2 = rawMaxEnzymes;
   const requireSingleTubeBuffer = options.requireSingleTubeBuffer ?? true;
-  const maxPairwiseCandidates = Math.max(4, Math.min(80, options.maxPairwiseCandidates ?? 36));
-  const maxRecommendations = Math.max(1, Math.min(50, options.maxRecommendations ?? 10));
-  const minRecLen = Math.max(4, options.minRecognitionLength ?? 6);
+  const rawMaxPairwise = options.maxPairwiseCandidates ?? 36;
+  if (!Number.isInteger(rawMaxPairwise) || rawMaxPairwise < 1) {
+    throw new RangeError("maxPairwiseCandidates must be a finite positive integer");
+  }
+  const maxPairwiseCandidates = Math.max(4, Math.min(80, rawMaxPairwise));
+  const rawMaxRecommendations = options.maxRecommendations ?? 10;
+  if (!Number.isInteger(rawMaxRecommendations) || rawMaxRecommendations < 1) {
+    throw new RangeError("maxRecommendations must be a finite positive integer");
+  }
+  const maxRecommendations = Math.max(1, Math.min(50, rawMaxRecommendations));
+  const rawMinRecLen = options.minRecognitionLength ?? 6;
+  if (!Number.isInteger(rawMinRecLen) || rawMinRecLen < 4) {
+    throw new RangeError("minRecognitionLength must be a finite integer >= 4");
+  }
+  const minRecLen = rawMinRecLen;
 
   let comparisonTarget: DiagnosticConstructInput | undefined = options.comparisonConstruct;
   let comparisonMode: "none" | "comparison_construct" | "insert_orientation" =
@@ -434,12 +495,19 @@ export function recommendDiagnosticDigests(
     if (comparisonTarget && comparisonMode !== "none") {
       const compFrags = simulateDigest(comparisonTarget, enzymeSet, { enzymes: options.enzymes });
       const compSizes = compFrags.map((f) => f.length).sort((a, b) => b - a);
+      const cutsA = enzymeSet.reduce((sum, name) => sum + (cutsByEnzyme.get(name) ?? 0), 0);
+      const cutsB = enzymeSet.reduce((sum, name) => sum + (compCutsByEnzyme.get(name) ?? 0), 0);
       comparison = computeLadderComparison(
         sizesDesc,
         compSizes,
         minLog10Spacing,
         comparisonMode,
         comparisonTarget.name ?? "Comparison",
+        minResolvableBp,
+        maxResolvableBp,
+        construct.topology,
+        cutsA,
+        cutsB,
       );
     }
 

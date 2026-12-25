@@ -159,6 +159,10 @@ export interface CircularMapSvgOptions {
   fontSans?: string;
   /** Monospace font family override for numeric coordinates, ruler ticks, and enzyme cut sites. */
   fontMono?: string;
+  /** Minimum rendered typography floor in typographic points (e.g. `7` for OSI v2 FigSmith handoffs). */
+  minFontPt?: number;
+  /** Minimum rendered stroke width floor in typographic points (e.g. `0.25` for OSI v2 FigSmith handoffs). */
+  minStrokePt?: number;
 }
 
 export interface LinearMapSvgOptions {
@@ -178,6 +182,10 @@ export interface LinearMapSvgOptions {
   fontFamily?: string;
   fontSans?: string;
   fontMono?: string;
+  /** Minimum rendered typography floor in typographic points (e.g. `7` for OSI v2 FigSmith handoffs). */
+  minFontPt?: number;
+  /** Minimum rendered stroke width floor in typographic points (e.g. `0.25` for OSI v2 FigSmith handoffs). */
+  minStrokePt?: number;
 }
 
 export interface GelSvgOptions {
@@ -481,6 +489,38 @@ function selectMapEnzymes(
   return picked;
 }
 
+function enforceSvgPressFloors(
+  svgMarkup: string,
+  viewBoxWidth: number,
+  widthMm: number,
+  minFontPt?: number,
+  minStrokePt?: number,
+): string {
+  if ((!minFontPt || minFontPt <= 0) && (!minStrokePt || minStrokePt <= 0)) {
+    return svgMarkup;
+  }
+  const effectiveWidthMm = Math.min(widthMm, 85);
+  const ptPerUnit = ((effectiveWidthMm * 72) / 25.4) / viewBoxWidth;
+  if (!(ptPerUnit > 0)) return svgMarkup;
+
+  let out = svgMarkup;
+  if (minFontPt && minFontPt > 0) {
+    const minFontUser = Math.ceil((minFontPt / ptPerUnit) * 10) / 10;
+    out = out.replace(/font-size="([0-9]+(?:\.[0-9]+)?)"/g, (_m, raw: string) => {
+      const val = Number.parseFloat(raw);
+      return `font-size="${val < minFontUser ? minFontUser.toFixed(1) : raw}"`;
+    });
+  }
+  if (minStrokePt && minStrokePt > 0) {
+    const minStrokeUser = Math.ceil((minStrokePt / ptPerUnit) * 100) / 100;
+    out = out.replace(/stroke-width="([0-9]+(?:\.[0-9]+)?)"/g, (_m, raw: string) => {
+      const val = Number.parseFloat(raw);
+      return `stroke-width="${val < minStrokeUser ? minStrokeUser.toFixed(2) : raw}"`;
+    });
+  }
+  return out;
+}
+
 /**
  * Generate a publication-quality Circular Plasmid Map SVG with directional feature
  * arrows, radial de-colliding labels, restriction enzyme cut ticks, and dark/light theme.
@@ -512,9 +552,11 @@ export function exportCircularMapSvg(
   const trackHeight = 14;
   const trackGap = 4;
 
+  const rootW = options.widthMm !== undefined ? `${widthMm}mm` : `${width}`;
+  const rootH = options.heightMm !== undefined ? `${heightMm}mm` : `${height}`;
   const svg: string[] = [];
   svg.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${rootW}" height="${rootH}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
   );
   svg.push(
     `  <style>text { font-family: ${fontSans}; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`,
@@ -751,7 +793,13 @@ export function exportCircularMapSvg(
   }
 
   svg.push(`</svg>`);
-  return svg.join("\n");
+  return enforceSvgPressFloors(
+    svg.join("\n"),
+    width,
+    widthMm,
+    options.minFontPt,
+    options.minStrokePt,
+  );
 }
 
 /**
@@ -847,9 +895,11 @@ export function exportLinearMapSvg(
   const widthMm = resolveDimensionMm(options.widthMm, width);
   const heightMm = resolveDimensionMm(options.heightMm, height);
 
+  const rootW = options.widthMm !== undefined ? `${widthMm}mm` : `${width}`;
+  const rootH = options.heightMm !== undefined ? `${heightMm}mm` : `${height}`;
   const svg: string[] = [];
   svg.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${rootW}" height="${rootH}" data-theme="${themeKey}" data-osi-palette="${palette}" data-osi-width-mm="${widthMm}" data-osi-height-mm="${heightMm}">`,
   );
   svg.push(`  <style>text { font-family: ${fontSans}; } .mono { font-family: ${fontMono}; font-variant-numeric: tabular-nums; }</style>`);
   svg.push(`  <rect width="${width}" height="${height}" fill="${t.bg}" />`);
@@ -993,7 +1043,13 @@ export function exportLinearMapSvg(
   }
 
   svg.push(`</svg>`);
-  return svg.join("\n");
+  return enforceSvgPressFloors(
+    svg.join("\n"),
+    width,
+    widthMm,
+    options.minFontPt,
+    options.minStrokePt,
+  );
 }
 
 /**
