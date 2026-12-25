@@ -2726,7 +2726,7 @@ dependencies = [
 
 [[package]]
 name = "pstash-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "dirs 5.0.1",

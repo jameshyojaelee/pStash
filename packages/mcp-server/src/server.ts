@@ -14,7 +14,7 @@ import { SyncBridge } from "./sync-bridge";
 import { ALL_TOOL_NAMES, registerAllTools } from "./tools/register-tools";
 import { VaultManager } from "./vault-io";
 
-export const MCP_SERVER_VERSION = "0.2.1" as const;
+export const MCP_SERVER_VERSION = "0.2.2" as const;
 
 export type PStashPrivacyTier = "open_local_default" | "summary_only" | "strict_offline";
 

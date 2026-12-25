@@ -1,6 +1,6 @@
 {
   "name": "@pstash/genome-api",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -15,7 +15,7 @@
   "main": "./src/server.ts",
   "types": "./src/server.ts",
   "dependencies": {
-    "@pstash/bio-core": "0.2.1"
+    "@pstash/bio-core": "0.2.2"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

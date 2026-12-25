@@ -53,7 +53,7 @@ export interface GuideChapter {
   sections: GuideSection[];
 }
 
-export const PSTASH_GUIDE_VERSION = "0.2.1";
+export const PSTASH_GUIDE_VERSION = "0.2.2";
 
 export const GUIDE_CHAPTERS: GuideChapter[] = [
   {

@@ -1,6 +1,6 @@
 {
   "name": "@pstash/cli",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -18,8 +18,8 @@
     "pstash": "./dist/index.js"
   },
   "dependencies": {
-    "@pstash/bio-core": "0.2.1",
-    "@pstash/mcp-server": "0.2.1",
+    "@pstash/bio-core": "0.2.2",
+    "@pstash/mcp-server": "0.2.2",
     "commander": "^13.1.0",
     "ws": "^8.18.1"
   },
