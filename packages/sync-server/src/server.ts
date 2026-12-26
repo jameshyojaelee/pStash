@@ -775,7 +775,7 @@ export class PstashSyncServer {
         sendJson(res, 200, {
           status: "ok",
           service: "@pstash/sync-server",
-          version: "0.2.5",
+          version: "0.2.6",
           timestamp: new Date().toISOString(),
         });
         return;
