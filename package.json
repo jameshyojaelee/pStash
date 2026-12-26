@@ -17,7 +17,7 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "typecheck": "node scripts/parallel-typecheck.mjs",
     "test": "vitest run",
     "test:core": "vitest run packages/bio-data packages/bio-core",
     "test:mcp": "vitest run packages/mcp-server packages/cli",

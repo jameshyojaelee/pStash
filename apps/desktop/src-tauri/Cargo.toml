@@ -34,6 +34,13 @@ url = "2"
 sha2 = "0.10"
 getrandom = "0.2"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
