@@ -16,10 +16,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+
 jobs:
   iq-oq-pq-gate:
     name: 21 CFR Part 11 IQ/OQ/PQ Validation Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,6 +59,7 @@ jobs:
     name: Build & Sign (${{ matrix.label }})
     needs: iq-oq-pq-gate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     permissions:
       contents: write
     strategy:

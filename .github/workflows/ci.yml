@@ -13,10 +13,14 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: '0'
+
 jobs:
   web-cli-mcp:
     name: Typecheck, Test & Build (Node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,9 +49,18 @@ jobs:
       - name: Run unit & integration tests
         run: npm test
 
+      - name: Upload built web dist for desktop Rust checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: pstash-web-dist
+          path: apps/web/dist
+          retention-days: 1
+
   desktop-rust-check:
     name: Tauri Desktop & Plugin Cargo Test (${{ matrix.os }})
+    needs: web-cli-mcp
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -85,11 +98,14 @@ jobs:
             apps/desktop/src-tauri -> target
             packages/tauri-plugin-pstash -> target
 
+      - name: Download prebuilt web dist for Tauri asset check
+        uses: actions/download-artifact@v4
+        with:
+          name: pstash-web-dist
+          path: apps/web/dist
+
       - name: Install dependencies
         run: npm ci
-
-      - name: Build web dist for Tauri asset check
-        run: npm run build:web
 
       - name: Build bundled desktop CLI/MCP resources
         run: npm run build:desktop-resources
