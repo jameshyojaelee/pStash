@@ -82,6 +82,14 @@ npm run build:mac --workspace=@pstash/desktop   # macOS .app + .dmg
 
 Use `build:win` or `build:linux` for the other desktop builds.
 
+## Citation
+
+If you use pStash in your research, please cite it:
+
+> Lee, J. H., & pStash Contributors. *pStash* [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25663106
+
+This DOI covers all versions. To cite the exact version you used, take its DOI from the [Zenodo page](https://doi.org/10.5281/zenodo.25663106).
+
 ## License
 
 [MIT](LICENSE). pStash is part of [Open Science Infra](https://openscienceinfra.com). See also the [changelog](CHANGELOG.md), [file formats](docs/FORMAT_SPEC.md), and [migration guide for SnapGene and Benchling users](docs/MIGRATION_GUIDE.md).

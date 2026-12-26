@@ -10,6 +10,7 @@ authors:
   - name: "pStash Contributors"
 repository-code: "https://github.com/jameshyojaelee/pStash"
 license: MIT
+doi: "10.5281/zenodo.25663106"
 keywords:
   - "plasmid design"
   - "molecular cloning"
