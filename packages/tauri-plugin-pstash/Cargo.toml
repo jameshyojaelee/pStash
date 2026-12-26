@@ -23,3 +23,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls-rustcrypto = "0.1.0-pre.0"
 url = "2"
 base64 = "0.22"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+opt-level = 2

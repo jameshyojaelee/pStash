@@ -1,5 +1,8 @@
 import { defineConfig } from "vitest/config";
+import os from "node:os";
 import path from "node:path";
+
+const maxForks = process.env.CI ? 2 : Math.min(8, Math.max(4, os.availableParallelism?.() ?? os.cpus().length));
 
 const repoRoot = __dirname;
 const relCwd = path.relative(repoRoot, process.cwd()).split(path.sep).join("/");
@@ -29,9 +32,9 @@ export default defineConfig({
     globals: false,
     passWithNoTests: false,
     testTimeout: 30_000,
-    maxConcurrency: 4,
+    maxConcurrency: 8,
     poolOptions: {
-      forks: { maxForks: 4 },
+      forks: { maxForks },
     },
   },
 });
