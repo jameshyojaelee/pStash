@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use pStash in your research, please cite it using the metadata below."
+type: software
+title: "pStash"
+abstract: "pStash is an open-source, local-first application for plasmid design and molecular cloning. It opens SnapGene and GenBank files, designs primers and guides, and simulates cloning."
+authors:
+  - family-names: Lee
+    given-names: James Hyojae
+    orcid: "https://orcid.org/0000-0003-3079-5484"
+  - name: "pStash Contributors"
+repository-code: "https://github.com/jameshyojaelee/pStash"
+license: MIT
+keywords:
+  - "plasmid design"
+  - "molecular cloning"
+  - "primer design"
+  - "GenBank"
