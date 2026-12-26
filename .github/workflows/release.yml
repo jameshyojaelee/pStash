@@ -105,6 +105,7 @@ jobs:
           npm test
 
       - name: Build Tauri desktop bundles
+        shell: bash
         env:
           NO_STRIP: "true"
           TAURI_ARGS: ${{ matrix.tauri_args }}
