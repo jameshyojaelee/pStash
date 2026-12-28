@@ -35,13 +35,6 @@ Open your SnapGene or GenBank files, design primers and guides, and simulate the
 
 </div>
 
-## Install
-
-Download for [macOS (.dmg)](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash-macOS.dmg), [Windows (.exe)](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash-Windows-Setup.exe), or Linux ([.deb](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash-Linux-x64.deb), [AppImage](https://github.com/jameshyojaelee/pStash/releases/latest/download/pStash-Linux-x64.AppImage)). The [web app](https://jameshyojaelee.github.io/pStash/) needs no install and works on files locally.
-
-> [!NOTE]
-> Desktop builds are unsigned. If macOS blocks the first launch, move `pStash.app` to `/Applications` and run `xattr -cr /Applications/pStash.app`.
-
 ## What it does
 
 - Shows circular and linear maps with six-frame translation. Double-click a feature, primer, or cut site to edit it, and export maps as SVG or PNG.
