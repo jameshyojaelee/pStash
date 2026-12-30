@@ -42,10 +42,18 @@
       "desktop": {
         "schemes": ["pstash"]
       }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI5RkUxMTc2Q0NCNTQzOTgKUldTWVE3WE1kaEgrS1owb1crRHNRb25QUDhBTm16WCs5dElDcnRHaDNHc2dCZ25vYnY1S01UYUoK",
+      "endpoints": [
+        "https://openscienceinfra.com/api/updates/pstash/latest.json",
+        "https://github.com/jameshyojaelee/pStash/releases/latest/download/latest.json"
+      ]
     }
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": false,
     "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "Native Molecular Biology & Plasmid Cloning IDE",

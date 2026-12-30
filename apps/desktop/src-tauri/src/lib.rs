@@ -411,6 +411,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(PtyManager::new())
         .manage(HttpMcpManager::new())
         .manage(fs_export::ApprovedExportDir::new())
@@ -511,6 +513,7 @@ pub fn run() {
             oauth::oauth_pkce_cancel,
             updater::check_for_updates,
             updater::open_release_url,
+            updater::install_signed_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building pStash desktop application");

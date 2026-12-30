@@ -300,3 +300,34 @@ export async function openReleaseDownload(url: string): Promise<void> {
     window.open(safeUrl, "_blank", "noopener,noreferrer");
   }
 }
+
+export interface SignedUpdateProgress {
+  phase: "started" | "progress" | "finished";
+  downloadedBytes: number;
+  totalBytes?: number | null;
+}
+
+/**
+ * Runs 1-click Ed25519-signed in-app install & restart on Desktop.
+ * Returns `"installed"` if restart was triggered, `"fallback"` if no signed `latest.json`
+ * manifest exists for the release (caller should fall back to `openReleaseDownload`),
+ * or `"up-to-date"` if already current.
+ */
+export async function installSignedDesktopUpdate(): Promise<
+  "installed" | "fallback" | "up-to-date"
+> {
+  if (isStrictOffline()) {
+    throw new Error("Strict offline mode is enabled.");
+  }
+  const invoke = getTauriInvoke();
+  if (!invoke) return "fallback";
+  try {
+    await invoke<void>("install_signed_update");
+    return "installed";
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith("NO_SIGNED_MANIFEST:")) return "fallback";
+    if (msg.startsWith("UP_TO_DATE:")) return "up-to-date";
+    throw err instanceof Error ? err : new Error(msg);
+  }
+}

@@ -20,6 +20,8 @@ tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-deep-link = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 window-vibrancy = "0.5"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.24"

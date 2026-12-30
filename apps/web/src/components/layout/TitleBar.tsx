@@ -50,7 +50,11 @@ import {
 } from "../common";
 import { useStrictOffline } from "../../lib/offline";
 import { dispatchStudioHandoff } from "../../lib/osi-handoff";
-import { formatPlatformLabel, openReleaseDownload } from "../../lib/update-checker";
+import {
+  formatPlatformLabel,
+  installSignedDesktopUpdate,
+  openReleaseDownload,
+} from "../../lib/update-checker";
 import { OsiMobileTitleBar } from "./OsiMobileTitleBar";
 import {
   EXPORT_ITEMS,
@@ -116,6 +120,8 @@ export const TitleBar: React.FC = () => {
   const [helpMenuOpen, setHelpMenuOpen] = useState(false);
   const [studiosMenuOpen, setStudiosMenuOpen] = useState(false);
   const [updateMenuOpen, setUpdateMenuOpen] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [tabContextMenu, setTabContextMenu] = useState<{
@@ -1118,15 +1124,45 @@ export const TitleBar: React.FC = () => {
 
                 <button
                   type="button"
+                  disabled={updateInstalling}
                   onClick={() => {
-                    setUpdateMenuOpen(false);
-                    void openReleaseDownload(updateInfo.downloadUrl);
+                    setUpdateInstallError(null);
+                    if (isTauriEnvironment()) {
+                      setUpdateInstalling(true);
+                      void installSignedDesktopUpdate()
+                        .then((outcome) => {
+                          if (outcome === "fallback") {
+                            setUpdateMenuOpen(false);
+                            void openReleaseDownload(updateInfo.downloadUrl);
+                          }
+                        })
+                        .catch((err) => {
+                          setUpdateInstallError(
+                            err instanceof Error ? err.message : String(err),
+                          );
+                        })
+                        .finally(() => setUpdateInstalling(false));
+                    } else {
+                      setUpdateMenuOpen(false);
+                      void openReleaseDownload(updateInfo.downloadUrl);
+                    }
                   }}
-                  className="mt-2.5 w-full h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="mt-2.5 w-full h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Download for {formatPlatformLabel(updateInfo.platform)}</span>
+                  <span>
+                    {updateInstalling
+                      ? "Installing signed update…"
+                      : isTauriEnvironment()
+                        ? "Install & Restart (Signed)"
+                        : `Download for ${formatPlatformLabel(updateInfo.platform)}`}
+                  </span>
                 </button>
+                {updateInstallError && (
+                  <div className="mt-1.5 text-[10.5px] text-rose-400 break-words">
+                    {updateInstallError}
+                  </div>
+                )}
 
                 <div className="mt-2 flex items-center justify-between gap-2">
                   <button
