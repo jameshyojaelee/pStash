@@ -23,7 +23,7 @@ import {
 } from "./index";
 import { GATEWAY_ATT_SITES } from "./cloning/gateway";
 
-describe("Loop 2 Scientific Rigor & Parser/Security Hardening (@pstash/bio-core)", () => {
+describe("Scientific Rigor & Parser/Security Hardening (@pstash/bio-core)", () => {
   describe("PS-P1-1: Circular vs linear shared-topCut double digest overhang preservation", () => {
     const ecoRv: RestrictionEnzyme = {
       name: "EcoRV",

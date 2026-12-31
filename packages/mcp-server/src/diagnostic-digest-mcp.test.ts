@@ -7,13 +7,13 @@ import { STARTER_PLASMIDS } from "@pstash/bio-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createPStashMcpServer } from "./server";
 
-describe("Loop 10 MCP Tool: construct_recommend_diagnostic_digest", () => {
+describe("MCP Tool: construct_recommend_diagnostic_digest", () => {
   let tmpVault: string;
   let client: Client;
   let closeServer: () => Promise<void>;
 
   beforeAll(async () => {
-    tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-loop10-mcp-"));
+    tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-digest-mcp-"));
     const inst = createPStashMcpServer({
       vaultDir: tmpVault,
       enableSync: false,
@@ -22,7 +22,7 @@ describe("Loop 10 MCP Tool: construct_recommend_diagnostic_digest", () => {
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await inst.server.connect(serverTransport);
-    client = new Client({ name: "loop10-test-client", version: "1.0.0" });
+    client = new Client({ name: "digest-test-client", version: "1.0.0" });
     await client.connect(clientTransport);
 
     const puc19 = STARTER_PLASMIDS[0];

@@ -497,7 +497,7 @@ describe("osi-handoff", () => {
     ).toThrow();
   });
 
-  it("Loop 12 P1-PS-4, P2-PS-1 & Loop 13 P1-3: chained path prefixes, surrogate-safe truncation, strict XML 1.0 + <a> firewall, closed envelope validation, and >=7pt press geometry", async () => {
+  it("sanitizes chained path prefixes, truncates surrogate-safely, enforces strict XML 1.0 + <a> firewall, validates closed envelopes, and meets >=7pt press geometry", async () => {
     const base = STARTER_PLASMIDS[0];
     // 1. Chained path prefixes ("/file:/etc/passwd") and emoji at UTF-16 index 511 must never throw
     const { hasOsiAbsolutePathToken, validateOsiHandoffV2Envelope } = await import("./osi-handoff");
@@ -572,7 +572,7 @@ describe("osi-handoff", () => {
       }),
     ).toThrow(/sourceSha256/i);
 
-    // 4. Loop 13 P1-3: FigSmith SVG handoffs emit physical mm dimensions and meet >=7pt font & >=0.25pt stroke floors at 85mm
+    // 4. FigSmith SVG handoffs emit physical mm dimensions and meet >=7pt font & >=0.25pt stroke floors at 85mm
     for (const mode of ["circular", "linear"] as const) {
       const fig = await buildFigSmithSvgHandoffPayload(base, { mapMode: mode });
       const vbMatch = /viewBox="0 0 ([0-9.]+) ([0-9.]+)"/.exec(fig.svg);

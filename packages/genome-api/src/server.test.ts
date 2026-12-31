@@ -487,7 +487,7 @@ describe("@pstash/genome-api HTTP microservice", () => {
     expect(shortJson.error).toMatch(/20-nt/i);
   });
 
-  it("Loop 8 (P2-PS2-2): sets headersTimeout/requestTimeout, rejects duplicate Origin headers (403), and aborts oversized 413 bodies", async () => {
+  it("sets headersTimeout/requestTimeout, rejects duplicate Origin headers (403), and aborts oversized 413 bodies", async () => {
     const genomesDir = makeTempDir("pstash-genomes-l8-");
     const srv = await createGenomeApiServer({
       port: 0,

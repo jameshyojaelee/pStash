@@ -1,5 +1,5 @@
 /**
- * Real-world vendor corpus & Wave-1 adversarial parser regression suite.
+ * Real-world vendor corpus & adversarial parser regression suite.
  *
  * Biopython public test fixtures under `./__fixtures__/` originate from the
  * `biopython/biopython` test suite (`Tests/`) and are dual-licensed under the
@@ -380,7 +380,7 @@ describe("Real-world Biopython vendor corpus", () => {
   });
 });
 
-describe("Wave 1 16-bug torture & edge-case regressions", () => {
+describe("Adversarial parser torture & edge-case regressions", () => {
   it("handles gzipped non-FASTQ formats, multi-member concatenated .fastq.gz and .gb.gz, and BAM magic", () => {
     // Concatenated multi-member .fastq.gz
     const fq1 = new Uint8Array(gzipSync(Buffer.from("@r1\nACGT\n+\nIIII\n")));

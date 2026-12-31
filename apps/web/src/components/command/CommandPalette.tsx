@@ -152,8 +152,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const setQuickStartOpen = useWorkbenchStore((s) => s.setQuickStartOpen);
   const openGuide = useWorkbenchStore((s) => s.openGuide);
-  const openWave1Tools = useWorkbenchStore((s) => s.openWave1Tools);
-  const openWave2Studio = useWorkbenchStore((s) => s.openWave2Studio);
+  const openBioTools = useWorkbenchStore((s) => s.openBioTools);
+  const openWetLabStudio = useWorkbenchStore((s) => s.openWetLabStudio);
   const setCampaignBoardOpen = useWorkbenchStore((s) => s.setCampaignBoardOpen);
   const setOrderPlannerOpen = useWorkbenchStore((s) => s.setOrderPlannerOpen);
   const setCollabModalOpen = useWorkbenchStore((s) => s.setCollabModalOpen);
@@ -538,7 +538,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Globe className={`w-4 h-4 ${isDark ? "text-sky-400" : "text-sky-700"}`} />,
         keywords: "addgene ncbi uniprot ensembl igem database import fetch gene",
         onSelect: () => {
-          openWave1Tools("databases");
+          openBioTools("databases");
           setOpen(false);
         },
       },
@@ -550,7 +550,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Search className={`w-4 h-4 ${isDark ? "text-cyan-400" : "text-cyan-700"}`} />,
         keywords: "blast blastn blastp homology search align vault ncbi",
         onSelect: () => {
-          openWave1Tools("blast");
+          openBioTools("blast");
           setOpen(false);
         },
       },
@@ -562,7 +562,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <GitMerge className={`w-4 h-4 ${isDark ? "text-emerald-400" : "text-emerald-700"}`} />,
         keywords: "msa multiple sequence alignment phylogeny tree clustal newick nj upgma",
         onSelect: () => {
-          openWave1Tools("msa");
+          openBioTools("msa");
           setOpen(false);
         },
       },
@@ -574,7 +574,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <FlaskConical className={`w-4 h-4 ${isDark ? "text-amber-400" : "text-amber-700"}`} />,
         keywords: "synthesis twist idt genscript calculator molar ratio resuspension dilution",
         onSelect: () => {
-          openWave1Tools("synthesis");
+          openBioTools("synthesis");
           setOpen(false);
         },
       },
@@ -586,7 +586,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Sparkles className={`w-4 h-4 ${isDark ? "text-indigo-400" : "text-indigo-700"}`} />,
         keywords: "cas13 casrx rfxcas13d lwacas13a pspcas13b rna prime editing pegrna epegrna",
         onSelect: () => {
-          openWave2Studio("editing");
+          openWetLabStudio("editing");
           setOpen(false);
         },
       },
@@ -598,7 +598,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <FlaskConical className={`w-4 h-4 ${isDark ? "text-rose-400" : "text-rose-700"}`} />,
         keywords: "ice tide crispresso sanger ngs amplicon indel knockout hdr editing",
         onSelect: () => {
-          openWave2Studio("quant");
+          openWetLabStudio("quant");
           setOpen(false);
         },
       },
@@ -610,7 +610,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Dna className={`w-4 h-4 ${isDark ? "text-teal-400" : "text-teal-700"}`} />,
         keywords: "qpcr taqman probe lamp isothermal primer exon junction",
         onSelect: () => {
-          openWave2Studio("qpcr");
+          openWetLabStudio("qpcr");
           setOpen(false);
         },
       },
@@ -622,7 +622,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <Sparkles className={`w-4 h-4 ${isDark ? "text-violet-400" : "text-violet-700"}`} />,
         keywords: "3d structure alphafold pdb antibody imgt cdr viral aav lentivirus rna fold mfe ivt",
         onSelect: () => {
-          openWave2Studio("structure");
+          openWetLabStudio("structure");
           setOpen(false);
         },
       },
@@ -634,7 +634,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <BookOpen className={`w-4 h-4 ${isDark ? "text-emerald-400" : "text-emerald-700"}`} />,
         keywords: "assay plate reader qpcr ddct ic50 ec50 4pl growth curve od600 prism",
         onSelect: () => {
-          openWave2Studio("assays");
+          openWetLabStudio("assays");
           setOpen(false);
         },
       },

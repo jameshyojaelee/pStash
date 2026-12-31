@@ -25,7 +25,7 @@ import {
   type HttpTransport,
 } from "./index";
 
-describe("Wave 1 — Public Bio-DBs, Local BLAST, Phylogenetics, Synthesis & Bench Calculators", () => {
+describe("Bio-Tools Engines — Public Bio-DBs, Local BLAST, Phylogenetics, Synthesis & Bench Calculators", () => {
   const gfp = STARTER_PLASMIDS[0];
   const second = STARTER_PLASMIDS[1] ?? STARTER_PLASMIDS[0];
 

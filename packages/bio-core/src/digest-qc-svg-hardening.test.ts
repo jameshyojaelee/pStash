@@ -22,7 +22,7 @@ function makeNeutralDna(len: number, seed: number): string {
     .replace(/AAGCTT/g, "AAGCTG");
 }
 
-describe("Loop 12 @pstash/bio-core Scientific Hardening", () => {
+describe("@pstash/bio-core Diagnostic Digest, QC & SVG Export Hardening", () => {
   it("P1-PS-1: diagnostic-digest ignores invisible <50bp fragments and discriminates 1-cut linear vs 0-cut uncut circular plasmids", () => {
     // 1. CloneA has [4000, 1000, 21] bp fragments vs CloneB [4000, 1021] bp.
     // The 21 bp stub is invisible (< minResolvableBp = 150) and 1000 vs 1021 is unresolvable on agarose!
@@ -136,7 +136,7 @@ describe("Loop 12 @pstash/bio-core Scientific Hardening", () => {
     expect(qc.mixedBases.indelOnsetPosition).toBe(55);
   });
 
-  it("Loop 13 P1-3: exportCircularMapSvg and exportLinearMapSvg enforce physical mm root dims and >=7pt font / >=0.25pt stroke floors", () => {
+  it("exportCircularMapSvg and exportLinearMapSvg enforce physical mm root dims and >=7pt font / >=0.25pt stroke floors", () => {
     const c = createBaseConstruct({
       name: "pPressTest",
       sequence: `GAATTC${makeNeutralDna(2400, 111)}`,

@@ -115,7 +115,7 @@ function makeSnapGeneCookie(): Uint8Array {
   return cookie;
 }
 
-describe("Loop 8 @pstash/bio-core Security, Biophysics & Chromatogram QC Regressions", () => {
+describe("@pstash/bio-core Security, Biophysics & Chromatogram QC Regressions", () => {
   describe("P0-PS2-3: SnapGene .dna prototype safety, origin-wrapping <BindingSite>, and packet/decompression caps", () => {
     it("parses <Q name='toString|constructor|valueOf|__proto__'> without Object.prototype crash", () => {
       const baseBytes = writeSnapGene(createBaseConstruct({
@@ -368,7 +368,7 @@ describe("Loop 8 @pstash/bio-core Security, Biophysics & Chromatogram QC Regress
     });
   });
 
-  describe("Loop 8 Feature: analyzeChromatogramQc (SNR, Mott HQ trimming, Q20/Q30, and secondary-peak mixed-base IUPAC QC)", () => {
+  describe("analyzeChromatogramQc (SNR, Mott HQ trimming, Q20/Q30, and secondary-peak mixed-base IUPAC QC)", () => {
     function makeSyntheticTrace(opts: {
       seq: string;
       qualities?: number[];

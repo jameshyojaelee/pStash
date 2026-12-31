@@ -3028,7 +3028,7 @@ command = "other"
 
     #[test]
     fn refuses_symlinks_readonly_0444_and_handles_jsonc_and_codex_multiline_strings() {
-        let tmp = temp_test_dir("loop8_hardening");
+        let tmp = temp_test_dir("agent_setup_hardening");
 
         // 1. JSONC comments + trailing commas parse cleanly and create 0700 parent dir
         let jsonc_cfg = tmp.join("new_private_dir").join("mcp_config.json");

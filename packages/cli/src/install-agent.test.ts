@@ -355,7 +355,7 @@ describe("@pstash/cli install-agent & mcp --http", () => {
     expect(fs.existsSync(path.join(realTargetDir, "config.toml"))).toBe(false);
   });
 
-  it("Loop 8 (P0-XS-1..3, P1-XS-2): enforces forbidden-root refusal, 0444 read-only preservation, JSONC comments/trailing commas, and multiline/quoted-dot/inline Codex TOML safety", () => {
+  it("enforces forbidden-root refusal, 0444 read-only preservation, JSONC comments/trailing commas, and multiline/quoted-dot/inline Codex TOML safety", () => {
     // 1. Forbidden vault roots refused (filesystem root, $HOME, temp root, system dirs, ~/.ssh)
     const forbiddenRoots = [
       path.parse(os.homedir()).root,

@@ -12,7 +12,7 @@ import {
   reverseComplement,
 } from "./index";
 
-describe("Loop 10 @pstash/bio-core Scientific Hardening & Diagnostic Digest Recommender", () => {
+describe("@pstash/bio-core Scientific Hardening & Diagnostic Digest Recommender", () => {
   it("P0-PS-1 & P1-PS-1: analyzeChromatogramQc subtracts channel DC baseline offset, passes effectiveQualities to detectMixedPeaks, and guards OOB peakLocations", () => {
     // 1. Live repro R1_dc_baseline_catastrophe: 140 bp clean homozygous Q45 trace with 500 RFU DC baseline,
     //    5 RFU noise amplitude, and 1500 RFU peak height above baseline (true SNR = 300:1)
@@ -186,7 +186,7 @@ describe("Loop 10 @pstash/bio-core Scientific Hardening & Diagnostic Digest Reco
     }
   });
 
-  it("Loop 10 Feature: recommendDiagnosticDigests ranks well-spaced gel digests and discriminates forward vs reverse insert orientation", () => {
+  it("recommendDiagnosticDigests ranks well-spaced gel digests and discriminates forward vs reverse insert orientation", () => {
     const puc19 = STARTER_PLASMIDS[0];
     const stdReport = recommendDiagnosticDigests(puc19, {
       minBands: 2,

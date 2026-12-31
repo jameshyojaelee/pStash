@@ -555,7 +555,7 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod loop10_strict_offline_tests {
+mod strict_offline_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -566,7 +566,7 @@ mod loop10_strict_offline_tests {
         fn new() -> Self {
             let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "pstash-loop10-offline-test-{}-{}",
+                "pstash-offline-test-{}-{}",
                 std::process::id(),
                 seq
             ));

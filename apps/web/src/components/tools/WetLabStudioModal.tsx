@@ -1,5 +1,5 @@
 /**
- * Wave2BioStudioModal — Unified Wave 2 Bioinformatics & Wet-Lab Studio.
+ * WetLabStudioModal — Unified Bioinformatics & Wet-Lab Studio.
  *
  * 5 integrated workspaces powered purely by `@pstash/bio-core`:
  * 1. Cas13 & Prime Editing (`designCas13Guides`, `designPrimeEditing`)
@@ -71,11 +71,11 @@ import {
   type Protein3DStructureSummary,
 } from "../panels/Protein3DViewer";
 
-export type Wave2StudioTab = "editing" | "quant" | "qpcr" | "structure" | "assays";
+export type WetLabStudioTab = "editing" | "quant" | "qpcr" | "structure" | "assays";
 
-export interface Wave2BioStudioModalProps {
+export interface WetLabStudioModalProps {
   isOpen: boolean;
-  initialTab?: Wave2StudioTab;
+  initialTab?: WetLabStudioTab;
   onClose: () => void;
 }
 
@@ -424,7 +424,7 @@ function InlineComputeAlert({ error }: { error: string | null }) {
 // Main Modal Component
 // ============================================================================
 
-export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
+export const WetLabStudioModal: React.FC<WetLabStudioModalProps> = ({
   isOpen,
   initialTab = "editing",
   onClose,
@@ -448,7 +448,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
     [constructs, activeConstructId],
   );
 
-  const [activeTab, setActiveTab] = useState<Wave2StudioTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<WetLabStudioTab>(initialTab);
   useEffect(() => {
     if (isOpen) setActiveTab(initialTab);
   }, [isOpen, initialTab]);
@@ -909,7 +909,7 @@ export const Wave2BioStudioModal: React.FC<Wave2BioStudioModalProps> = ({
   };
 
   const tabs: Array<{
-    id: Wave2StudioTab;
+    id: WetLabStudioTab;
     label: string;
     Icon: React.FC<{ className?: string }>;
   }> = [

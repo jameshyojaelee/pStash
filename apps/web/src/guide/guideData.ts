@@ -507,7 +507,7 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
     title: "Sequencing Verification, CRISPR & Bio-Studios",
     shortTitle: "Verify, CRISPR & Studios",
     subtitle:
-      "Drag in Sanger .ab1 or Plasmidsaurus Nanopore runs, design DNA/RNA CRISPR guides, optimize codons, and use Wave 1 & 2 wet-lab analysis studios.",
+      "Drag in Sanger .ab1 or Plasmidsaurus Nanopore runs, design DNA/RNA CRISPR guides, optimize codons, and use the Bio-Tools and Wet-Lab analysis studios.",
     readTime: "6 min",
     badge: "QC & design",
     keywords: [
@@ -613,7 +613,7 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
         ],
       },
       {
-        id: "wave1-wave2-studios",
+        id: "bio-wetlab-studios",
         title: "Integrated Bioinformatics & Wet-Lab Studios",
         blocks: [
           {
@@ -625,7 +625,7 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
             columns: 2,
             items: [
               {
-                title: "Bio-Tools Studio (Wave 1)",
+                title: "Bio-Tools Studio",
                 badge: "5 workspaces",
                 points: [
                   "**Public DBs:** Fetch annotated sequences from **Addgene** (`#ID`), **NCBI GenBank/RefSeq**, **UniProt**, **Ensembl** (exon/intron/CDS), and **iGEM Registry**.",
@@ -635,7 +635,7 @@ pstash clone sdm pET28a-eGFP.dna --feature eGFP --mutation Y66H -o pET28a-eBFP.d
                 ],
               },
               {
-                title: "Wet-Lab Bio-Studio (Wave 2)",
+                title: "Wet-Lab Bio-Studio",
                 badge: "5 workspaces",
                 points: [
                   "**Cas13 & Prime Editing:** Ranked `epegRNA` design with Tm-matched PBS, RT template, `tevopreQ1`/`mpknot` motifs, PE3 `ngRNA`, and `BsaI` oligos.",

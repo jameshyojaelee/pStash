@@ -30,7 +30,7 @@ import { RightInspectorPanel } from "./components/panels";
 import { CloningWizardModal } from "./components/wizards";
 import { LimsWorkspaceModal } from "./components/lims";
 import { OrderPlannerModal } from "./components/orders";
-import { Wave1ToolsModal, Wave2BioStudioModal } from "./components/tools";
+import { BioToolsModal, WetLabStudioModal } from "./components/tools";
 import { CloningCampaignBoard, MultiplayerPresenceBar } from "./components/campaign";
 import {
   AiCopilotSidebar,
@@ -227,12 +227,12 @@ export function App() {
   const setShortcutsOpen = useWorkbenchStore((s) => s.setShortcutsOpen);
   const setLimsOpen = useWorkbenchStore((s) => s.setLimsOpen);
   const openLimsEntity = useWorkbenchStore((s) => s.openLimsEntity);
-  const wave1ToolsOpen = useWorkbenchStore((s) => s.wave1ToolsOpen);
-  const wave1ToolsTab = useWorkbenchStore((s) => s.wave1ToolsTab);
-  const closeWave1Tools = useWorkbenchStore((s) => s.closeWave1Tools);
-  const wave2StudioOpen = useWorkbenchStore((s) => s.wave2StudioOpen);
-  const wave2StudioTab = useWorkbenchStore((s) => s.wave2StudioTab);
-  const closeWave2Studio = useWorkbenchStore((s) => s.closeWave2Studio);
+  const bioToolsOpen = useWorkbenchStore((s) => s.bioToolsOpen);
+  const bioToolsTab = useWorkbenchStore((s) => s.bioToolsTab);
+  const closeBioTools = useWorkbenchStore((s) => s.closeBioTools);
+  const wetLabStudioOpen = useWorkbenchStore((s) => s.wetLabStudioOpen);
+  const wetLabStudioTab = useWorkbenchStore((s) => s.wetLabStudioTab);
+  const closeWetLabStudio = useWorkbenchStore((s) => s.closeWetLabStudio);
   const campaignBoardOpen = useWorkbenchStore((s) => s.campaignBoardOpen);
   const setCampaignBoardOpen = useWorkbenchStore((s) => s.setCampaignBoardOpen);
   const orderPlannerOpen = useWorkbenchStore((s) => s.orderPlannerOpen);
@@ -711,8 +711,8 @@ export function App() {
         store.guideOpen ||
         store.limsOpen ||
         Boolean(store.activeProposalId) ||
-        store.wave1ToolsOpen ||
-        store.wave2StudioOpen ||
+        store.bioToolsOpen ||
+        store.wetLabStudioOpen ||
         store.campaignBoardOpen ||
         store.orderPlannerOpen ||
         store.collabModalOpen;
@@ -996,8 +996,8 @@ export function App() {
         store.guideOpen ||
         store.limsOpen ||
         Boolean(store.activeProposalId) ||
-        store.wave1ToolsOpen ||
-        store.wave2StudioOpen ||
+        store.bioToolsOpen ||
+        store.wetLabStudioOpen ||
         store.campaignBoardOpen ||
         store.orderPlannerOpen ||
         store.collabModalOpen;
@@ -1789,18 +1789,18 @@ export function App() {
       {/* Overlays & Modals */}
       <InlineAiBar />
       <BioProposalDrawer />
-      {wave1ToolsOpen && (
-        <Wave1ToolsModal
-          isOpen={wave1ToolsOpen}
-          initialTab={wave1ToolsTab}
-          onClose={closeWave1Tools}
+      {bioToolsOpen && (
+        <BioToolsModal
+          isOpen={bioToolsOpen}
+          initialTab={bioToolsTab}
+          onClose={closeBioTools}
         />
       )}
-      {wave2StudioOpen && (
-        <Wave2BioStudioModal
-          isOpen={wave2StudioOpen}
-          initialTab={wave2StudioTab}
-          onClose={closeWave2Studio}
+      {wetLabStudioOpen && (
+        <WetLabStudioModal
+          isOpen={wetLabStudioOpen}
+          initialTab={wetLabStudioTab}
+          onClose={closeWetLabStudio}
         />
       )}
       {campaignBoardOpen && (

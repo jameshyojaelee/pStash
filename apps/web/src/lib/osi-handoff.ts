@@ -2471,7 +2471,7 @@ export async function buildSigCurveHandoffPayload(
         })),
       },
     ],
-    // Loop 13 P0-2: omit sampleMetadata whenever !designEligible so SigCurve cannot
+    // Omit sampleMetadata whenever !designEligible so SigCurve cannot
     // reconstruct an ineligible biological design / Nested REML model on plasmid descriptors.
     ...(designEligible
       ? {

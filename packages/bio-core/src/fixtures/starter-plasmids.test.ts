@@ -57,7 +57,7 @@ function findAllOccurrences(seq: string, motif: string): number[] {
   return hits;
 }
 
-describe("Wave 0 Starter Plasmid Fixtures", () => {
+describe("Starter Plasmid Fixtures", () => {
   it("bundles 3 circular dsDNA starter plasmids with strictly valid DNA sequences", () => {
     expect(STARTER_PLASMIDS).toHaveLength(3);
     for (const plasmid of STARTER_PLASMIDS) {

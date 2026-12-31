@@ -77,23 +77,23 @@ import { useModalFocusTrap } from "../common";
 import { ExternalLinkAnchor } from "../common/ExternalLinkAnchor";
 import { mapFeatureOffsetToConstructRange } from "../panels/panelTheme";
 
-export type Wave1ToolsTab =
+export type BioToolsTab =
   | "databases"
   | "blast"
   | "msa"
   | "synthesis"
   | "calculators";
 
-export interface Wave1ToolsModalProps {
+export interface BioToolsModalProps {
   isOpen: boolean;
-  initialTab?: Wave1ToolsTab;
+  initialTab?: BioToolsTab;
   onClose: () => void;
 }
 
 type CalcSubTab = "cloning" | "converter" | "oligo" | "dilution" | "vendor";
 
 const TAB_CONFIG: ReadonlyArray<{
-  id: Wave1ToolsTab;
+  id: BioToolsTab;
   label: string;
   icon: React.FC<{ className?: string }>;
 }> = [
@@ -220,7 +220,7 @@ function formatEValue(ev: number): string {
   return ev.toFixed(3);
 }
 
-export const Wave1ToolsModal: React.FC<Wave1ToolsModalProps> = ({
+export const BioToolsModal: React.FC<BioToolsModalProps> = ({
   isOpen,
   initialTab = "databases",
   onClose,
@@ -248,7 +248,7 @@ export const Wave1ToolsModal: React.FC<Wave1ToolsModalProps> = ({
     [constructs, activeConstructId],
   );
 
-  const [activeTab, setActiveTab] = useState<Wave1ToolsTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<BioToolsTab>(initialTab);
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);

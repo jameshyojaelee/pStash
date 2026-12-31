@@ -22,7 +22,7 @@ import {
   type Construct,
 } from "./index";
 
-describe("Wave 2 — Cas13 RNA, Prime Editing, ICE/TIDE, Amplicon NGS, qPCR/LAMP, RNA Folding, Biologics, Viral QC & Assays", () => {
+describe("Wet-Lab Studio Engines — Cas13 RNA, Prime Editing, ICE/TIDE, Amplicon NGS, qPCR/LAMP, RNA Folding, Biologics, Viral QC & Assays", () => {
   const gfp = STARTER_PLASMIDS[0];
 
   it("Track D: Cas13 designs RfxCas13d (CasRx), LwaCas13a, and PspCas13b guides on .dna CDS and native .rna", () => {

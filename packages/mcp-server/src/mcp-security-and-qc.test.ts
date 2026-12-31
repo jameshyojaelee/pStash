@@ -111,12 +111,12 @@ function buildTestAb1(
   return total;
 }
 
-describe("Loop 8 MCP Security (P0-PS2-1, P2-PS2-2) & chromatogram_qc Tool", () => {
+describe("MCP Security & chromatogram_qc Tool", () => {
   let tmpDir: string;
   let vaultDir: string;
 
   beforeAll(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-loop8-mcp-"));
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pstash-mcp-sec-"));
     vaultDir = path.join(tmpDir, "vault");
     fs.mkdirSync(vaultDir, { recursive: true });
 
@@ -182,7 +182,7 @@ describe("Loop 8 MCP Security (P0-PS2-1, P2-PS2-2) & chromatogram_qc Tool", () =
     expect(mcp.privacyTier).toBe("summary_only");
 
     const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "loop8-sec-client", version: "0.1.0" });
+    const client = new Client({ name: "mcp-sec-client", version: "0.1.0" });
     await Promise.all([mcp.server.connect(sTrans), client.connect(cTrans)]);
 
     try {
@@ -293,10 +293,10 @@ describe("Loop 8 MCP Security (P0-PS2-1, P2-PS2-2) & chromatogram_qc Tool", () =
     }
   });
 
-  it("Loop 8 Feature: chromatogram_qc inspects .ab1 traces with Mott HQ metrics, SNR, IUPAC mixed bases, and strict unknown-arg rejection", async () => {
+  it("chromatogram_qc inspects .ab1 traces with Mott HQ metrics, SNR, IUPAC mixed bases, and strict unknown-arg rejection", async () => {
     const mcp = createPStashMcpServer({ vaultDir });
     const [cTrans, sTrans] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "loop8-qc-client", version: "0.1.0" });
+    const client = new Client({ name: "mcp-qc-client", version: "0.1.0" });
     await Promise.all([mcp.server.connect(sTrans), client.connect(cTrans)]);
 
     try {
@@ -363,7 +363,7 @@ describe("Loop 8 MCP Security (P0-PS2-1, P2-PS2-2) & chromatogram_qc Tool", () =
       vaultDir,
       host: "127.0.0.1",
       port: 0,
-      token: "test-loop8-token",
+      token: "test-http-mcp-token",
     });
 
     try {
@@ -374,7 +374,7 @@ describe("Loop 8 MCP Security (P0-PS2-1, P2-PS2-2) & chromatogram_qc Tool", () =
       const wrongCt = await fetch(`${httpMcp.url}/mcp`, {
         method: "POST",
         headers: {
-          Authorization: "Bearer test-loop8-token",
+          Authorization: "Bearer test-http-mcp-token",
           "Content-Type": "text/plain",
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
