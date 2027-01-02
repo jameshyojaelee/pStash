@@ -276,6 +276,24 @@ export interface ConstructInventory {
   ncbiAccession?: string;
 }
 
+export type GelVerificationVerdict = "PASS" | "PARTIAL_DIGEST" | "FAIL";
+
+export interface ConstructGelVerificationSummary {
+  assayId: string;
+  verdict: GelVerificationVerdict;
+  overallVerdict: GelVerificationVerdict;
+  rawGelSha256: string;
+  calibrationR2: number;
+  maxAbsResidualBp: number;
+  meanAbsResidualBp: number;
+  maxAbsErrorPct: number;
+  laneCount: number;
+  verifiedAtIso: string;
+  thumbnailMimeType: "image/png" | "image/webp" | "image/svg+xml";
+  thumbnailSha256: string;
+  summary: string;
+}
+
 export interface ConstructMetadata {
   createdAt: string;
   updatedAt: string;
@@ -285,6 +303,8 @@ export interface ConstructMetadata {
   inventory?: ConstructInventory;
   /** Structured parser diagnostics / stripped-character warnings emitted during import. */
   parseWarnings?: string[];
+  /** Latest calibrated Pixelogy (`osi-live-v2`) gel verification summary & provenance digest. */
+  gelVerification?: ConstructGelVerificationSummary;
   /** Preserved raw SnapGene TLV packets (base64) for unknown block lossless roundtrip. */
   preservedSnapGenePackets?: Array<{
     packetType: number;

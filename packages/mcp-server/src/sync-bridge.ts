@@ -12,18 +12,38 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import type {
-  BioProposal,
-  CanvasCallout,
-  Construct,
-  MigrationMergeSummary,
-  SyncEvent,
-  SyncSourceClient,
-  UiContextSnapshot,
-  VerificationReport,
+import {
+  OSI_LIVE_V2_PORTS,
+  OsiLiveError,
+  OsiReplayGuard,
+  assertLoopbackOsiUrl,
+  buildLoopbackAppWsUrl,
+  isOsiLiveAckV2,
+  isOsiLiveV2Frame,
+  signOsiEnvelope,
+  verifyOsiEnvelope,
+  type BioProposal,
+  type CanvasCallout,
+  type Construct,
+  type MigrationMergeSummary,
+  type OsiLiveAckV2,
+  type OsiLivePayloadV2,
+  type OsiSignedEnvelopeV2,
+  type PStashExpectedDigestV2,
+  type PixelogyGelVerificationV2,
+  type SignOsiEnvelopeInput,
+  type SyncEvent,
+  type SyncSourceClient,
+  type UiContextSnapshot,
+  type VerificationReport,
+  type VerifiedOsiEnvelopeResult,
+  type VerifyOsiEnvelopeOptions,
 } from "@pstash/bio-core";
 
-export const DEFAULT_WS_URL = "ws://127.0.0.1:47821";
+export { isOsiLiveAckV2, isOsiLiveV2Frame, OSI_LIVE_V2_PORTS };
+
+export const DEFAULT_WS_URL = `ws://127.0.0.1:${OSI_LIVE_V2_PORTS.pstash}`;
+export const DEFAULT_PIXELOLOGY_WS_URL = `ws://127.0.0.1:${OSI_LIVE_V2_PORTS.pixelogy}`;
 
 export interface WsBridgeRuntimeInfo {
   port: number;
@@ -151,6 +171,25 @@ export interface SyncBridgeOptions {
   source?: SyncSourceClient;
   enabled?: boolean;
   connectTimeoutMs?: number;
+  osiHmacSecret?: string;
+  osiReplayGuard?: OsiReplayGuard;
+}
+
+export interface SendOsiLiveOptions {
+  targetWsUrl?: string;
+  token?: string;
+  timeoutMs?: number;
+  waitForAckMs?: number;
+}
+
+export interface SendOsiLiveResult<
+  TPayload extends OsiLivePayloadV2 = OsiLivePayloadV2,
+> {
+  delivered: boolean;
+  targetWsUrl: string;
+  envelope: OsiSignedEnvelopeV2<TPayload>;
+  ack?: OsiLiveAckV2;
+  error?: string;
 }
 
 export class SyncBridge {
@@ -161,12 +200,20 @@ export class SyncBridge {
   private readonly explicitWsUrl: string | undefined;
   private readonly explicitToken: string | undefined;
   private readonly bridgeFilePath: string | undefined;
+  private readonly explicitOsiHmacSecret: string | undefined;
+  private readonly osiReplayGuard: OsiReplayGuard;
   private readonly emittedEvents: ExtendedSyncEvent[] = [];
+  private readonly emittedOsiEnvelopes: OsiSignedEnvelopeV2[] = [];
 
   constructor(options: SyncBridgeOptions = {}) {
     this.explicitWsUrl = options.wsUrl ?? process.env.PSTASH_WS_URL;
     this.explicitToken = options.token;
     this.bridgeFilePath = options.bridgeFilePath;
+    this.explicitOsiHmacSecret =
+      options.osiHmacSecret ??
+      process.env.OSI_LIVE_V2_HMAC_SECRET ??
+      process.env.PSTASH_OSI_HMAC_SECRET;
+    this.osiReplayGuard = options.osiReplayGuard ?? new OsiReplayGuard();
     this.wsUrl = resolveWsBridgeConnection({
       wsUrl: this.explicitWsUrl,
       token: this.explicitToken,
@@ -180,6 +227,278 @@ export class SyncBridge {
   /** Recent events emitted during this process (useful for diagnostics & testing). */
   getRecentEvents(): readonly ExtendedSyncEvent[] {
     return this.emittedEvents;
+  }
+
+  /** Recent `osi-live-v2` envelopes sent during this process. */
+  getRecentOsiEnvelopes(): readonly OsiSignedEnvelopeV2[] {
+    return this.emittedOsiEnvelopes;
+  }
+
+  /**
+   * Resolves the shared HMAC-SHA256 secret for `osi-live-v2` frames (explicit option,
+   * `OSI_LIVE_V2_HMAC_SECRET` / `PSTASH_OSI_HMAC_SECRET`, or discovered pStash bridge token).
+   */
+  resolveOsiHmacSecret(overrideSecret?: string | Uint8Array): string | Uint8Array | null {
+    if (overrideSecret) return overrideSecret;
+    if (this.explicitOsiHmacSecret && Buffer.byteLength(this.explicitOsiHmacSecret, "utf8") >= 16) {
+      return this.explicitOsiHmacSecret;
+    }
+    const runtime = readWsBridgeRuntimeInfo(this.bridgeFilePath);
+    if (runtime?.token && Buffer.byteLength(runtime.token, "utf8") >= 16) {
+      return runtime.token;
+    }
+    if (this.explicitToken && Buffer.byteLength(this.explicitToken, "utf8") >= 16) {
+      return this.explicitToken;
+    }
+    return null;
+  }
+
+  /**
+   * Verify an inbound `osi-live-v2` frame using constant-time HMAC-SHA256 and this
+   * bridge's replay-nonce cache.
+   */
+  async verifyInboundOsiLiveFrame<TPayload extends OsiLivePayloadV2 = OsiLivePayloadV2>(
+    rawFrame: unknown,
+    secret?: string | Uint8Array,
+    options?: Omit<VerifyOsiEnvelopeOptions, "replayGuard"> & { replayGuard?: OsiReplayGuard },
+  ): Promise<VerifiedOsiEnvelopeResult<TPayload>> {
+    const resolvedSecret = this.resolveOsiHmacSecret(secret);
+    if (!resolvedSecret) {
+      throw new OsiLiveError(
+        "OSI_WEAK_SECRET",
+        "No valid osi-live-v2 HMAC-SHA256 secret (>= 16 bytes) is configured.",
+      );
+    }
+    return verifyOsiEnvelope<TPayload>(rawFrame, resolvedSecret, {
+      ...options,
+      replayGuard: options?.replayGuard ?? this.osiReplayGuard,
+    });
+  }
+
+  /**
+   * Send a pre-signed `osi-live-v2` envelope over a strictly loopback WebSocket endpoint
+   * (`127.0.0.1`, `localhost`, or `[::1]`), optionally collecting the peer's `osi.ack.v2`.
+   */
+  async sendOsiLiveEnvelope<TPayload extends OsiLivePayloadV2>(
+    envelope: OsiSignedEnvelopeV2<TPayload>,
+    options: SendOsiLiveOptions = {},
+  ): Promise<SendOsiLiveResult<TPayload>> {
+    const targetWsUrl =
+      options.targetWsUrl ??
+      (envelope.targetApp === "pstash"
+        ? resolveWsBridgeConnection({
+            wsUrl: this.explicitWsUrl,
+            token: options.token ?? this.explicitToken,
+            bridgeFilePath: this.bridgeFilePath,
+          }).url
+        : buildLoopbackAppWsUrl(envelope.targetApp));
+
+    // Enforce strict loopback host policy BEFORE opening any socket.
+    assertLoopbackOsiUrl(targetWsUrl, {
+      allowedProtocols: ["ws:", "wss:"],
+      requirePort: true,
+    });
+
+    this.recordOsiEnvelope(envelope);
+    if (!this.enabled) {
+      return {
+        delivered: false,
+        targetWsUrl,
+        envelope,
+        error: "SyncBridge is disabled.",
+      };
+    }
+
+    const effectiveTimeout = options.timeoutMs ?? this.connectTimeoutMs;
+    const waitForAckMs = options.waitForAckMs ?? Math.min(350, effectiveTimeout);
+    const conn = resolveWsBridgeConnection({
+      wsUrl: targetWsUrl,
+      token: options.token ?? this.explicitToken,
+      bridgeFilePath: this.bridgeFilePath,
+    });
+
+    return new Promise<SendOsiLiveResult<TPayload>>((resolve) => {
+      let settled = false;
+      let sentFrame = false;
+      let ackTimer: ReturnType<typeof setTimeout> | null = null;
+      let ws: WebSocket | null = null;
+
+      const finish = (result: SendOsiLiveResult<TPayload>): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (ackTimer) clearTimeout(ackTimer);
+        if (ws) {
+          try {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.close();
+            } else if (ws.readyState === WebSocket.CONNECTING) {
+              ws.terminate();
+            }
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+        resolve(result);
+      };
+
+      const timer = setTimeout(() => {
+        if (sentFrame) {
+          finish({ delivered: true, targetWsUrl, envelope });
+        } else {
+          finish({
+            delivered: false,
+            targetWsUrl,
+            envelope,
+            error: `Timed out connecting to ${targetWsUrl}`,
+          });
+        }
+      }, effectiveTimeout);
+      if (typeof timer.unref === "function") timer.unref();
+
+      try {
+        ws = new WebSocket(conn.url, {
+          handshakeTimeout: effectiveTimeout,
+          ...(conn.headers ? { headers: conn.headers } : {}),
+        });
+
+        ws.once("open", () => {
+          try {
+            ws?.send(JSON.stringify(envelope), (err) => {
+              if (err) {
+                finish({
+                  delivered: false,
+                  targetWsUrl,
+                  envelope,
+                  error: err.message,
+                });
+                return;
+              }
+              sentFrame = true;
+              ackTimer = setTimeout(() => {
+                finish({ delivered: true, targetWsUrl, envelope });
+              }, waitForAckMs);
+              if (typeof ackTimer.unref === "function") ackTimer.unref();
+            });
+          } catch (err) {
+            finish({
+              delivered: false,
+              targetWsUrl,
+              envelope,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        });
+
+        ws.on("message", (raw) => {
+          try {
+            const parsed = JSON.parse(String(raw)) as unknown;
+            if (isOsiLiveAckV2(parsed)) {
+              if (parsed.envelopeId && parsed.envelopeId !== envelope.envelopeId) {
+                return;
+              }
+              finish({
+                delivered: parsed.ok,
+                targetWsUrl,
+                envelope,
+                ack: parsed,
+                ...(parsed.ok
+                  ? {}
+                  : { error: parsed.error ?? parsed.code ?? "Peer rejected osi-live-v2 frame." }),
+              });
+            }
+          } catch {
+            // ignore non-JSON or unrelated frames
+          }
+        });
+
+        ws.once("error", (err) =>
+          finish({
+            delivered: false,
+            targetWsUrl,
+            envelope,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        ws.once("close", () => {
+          if (!settled) {
+            finish({
+              delivered: sentFrame,
+              targetWsUrl,
+              envelope,
+              ...(sentFrame ? {} : { error: `Connection to ${targetWsUrl} closed before delivery.` }),
+            });
+          }
+        });
+      } catch (err) {
+        finish({
+          delivered: false,
+          targetWsUrl,
+          envelope,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+  }
+
+  /**
+   * Signs an `osi-live-v2` payload and transmits it to the target loopback peer.
+   */
+  async signAndSendOsiLivePayload<TPayload extends OsiLivePayloadV2>(
+    input: SignOsiEnvelopeInput<TPayload>,
+    secret?: string | Uint8Array,
+    options: SendOsiLiveOptions = {},
+  ): Promise<SendOsiLiveResult<TPayload>> {
+    const resolvedSecret = this.resolveOsiHmacSecret(secret);
+    if (!resolvedSecret) {
+      throw new OsiLiveError(
+        "OSI_WEAK_SECRET",
+        "No valid osi-live-v2 HMAC-SHA256 secret (>= 16 bytes) is configured.",
+      );
+    }
+    const envelope = await signOsiEnvelope(input, resolvedSecret);
+    return this.sendOsiLiveEnvelope(envelope, options);
+  }
+
+  /**
+   * Convenience outbound `pstash -> pixelogy` (:47851) expected restriction-digest / PCR sender.
+   */
+  async sendExpectedDigestToPixelogy(
+    digest: PStashExpectedDigestV2,
+    secret?: string | Uint8Array,
+    options: SendOsiLiveOptions = {},
+  ): Promise<SendOsiLiveResult<PStashExpectedDigestV2>> {
+    return this.signAndSendOsiLivePayload(
+      {
+        sourceApp: "pstash",
+        targetApp: "pixelogy",
+        payload: digest,
+      },
+      secret,
+      {
+        targetWsUrl: options.targetWsUrl ?? DEFAULT_PIXELOLOGY_WS_URL,
+        ...options,
+      },
+    );
+  }
+
+  /**
+   * Convenience `pixelogy -> pstash` (:47821) verified gel report relay onto pStash Desktop.
+   */
+  async sendGelVerificationToPStash(
+    verification: PixelogyGelVerificationV2,
+    secret?: string | Uint8Array,
+    options: SendOsiLiveOptions = {},
+  ): Promise<SendOsiLiveResult<PixelogyGelVerificationV2>> {
+    return this.signAndSendOsiLivePayload(
+      {
+        sourceApp: "pixelogy",
+        targetApp: "pstash",
+        payload: verification,
+      },
+      secret,
+      options,
+    );
   }
 
   /**
@@ -434,6 +753,13 @@ export class SyncBridge {
     this.emittedEvents.push(event);
     if (this.emittedEvents.length > 100) {
       this.emittedEvents.shift();
+    }
+  }
+
+  private recordOsiEnvelope(envelope: OsiSignedEnvelopeV2): void {
+    this.emittedOsiEnvelopes.push(envelope);
+    if (this.emittedOsiEnvelopes.length > 100) {
+      this.emittedOsiEnvelopes.shift();
     }
   }
 }

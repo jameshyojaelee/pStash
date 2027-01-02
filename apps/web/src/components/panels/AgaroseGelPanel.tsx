@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
   Columns2,
   Download,
   FlaskConical,
@@ -9,9 +10,12 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Send,
+  ShieldAlert,
   Trash2,
   Upload,
   X,
+  XCircle,
 } from "lucide-react";
 import {
   exportGelSvg,
@@ -36,6 +40,8 @@ import {
   getCanvasFonts,
 } from "../../canvas";
 import { useWorkbenchStore } from "../../store/workbench-store";
+import { dispatchPixelogyExpectedDigest } from "../../lib/osi-handoff";
+import { getTauriInvoke } from "../common/platform";
 import type { InspectorPanelProps } from "./types";
 import {
   downloadDataUrl,
@@ -163,6 +169,15 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
   const [selectedHit, setSelectedHit] = useState<GelBandHit | null>(null);
   const [hoveredHit, setHoveredHit] = useState<GelBandHit | null>(null);
   const [runTrigger, setRunTrigger] = useState(0);
+  const [pixelogyTolerancePct, setPixelogyTolerancePct] = useState<number>(6);
+  const [pixelogySending, setPixelogySending] = useState(false);
+  const [pixelogyStatusNote, setPixelogyStatusNote] = useState<string | null>(null);
+
+  const gelVerification = useWorkbenchStore(
+    (s) => s.gelVerifications[construct.id] ?? null,
+  );
+  const clearGelVerification = useWorkbenchStore((s) => s.clearGelVerification);
+  const addToast = useWorkbenchStore((s) => s.addToast);
 
   // Optional Wet-Lab Gel Photo Overlay state
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -388,7 +403,72 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
     downloadDataUrl(dataUrl, `${safeName}_gel.png`);
   };
 
+  const handleSendToPixelogy = async () => {
+    if (!simulation || pixelogySending) return;
+    setPixelogySending(true);
+    setPixelogyStatusNote(null);
+    try {
+      let bridgeToken: string | null = null;
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        try {
+          const status = await invoke<{ token?: string }>("get_bridge_status");
+          bridgeToken = status?.token ?? null;
+        } catch {
+          // Standalone web mode
+        }
+      }
+      const res = await dispatchPixelogyExpectedDigest(
+        {
+          construct,
+          simulation,
+          fragmentsByLane,
+          gelPercentAgarose: agarosePercent,
+          ladderId,
+          tolerancePct: pixelogyTolerancePct,
+        },
+        { bridgeToken },
+      );
+      if (res.status === "sent") {
+        setPixelogyStatusNote(res.note ?? `Sent to Pixelogy (${res.mode})`);
+        addToast({
+          kind: "success",
+          title: "Sent expected digest to Pixelogy",
+          description: res.note,
+        });
+      } else if (res.status === "saved") {
+        setPixelogyStatusNote(
+          `Pixelogy :47851 offline — exported signed ${res.filename}`,
+        );
+        addToast({
+          kind: "info",
+          title: "Exported signed osi-live-v2 digest",
+          description: res.note,
+        });
+      } else if (res.status === "error") {
+        setPixelogyStatusNote(res.error ?? "Failed sending expected digest.");
+        addToast({
+          kind: "error",
+          title: "Pixelogy handoff failed",
+          description: res.error,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPixelogyStatusNote(msg);
+      addToast({
+        kind: "error",
+        title: "Pixelogy handoff failed",
+        description: msg,
+      });
+    } finally {
+      setPixelogySending(false);
+    }
+  };
+
   const inspected = hoveredHit ?? selectedHit;
+  const gelSummary = construct.metadata?.gelVerification ?? null;
+  const activeGelVerdict = gelVerification?.verdict ?? gelSummary?.verdict ?? null;
 
   return (
     <div className={`flex h-full flex-col ${p.root}`}>
@@ -760,6 +840,168 @@ export const AgaroseGelPanel: React.FC<AgaroseGelPanelProps> = ({
                 <p className={`text-[11px] ${p.textMuted}`}>
                   Load a PNG or JPG bench gel photo to align experimental bands directly over the virtual ladder.
                 </p>
+              )}
+            </div>
+
+            {/* Pixelogy Live Gel Verification (`osi-live-v2`, :47851 <-> :47821) */}
+            <div className={`rounded-lg border p-2.5 space-y-2 ${p.border} ${p.surface}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Send
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      p.isDark ? "text-emerald-400" : "text-emerald-700"
+                    }`}
+                  />
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-wider truncate ${p.textMuted}`}
+                  >
+                    Pixelogy Verification
+                  </span>
+                  {activeGelVerdict && (
+                    <span
+                      data-testid="pixelogy-gel-verdict-badge"
+                      className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        activeGelVerdict === "PASS"
+                          ? p.isDark
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                            : "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                          : activeGelVerdict === "PARTIAL_DIGEST"
+                            ? p.isDark
+                              ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                              : "bg-amber-100 text-amber-800 border border-amber-300"
+                            : p.isDark
+                              ? "bg-rose-500/20 text-rose-300 border border-rose-500/40"
+                              : "bg-rose-100 text-rose-800 border border-rose-300"
+                      }`}
+                    >
+                      {activeGelVerdict === "PASS" ? (
+                        <CheckCircle2 className="h-2.5 w-2.5" />
+                      ) : activeGelVerdict === "PARTIAL_DIGEST" ? (
+                        <ShieldAlert className="h-2.5 w-2.5" />
+                      ) : (
+                        <XCircle className="h-2.5 w-2.5" />
+                      )}
+                      {activeGelVerdict}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isEmptySeq || pixelogySending}
+                  onClick={() => void handleSendToPixelogy()}
+                  className={`cg-press inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium disabled:opacity-50 ${p.buttonPrimary}`}
+                  title="Send expected digest lanes + ladder spec to Pixelogy (:47851) via osi-live-v2"
+                >
+                  <Send className="h-3 w-3" />
+                  {pixelogySending ? "Sending…" : "Send to Pixelogy"}
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className={p.textMuted}>Size Tolerance (±%)</span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    aria-label="Pixelogy band size tolerance percent"
+                    min={1}
+                    max={25}
+                    step={0.5}
+                    value={pixelogyTolerancePct}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 1 && v <= 25) {
+                        setPixelogyTolerancePct(v);
+                      }
+                    }}
+                    className={`w-16 rounded px-1.5 py-0.5 text-right font-mono text-[11px] ${p.input}`}
+                  />
+                  <span className={`font-mono text-[10.5px] ${p.textMuted}`}>
+                    :47851
+                  </span>
+                </div>
+              </div>
+
+              {pixelogyStatusNote && (
+                <p className={`text-[10.5px] font-mono leading-snug ${p.textSecondary}`}>
+                  {pixelogyStatusNote}
+                </p>
+              )}
+
+              {(gelVerification || gelSummary) && (
+                <div
+                  className={`rounded-md border p-2 space-y-1.5 ${p.border} ${p.surfaceElevated}`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono">
+                    <span className={p.textSecondary}>
+                      R²={(gelVerification?.calibrationR2 ?? gelSummary?.calibrationR2 ?? 0).toFixed(4)}
+                      {" · "}max |Δ|={(gelVerification?.maxAbsResidualBp ?? gelSummary?.maxAbsResidualBp ?? 0).toFixed(1)} bp
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => clearGelVerification(construct.id)}
+                      className={`text-[10px] hover:underline ${p.textMuted}`}
+                      title="Clear gel verification record"
+                    >
+                      Clear
+                    </button>
+                  </div>
+
+                  <div className={`text-[10.5px] leading-snug ${p.textSecondary}`}>
+                    {gelVerification?.summary ?? gelSummary?.summary}
+                  </div>
+
+                  <div className={`font-mono text-[10px] truncate ${p.textMuted}`}>
+                    gel sha256: {(gelVerification?.rawGelSha256 ?? gelSummary?.rawGelSha256 ?? "").slice(0, 16)}…
+                  </div>
+
+                  {gelVerification?.thumbnailDataUrl && (
+                    <div className={`overflow-hidden rounded border ${p.border}`}>
+                      <img
+                        src={gelVerification.thumbnailDataUrl}
+                        alt={`Pixelogy verified gel for ${construct.name}`}
+                        className="max-h-28 w-full object-contain bg-black/70"
+                      />
+                    </div>
+                  )}
+
+                  {gelVerification && gelVerification.lanes.length > 0 && (
+                    <div className="space-y-1 pt-0.5">
+                      {gelVerification.lanes.map((lane) => (
+                        <div
+                          key={`${lane.laneIndex}-${lane.constructId}`}
+                          className={`rounded border px-1.5 py-1 text-[10.5px] ${p.border}`}
+                        >
+                          <div className="flex items-center justify-between gap-1 font-mono">
+                            <span className="truncate font-semibold">
+                              L{lane.laneIndex}: {lane.constructName}
+                            </span>
+                            <span
+                              className={
+                                lane.verdict === "PASS"
+                                  ? p.isDark
+                                    ? "text-emerald-400"
+                                    : "text-emerald-700"
+                                  : lane.verdict === "PARTIAL_DIGEST"
+                                    ? p.isDark
+                                      ? "text-amber-400"
+                                      : "text-amber-700"
+                                    : p.isDark
+                                      ? "text-rose-400"
+                                      : "text-rose-700"
+                              }
+                            >
+                              {lane.verdict}
+                            </span>
+                          </div>
+                          <p className={`mt-0.5 text-[10px] leading-snug ${p.textMuted}`}>
+                            {lane.reason}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
 

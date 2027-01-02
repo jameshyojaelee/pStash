@@ -168,4 +168,92 @@ describe("MCP SyncBridge WS bridge auth", () => {
       headers: { Authorization: "Bearer explicit-mcp-ws-tok" },
     });
   });
+
+  it("sends and verifies signed osi-live-v2 frames over loopback while rejecting non-loopback targets", async () => {
+    const secret = "mcp-osi-live-v2-shared-secret-2027";
+    const receivedFrames: unknown[] = [];
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>((res) => wss.once("listening", () => res()));
+    const addr = wss.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    wss.on("connection", (ws) => {
+      ws.on("message", (raw) => {
+        const parsed = JSON.parse(raw.toString("utf8")) as {
+          protocol?: string;
+          envelopeId?: string;
+          messageType?: string;
+        };
+        receivedFrames.push(parsed);
+        if (parsed.protocol === "osi-live-v2") {
+          ws.send(
+            JSON.stringify({
+              protocol: "osi-live-v2",
+              kind: "osi.ack.v2",
+              ok: true,
+              envelopeId: parsed.envelopeId,
+              messageType: parsed.messageType,
+              receivedAtMs: Date.now(),
+            }),
+          );
+        }
+      });
+    });
+
+    try {
+      process.env.PSTASH_DISABLE_SYNC = "0";
+      const bridge = new SyncBridge({
+        osiHmacSecret: secret,
+        connectTimeoutMs: 1000,
+      });
+
+      const digestPayload = {
+        kind: "pstash.expected_digest.v2" as const,
+        assayId: "mcp_gel_verify_01",
+        studyTitle: "pUC19 PvuII Digest",
+        gelPercentAgarose: 1.0,
+        tolerancePct: 6,
+        minPeakSnr: 3.5,
+        lanes: [
+          {
+            laneIndex: 1,
+            constructId: "puc19",
+            constructName: "pUC19 (PvuII)",
+            assayKind: "restriction_digest" as const,
+            enzymes: ["PvuII"],
+            expectedFragmentsBp: [2364, 322],
+            expectedTotalSizeBp: 2686,
+            isUncutControl: false,
+          },
+        ],
+      };
+
+      // Rejects external non-loopback host
+      await expect(
+        bridge.sendExpectedDigestToPixelogy(digestPayload, secret, {
+          targetWsUrl: "ws://192.168.1.50:47851",
+        }),
+      ).rejects.toMatchObject({ code: "OSI_NON_LOOPBACK_HOST" });
+
+      // Delivers signed frame over loopback and receives osi.ack.v2
+      const sendRes = await bridge.sendExpectedDigestToPixelogy(digestPayload, secret, {
+        targetWsUrl: `ws://127.0.0.1:${port}`,
+      });
+      expect(sendRes.delivered).toBe(true);
+      expect(sendRes.ack?.ok).toBe(true);
+      expect(receivedFrames).toHaveLength(1);
+
+      // Verifies inbound frame & rejects replay
+      const verified = await bridge.verifyInboundOsiLiveFrame(receivedFrames[0], secret, {
+        expectedSourceApp: "pstash",
+        expectedTargetApp: "pixelogy",
+      });
+      expect(verified.valid).toBe(true);
+      await expect(
+        bridge.verifyInboundOsiLiveFrame(receivedFrames[0], secret),
+      ).rejects.toMatchObject({ code: "OSI_REPLAY_DETECTED" });
+    } finally {
+      await new Promise<void>((res) => wss.close(() => res()));
+    }
+  });
 });

@@ -51,6 +51,12 @@ import { buildUiContextSnapshot } from "./lib/ai-client";
 import { applyPStashDeepLink } from "./lib/deep-link-nav";
 import { pickMobileFiles } from "./lib/file-export";
 import {
+  isOsiLiveV2Frame,
+  resolveOsiHmacSecret,
+  sharedOsiReplayGuard,
+  verifyInboundPixelogyGelEnvelope,
+} from "./lib/osi-live-v2";
+import {
   ErrorBoundary,
   NewConstructModal,
   OsiMobileHostBar,
@@ -1058,6 +1064,7 @@ export function App() {
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let closedByCleanup = false;
     let backoffMs = 3000;
+    let bridgeAuthToken: string | null = null;
 
     const resolveBridgeUrl = async (): Promise<string> => {
       if (wsOverride) return wsOverride;
@@ -1066,6 +1073,9 @@ export function App() {
         for (const cmd of ["get_bridge_status", "ws_bridge_status"]) {
           try {
             const status = await invoke<{ url?: string; port?: number; token?: string }>(cmd);
+            if (status?.token) {
+              bridgeAuthToken = status.token;
+            }
             const rawUrl =
               status?.url ??
               (status?.port ? `ws://127.0.0.1:${status.port}` : null);
@@ -1128,10 +1138,29 @@ export function App() {
       ws.onmessage = (event) => {
         if (closedByCleanup || isStrictOffline()) return;
         try {
-          const parsed = JSON.parse(String(event.data)) as SyncEvent;
-          if (parsed && typeof parsed.type === "string") {
-            useWorkbenchStore.getState().handleSyncEvent(parsed);
-            if (parsed.type === "ui.state.request" && ws?.readyState === WebSocket.OPEN) {
+          const parsed = JSON.parse(String(event.data)) as unknown;
+          if (isOsiLiveV2Frame(parsed)) {
+            const secret = resolveOsiHmacSecret(undefined, bridgeAuthToken);
+            if (secret) {
+              void verifyInboundPixelogyGelEnvelope(parsed, secret, {
+                replayGuard: sharedOsiReplayGuard,
+                originUrl: targetUrl,
+              })
+                .then((verified) => {
+                  if (!closedByCleanup) {
+                    useWorkbenchStore.getState().handleOsiLiveEnvelope(verified.envelope);
+                  }
+                })
+                .catch(() => {
+                  // Reject tampered/replayed/unmatched osi-live-v2 envelopes silently
+                });
+            }
+            return;
+          }
+          const syncEvent = parsed as SyncEvent;
+          if (syncEvent && typeof syncEvent.type === "string") {
+            useWorkbenchStore.getState().handleSyncEvent(syncEvent);
+            if (syncEvent.type === "ui.state.request" && ws?.readyState === WebSocket.OPEN) {
               const st = useWorkbenchStore.getState();
               const snap = buildUiContextSnapshot({
                 constructs: st.constructs,
@@ -1173,11 +1202,35 @@ export function App() {
     };
 
     const bootTimer = setTimeout(() => void connect(), 1200);
+    let unlistenOsiLive: (() => void) | null = null;
+    const tauriListen = getTauriListen();
+    if (tauriListen) {
+      void tauriListen<unknown>("pstash://osi-live-v2", (ev) => {
+        if (closedByCleanup || isStrictOffline()) return;
+        if (isOsiLiveV2Frame(ev.payload)) {
+          // Already HMAC + replay verified by Rust `mcp_bridge.rs` before Tauri emit
+          try {
+            useWorkbenchStore.getState().handleOsiLiveEnvelope(ev.payload);
+          } catch {
+            // Ignore malformed payload
+          }
+        }
+      })
+        .then((fn) => {
+          if (closedByCleanup) {
+            fn();
+          } else {
+            unlistenOsiLive = fn;
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => {
       closedByCleanup = true;
       clearTimeout(bootTimer);
       if (retryTimer) clearTimeout(retryTimer);
+      if (unlistenOsiLive) unlistenOsiLive();
       ws?.close();
     };
   }, [offline]);

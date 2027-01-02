@@ -10,7 +10,10 @@
 
 import {
   BIO_CORE_VERSION,
+  type BuildPStashExpectedDigestInput,
   type Construct,
+  type OsiSignedEnvelopeV2,
+  type PStashExpectedDigestV2,
   exportCircularMapSvg,
   exportLinearMapSvg,
 } from "@pstash/bio-core";
@@ -19,6 +22,17 @@ import {
   osiPlatform,
 } from "../components/common/platform";
 import { bytesToBase64, saveExportFile } from "./file-export";
+import {
+  DEFAULT_PIXELOLOGY_OSI_WS_URL,
+  OSI_LIVE_V2_PROTOCOL,
+  buildPStashExpectedDigestV2,
+  generateOsiNonce,
+  resolveOsiHmacSecret,
+  resolvePixelogyWsUrl,
+  sendExpectedDigestToPixelogy,
+  signOsiEnvelope,
+  type SendOsiLiveEnvelopeOptions,
+} from "./osi-live-v2";
 
 export const OKABE_ITO_PALETTE = [
   "#E69F00",
@@ -252,15 +266,32 @@ export interface FigSmithSvgHandoffPayload {
 
 export interface StudioHandoffResult {
   status: "sent" | "saved" | "cancelled" | "error";
-  mode: "osi-host" | "standalone-export";
-  targetApp: "figsmith" | "sigcurve";
+  mode: "osi-host" | "standalone-export" | "osi-live-v2";
+  targetApp: "figsmith" | "sigcurve" | "pixelogy";
   filename: string;
   handoffId?: string;
   path?: string;
   rawSha256?: string;
   cleanSha256?: string;
+  envelopeId?: string;
+  targetWsUrl?: string;
   note?: string;
   error?: string;
+}
+
+export interface PixelogyDigestHandoffOptions extends SendOsiLiveEnvelopeOptions {
+  /** Shared HMAC-SHA256 secret (>= 16 bytes). Falls back to session/bridge secret or ephemeral local export secret. */
+  hmacSecret?: string;
+  /** Optional bridge token fallback when running inside pStash Desktop. */
+  bridgeToken?: string | null;
+  /** If true, skip live WebSocket push and export the signed `.osi-live-v2.json` file directly. */
+  forceFileExport?: boolean;
+}
+
+export interface PixelogyDigestHandoffResult extends StudioHandoffResult {
+  targetApp: "pixelogy";
+  payload: PStashExpectedDigestV2;
+  envelope: OsiSignedEnvelopeV2<PStashExpectedDigestV2>;
 }
 
 const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/;
@@ -2771,6 +2802,138 @@ export async function dispatchStudioHandoff(
     rawSha256: payload.rawSha256,
     cleanSha256: payload.cleanSha256,
     note: manifestNote,
+    ...(res.error ? { error: res.error } : {}),
+  };
+}
+
+/**
+ * Build a `PStashExpectedDigestV2` (`osi-live-v2`) payload from a construct's simulated
+ * restriction digest or colony-PCR lanes, agarose percentage, tolerance %, and DNA ladder spec.
+ */
+export function buildPixelogyExpectedDigestPayload(
+  input: BuildPStashExpectedDigestInput,
+): PStashExpectedDigestV2 {
+  return buildPStashExpectedDigestV2(input);
+}
+
+/**
+ * Dispatch an outbound `PStashExpectedDigestV2` (`osi-live-v2`) envelope to Pixelogy
+ * (`ws://127.0.0.1:47851` by default):
+ *
+ * 1. Validates strict loopback target URL and signs the envelope with HMAC-SHA256.
+ * 2. Attempts live loopback WebSocket delivery to Pixelogy (`:47851`) unless `forceFileExport` is set.
+ * 3. If running inside OSI Hub (`window.__OSI_HOST__`) and direct WS is unreachable, delivers via
+ *    `osiPlatform.createHandoff` + `host.openStudio("pixelogy", { handoffId })`.
+ * 4. Otherwise exports the signed `.osi-live-v2.json` envelope cleanly via `saveExportFile`.
+ */
+export async function dispatchPixelogyExpectedDigest(
+  input: BuildPStashExpectedDigestInput,
+  options?: PixelogyDigestHandoffOptions,
+): Promise<PixelogyDigestHandoffResult> {
+  const payload = buildPStashExpectedDigestV2(input);
+  const slug = sanitizeHandoffSlug(input.construct.name);
+  const filename = `${slug}.expected-digest.osi-live-v2.json`;
+  const targetWsUrl = resolvePixelogyWsUrl(
+    options?.targetWsUrl ?? DEFAULT_PIXELOLOGY_OSI_WS_URL,
+  );
+  const secret =
+    resolveOsiHmacSecret(options?.hmacSecret, options?.bridgeToken) ??
+    `pstash_local_${generateOsiNonce(24)}`;
+
+  const envelope = await signOsiEnvelope(
+    {
+      sourceApp: "pstash",
+      targetApp: "pixelogy",
+      payload,
+    },
+    secret,
+  );
+
+  const rawSha256 = await sha256Hex(JSON.stringify(payload));
+
+  if (!options?.forceFileExport) {
+    const liveRes = await sendExpectedDigestToPixelogy(payload, secret, {
+      targetWsUrl,
+      timeoutMs: options?.timeoutMs ?? 1500,
+      webSocketFactory: options?.webSocketFactory,
+      envelopeId: envelope.envelopeId,
+      sentAtIso: envelope.sentAtIso,
+      nonce: envelope.nonce,
+    });
+    if (liveRes.delivered) {
+      return {
+        status: "sent",
+        mode: "osi-live-v2",
+        targetApp: "pixelogy",
+        filename,
+        envelopeId: liveRes.envelope.envelopeId,
+        targetWsUrl,
+        rawSha256,
+        payload,
+        envelope: liveRes.envelope,
+        note: `${OSI_LIVE_V2_PROTOCOL} -> ${targetWsUrl} (${payload.lanes.length} lanes, ±${payload.tolerancePct}%)`,
+      };
+    }
+  }
+
+  const host = getOsiHost();
+  const serialized = JSON.stringify(envelope, null, 2);
+
+  if (host && !options?.forceFileExport) {
+    const bytesBase64 = bytesToBase64(new TextEncoder().encode(serialized));
+    const handoff = await osiPlatform.createHandoff({
+      fromStudio: "pstash",
+      toStudio: "pixelogy",
+      mimeType: "application/json",
+      fileName: filename,
+      filename,
+      bytesBase64,
+      label: payload.studyTitle,
+      metadata: {
+        protocol: OSI_LIVE_V2_PROTOCOL,
+        messageType: payload.kind,
+        assayId: payload.assayId,
+        envelopeId: envelope.envelopeId,
+        rawSha256,
+        targetPort: 47851,
+      },
+    });
+    await host.openStudio("pixelogy", { handoffId: handoff.handoffId });
+    return {
+      status: "sent",
+      mode: "osi-host",
+      targetApp: "pixelogy",
+      filename,
+      handoffId: handoff.handoffId,
+      envelopeId: envelope.envelopeId,
+      targetWsUrl,
+      rawSha256,
+      payload,
+      envelope,
+      note: `${OSI_LIVE_V2_PROTOCOL} via OSI Hub (${payload.lanes.length} lanes, ±${payload.tolerancePct}%)`,
+    };
+  }
+
+  const res = await saveExportFile({
+    filename,
+    content: serialized,
+    mimeType: "application/json;charset=utf-8",
+    filterName: "OSI Live v2 Digest JSON",
+    extensions: ["json"],
+  });
+
+  return {
+    status: res.status,
+    mode: "standalone-export",
+    targetApp: "pixelogy",
+    filename,
+    ...(res.path ? { path: res.path } : {}),
+    envelopeId: envelope.envelopeId,
+    targetWsUrl,
+    rawSha256,
+    payload,
+    envelope,
+    note: `${OSI_LIVE_V2_PROTOCOL} (${payload.lanes.length} lanes, ±${payload.tolerancePct}%, sha256:${rawSha256.slice(0, 12)})`,
     ...(res.error ? { error: res.error } : {}),
   };
 }

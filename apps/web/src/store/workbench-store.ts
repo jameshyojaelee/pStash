@@ -23,15 +23,19 @@ import {
   type BioProposal,
   type CanvasCallout,
   type Construct,
+  type ConstructGelVerificationRecord,
   type CustomEnzymeSet,
   type CustomFeatureEntry,
   type ExistingVaultState,
   type ExportFormat,
   type Feature,
+  type GelVerificationIngestionResult,
   type MigrationBundle,
   type MigrationConflictStrategy,
   type MigrationFileEntry,
   type MigrationMergeResult,
+  type OsiSignedEnvelopeV2,
+  type PixelogyGelVerificationV2,
   type PolymeraseId,
   type Primer,
   type PrimerHybridizationParams,
@@ -48,6 +52,7 @@ import {
   exportCircularMapSvg,
   exportConstructPdf,
   exportLinearMapSvg,
+  ingestPixelogyGelVerification,
   insertSequence,
   mergeMigrationBundle,
   migrateFromFiles,
@@ -1335,6 +1340,8 @@ export interface WorkbenchState {
   noteFilesById: Record<string, string>;
   dirtyNoteIds: string[];
   verificationReports: Record<string, VerificationReport>;
+  gelVerifications: Record<string, ConstructGelVerificationRecord>;
+  processedOsiEnvelopeIds: string[];
   loadedTracesByConstruct: Record<string, StoredVerificationEvidence>;
   vaultFolderPath: string | null;
   diskSourcesByConstructId: Record<string, VaultDiskSource>;
@@ -1587,6 +1594,14 @@ export interface WorkbenchState {
   dismissToast: (id: string) => void;
   setWsBridgeStatus: (status: WsBridgeStatus) => void;
   handleSyncEvent: (event: SyncEvent) => void;
+  ingestPixelogyGelVerification: (
+    verification: PixelogyGelVerificationV2,
+    options?: { envelopeId?: string; silent?: boolean },
+  ) => GelVerificationIngestionResult;
+  clearGelVerification: (constructId: string) => void;
+  handleOsiLiveEnvelope: (
+    envelope: OsiSignedEnvelopeV2,
+  ) => GelVerificationIngestionResult | null;
   copyToClipboard: (text: string, label?: string) => Promise<boolean>;
   resetStarterVault: () => void;
   trimMemoryForWarning: () => void;
@@ -1744,6 +1759,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   noteFilesById: {},
   dirtyNoteIds: [],
   verificationReports: {},
+  gelVerifications: {},
+  processedOsiEnvelopeIds: [],
   loadedTracesByConstruct: {},
   vaultFolderPath: loadSessionVaultFolderPath(),
   diskSourcesByConstructId: {},
@@ -2614,6 +2631,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const redoStack = state.redoStack.filter((e) => e.constructId !== id);
       const dirtyConstructIds = state.dirtyConstructIds.filter((d) => d !== id);
       const { [id]: _removedRep, ...verificationReports } = state.verificationReports;
+      const { [id]: _removedGel, ...gelVerifications } = state.gelVerifications;
       const { [id]: _removedTr, ...loadedTracesByConstruct } =
         state.loadedTracesByConstruct;
       const { [id]: _removedRev, ...constructRevisions } = state.constructRevisions;
@@ -2629,6 +2647,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         redoStack,
         dirtyConstructIds,
         verificationReports,
+        gelVerifications,
         loadedTracesByConstruct,
         diskSourcesByConstructId,
         selection: null,
@@ -4677,6 +4696,85 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  ingestPixelogyGelVerification: (verification, options) => {
+    const state = get();
+    const result = ingestPixelogyGelVerification(state.constructs, verification, {
+      envelopeId: options?.envelopeId,
+    });
+
+    const nextGelVerifications = {
+      ...state.gelVerifications,
+      ...result.recordsByConstructId,
+    };
+    const nextProcessed = options?.envelopeId
+      ? [...state.processedOsiEnvelopeIds.slice(-199), options.envelopeId]
+      : state.processedOsiEnvelopeIds;
+
+    set({
+      constructs: result.updatedConstructs,
+      gelVerifications: nextGelVerifications,
+      processedOsiEnvelopeIds: nextProcessed,
+      lastSyncPulseAt: Date.now(),
+    });
+    schedulePersistDocs(get, set);
+
+    if (!options?.silent) {
+      const matchedCount = result.matchedConstructIds.length;
+      const toastKind =
+        result.overallVerdict === "PASS"
+          ? "success"
+          : result.overallVerdict === "PARTIAL_DIGEST"
+            ? "warning"
+            : "error";
+      get().addToast({
+        kind: toastKind,
+        title: `Pixelogy Gel Verification: ${result.overallVerdict}`,
+        description:
+          matchedCount > 0
+            ? `Updated ${matchedCount} construct${matchedCount === 1 ? "" : "s"} (R²=${verification.calibrationR2.toFixed(4)}, sha256:${verification.rawGelSha256.slice(0, 10)})`
+            : `Verified assay ${verification.assayId} (${verification.lanes.length} lanes; no matching constructs in vault)`,
+      });
+    }
+
+    return result;
+  },
+
+  clearGelVerification: (constructId) => {
+    set((state) => {
+      const { [constructId]: _removed, ...restGel } = state.gelVerifications;
+      const constructs = state.constructs.map((c) => {
+        if (c.id !== constructId) return c;
+        const { gelVerification: _gv, ...restMeta } = c.metadata;
+        return {
+          ...c,
+          metadata: {
+            ...restMeta,
+            tags: (c.metadata.tags ?? []).filter((t) => !t.startsWith("gel:")),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      });
+      return { constructs, gelVerifications: restGel };
+    });
+    schedulePersistDocs(get, set);
+  },
+
+  handleOsiLiveEnvelope: (envelope) => {
+    if (get().processedOsiEnvelopeIds.includes(envelope.envelopeId)) {
+      return null;
+    }
+    if (
+      envelope.messageType === "pixelogy.gel_verification.v2" &&
+      envelope.payload.kind === "pixelogy.gel_verification.v2"
+    ) {
+      return get().ingestPixelogyGelVerification(
+        envelope.payload as PixelogyGelVerificationV2,
+        { envelopeId: envelope.envelopeId },
+      );
+    }
+    return null;
+  },
+
   copyToClipboard: async (text, label) => {
     let ok = false;
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -4759,6 +4857,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       customFeatures: [],
       customEnzymeSets: [],
       verificationReports: {},
+      gelVerifications: {},
+      processedOsiEnvelopeIds: [],
       loadedTracesByConstruct: {},
       diskSourcesByConstructId: {},
       pendingContigTraces: [],
