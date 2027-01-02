@@ -17,7 +17,7 @@ Open your SnapGene or GenBank files, design primers and guides, and simulate the
 <p>
   <a href="https://jameshyojaelee.github.io/pStash/"><img src="docs/assets/btn-web.svg" alt="Open the web app" height="44" /></a>
   &nbsp;
-  <a href="#cli-and-ai-agents"><img src="docs/assets/btn-cli.svg" alt="CLI &amp; 56-Tool MCP Server" height="44" /></a>
+  <a href="#cli-and-ai-agents"><img src="docs/assets/btn-cli.svg" alt="CLI &amp; 59-Tool MCP Server" height="44" /></a>
 </p>
 
 <a href="https://openscienceinfra.com/pstash/demos">
@@ -54,7 +54,7 @@ We compare translation, restriction sites, and cloning results with Biopython 1.
 
 ## CLI and AI agents
 
-The command-line tool and a 56-tool MCP server for Claude Code, Codex, and Antigravity install from source:
+The command-line tool and a 59-tool MCP server for Claude Code, Codex, and Antigravity install from source:
 
 ```bash
 git clone https://github.com/jameshyojaelee/pStash.git && cd pStash && npm install
